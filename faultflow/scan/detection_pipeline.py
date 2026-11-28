@@ -36,6 +36,7 @@ from faultflow.runner.progressive_atpg import (
     AtpgStats,
     CeilingWatch,
     GradeHeartbeat,
+    SAT_WAVE_FACTOR,
     SolveHeartbeat,
     _RoundTracker,
     _coverage_denominator,
@@ -2314,6 +2315,78 @@ def run_progressive_scan_atpg(
             )
         return key
 
+    # Parallel SAT solves a round in WAVES of still-active faults, never the
+    # whole round at once: the processing loop walks the sorted active faults,
+    # and on reaching one no wave has solved it solves the next `wave_size`
+    # faults still active, in that order. Every result of a wave is processed
+    # (its candidates graded, the faults they detect dropped) before the next
+    # wave goes out, so a fault an earlier vector detected never reaches the
+    # solver, and only one wave's results -- each SAT result with its whole
+    # vector -- are held at a time. Pre-solving the whole round held ~76,000
+    # transition results on picorv32a LOC (~22 GB, killed).
+    wave_size = max(cfg.atpg.workers, 1) * SAT_WAVE_FACTOR
+
+    def solve_wave(
+        executor: ProcessPoolExecutor,
+        rows: list[_FaultRow],
+        heartbeat: SolveHeartbeat,
+        solved_before: int,
+    ) -> dict[int, tuple[str, dict]]:
+        """One wave in the worker pool: (result, solved) by fault id. Easy/hard
+        interleaving reorders only the submission; results are keyed."""
+        dispatch_rows = (
+            interleave_easy_hard(rows, cfg.atpg.workers, _easy_reserve)
+            if _easy_reserve > 0 and cfg.atpg.workers >= 4
+            else rows
+        )
+        wave_args: list[Any] = [
+            (
+                _solve_kind,
+                reduced_json_path,
+                reduced_cell_map,
+                effective_db_path,
+                row.fault_id,
+                sorted(
+                    db_blocked.get(row.fault_id, set())
+                    | rejected_patterns.get(row.fault_id, set())
+                ),
+                tier_for(tiers, prior_timeout_count, row.fault_id).conflicts,
+                tier_for(tiers, prior_timeout_count, row.fault_id).seconds,
+                unsupported,
+                cfg.atpg.cone_restrict,
+                list(los_couple_ports) if los else [],
+                list(los_head_ports) if los else [],
+                [],  # bb_instances: the reduced view models blackboxes opaque
+                cfg.atpg.incremental_sat,  # scan_stuck_at ignores it for now
+            )
+            for row in dispatch_rows
+        ]
+        results: dict[int, tuple[str, dict]] = {}
+        try:
+            for fid, res, slv in executor.map(solve_fault_worker, wave_args):
+                results[int(fid)] = (res, dict(slv))
+                heartbeat.tick(solved_before + len(results))
+        except BrokenProcessPool as exc:
+            # A worker process DIED (typically OOM-killed). The pool is
+            # permanently broken: swallowing this used to turn every remaining
+            # fault of every remaining round into a silent UNKNOWN and
+            # "complete" with garbage coverage. Fail loudly with the remedy;
+            # DB state written so far is preserved.
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise RunnerError(
+                "parallel SAT worker process died mid-wave (likely "
+                "out-of-memory). Progress so far is saved; re-run with "
+                "fewer workers (atpg.workers) and/or "
+                "atpg.incremental_sat=false to cut per-worker memory."
+            ) from exc
+        except Exception as exc:
+            log.warning(
+                "atpg   parallel wave error (%s); "
+                "faults absent from results will be treated as UNKNOWN",
+                exc,
+            )
+        return results
+
     terminal = "MAX_ROUNDS"
     # Every candidate of the run is graded on this one connection: init_schema
     # once, and connect()'s page cache stays warm from one candidate to the
@@ -2495,10 +2568,11 @@ def run_progressive_scan_atpg(
 
         current_active_ids = {row.fault_id for row in active_rows}
 
-        # Parallel: pre-solve all active faults in the worker pool before the
-        # processing loop.  workers==1 leaves _parallel_results empty and the
-        # serial solve path below runs unchanged (A/B control).
+        # Parallel: the current wave's results by fault id (see solve_wave).
+        # workers==1 leaves it empty and the serial solve path below runs
+        # unchanged (A/B control).
         _parallel_results: dict[int, tuple[str, dict]] = {}
+        _wave_pos = 0  # next index into active_rows no wave has taken yet
         # Heartbeat for the silent scan SAT-solve phase (parallel wave + serial
         # fallback) so a long round visibly progresses instead of looking hung.
         _solve_hb = SolveHeartbeat(
@@ -2510,77 +2584,47 @@ def run_progressive_scan_atpg(
         _solved_count = 0
         # Per-fault SAT outcome (timeout/unknown) for this round's reason report.
         _sat_outcomes: dict[int, str] = {}
-        if _parallel and _executor is not None and active_rows:
-            # Build the submission order: when easy_fault_reserve > 0 and
-            # workers >= 4, interleave easy faults (front of sorted list)
-            # with hard faults (back) so each parallel chunk has both. The
-            # processing loop reads results from the dict by fault_id so it
-            # is unaffected by submission order.
-            _dispatch_rows = (
-                interleave_easy_hard(active_rows, cfg.atpg.workers, _easy_reserve)
-                if _easy_reserve > 0 and cfg.atpg.workers >= 4
-                else active_rows
-            )
-            _wave_args: list[Any] = [
-                (
-                    _solve_kind,
-                    reduced_json_path,
-                    reduced_cell_map,
-                    effective_db_path,
-                    row.fault_id,
-                    sorted(
-                        db_blocked.get(row.fault_id, set())
-                        | rejected_patterns.get(row.fault_id, set())
-                    ),
-                    tier_for(tiers, prior_timeout_count, row.fault_id).conflicts,
-                    tier_for(tiers, prior_timeout_count, row.fault_id).seconds,
-                    unsupported,
-                    cfg.atpg.cone_restrict,
-                    list(los_couple_ports) if los else [],
-                    list(los_head_ports) if los else [],
-                    [],  # bb_instances: the reduced view models blackboxes opaque
-                    cfg.atpg.incremental_sat,  # scan_stuck_at ignores it for now
-                )
-                for row in _dispatch_rows
-            ]
-            _wave_started = time.perf_counter()
-            try:
-                for _fid, _res, _slv in _executor.map(solve_fault_worker, _wave_args):
-                    _parallel_results[int(_fid)] = (_res, dict(_slv))
-                    _solved_count += 1
-                    _solve_hb.tick(_solved_count)
-            except BrokenProcessPool as _exc:
-                # A worker process DIED (typically OOM-killed). The pool is
-                # permanently broken: swallowing this used to turn every
-                # remaining fault of every remaining round into a silent
-                # UNKNOWN and "complete" with garbage coverage. Fail loudly
-                # with the remedy; DB state written so far is preserved.
-                _executor.shutdown(wait=False, cancel_futures=True)
-                raise RunnerError(
-                    "parallel SAT worker process died mid-wave (likely "
-                    "out-of-memory). Progress so far is saved; re-run with "
-                    "fewer workers (atpg.workers) and/or "
-                    "atpg.incremental_sat=false to cut per-worker memory."
-                ) from _exc
-            except Exception as _exc:
-                log.warning(
-                    "atpg   parallel wave error (%s); "
-                    "faults absent from results will be treated as UNKNOWN",
-                    _exc,
-                )
-            atpg_seconds += time.perf_counter() - _wave_started
 
         for row in active_rows:
             fault_id = row.fault_id
             if fault_id not in current_active_ids:
+                # Detected by an earlier candidate of the round: what its wave
+                # solved for it is dropped unread.
+                _parallel_results.pop(fault_id, None)
                 continue
+            if (
+                _parallel
+                and _executor is not None
+                and fault_id not in _parallel_results
+            ):
+                # The next wave: the faults still active from here on, in
+                # the sorted order. Each earlier wave's results have all been
+                # read or dropped by now (the loop visits active_rows in order).
+                _wave_rows: list[_FaultRow] = []
+                while _wave_pos < len(active_rows) and len(_wave_rows) < wave_size:
+                    _next_row = active_rows[_wave_pos]
+                    _wave_pos += 1
+                    if _next_row.fault_id in current_active_ids:
+                        _wave_rows.append(_next_row)
+                if _wave_rows:
+                    _wave_started = time.perf_counter()
+                    _wave_results = solve_wave(
+                        _executor, _wave_rows, _solve_hb, _solved_count
+                    )
+                    atpg_seconds += time.perf_counter() - _wave_started
+                    _solved_count += len(_wave_results)
+                    _parallel_results.update(_wave_results)
+                    # Each entry is released once read: no second reference.
+                    del _wave_results
             blocked = sorted(
                 db_blocked.get(fault_id, set()) | rejected_patterns.get(fault_id, set())
             )
             tier = tier_for(tiers, prior_timeout_count, fault_id)
             if _parallel_results:
                 # Parallel path: result already computed by a worker process.
-                _pre_res, _pre_slv = _parallel_results.get(
+                # pop, not get: a fault is read once, and a SAT result holds
+                # its whole vector (launch and capture for a transition).
+                _pre_res, _pre_slv = _parallel_results.pop(
                     fault_id, ("UNKNOWN", {"result": "UNKNOWN"})
                 )
                 solved = dict(_pre_slv)
