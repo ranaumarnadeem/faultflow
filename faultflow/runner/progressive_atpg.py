@@ -1021,6 +1021,9 @@ def run_progressive_native_atpg(
 
         for fault_id in active_ids:
             if drop_sat and fault_id not in remaining:
+                # Detected by an earlier pattern of the round: what its wave
+                # solved for it is dropped unread.
+                _parallel_results.pop(fault_id, None)
                 continue
             if (
                 _parallel
@@ -1588,6 +1591,9 @@ def run_progressive_transition_atpg(
         _sat_outcomes: dict[int, str] = {}
         for fault_id in active_ids:
             if drop_sat and fault_id not in remaining:
+                # Detected by an earlier pattern of the round: what its wave
+                # solved for it is dropped unread.
+                _parallel_results.pop(fault_id, None)
                 continue
             if (
                 _parallel
