@@ -90,12 +90,20 @@ void check_against_reference(const std::string& fixture, Mode mode) {
   for (int p = 0; p < 8; ++p) {
     ScanProtocolFaultRequest request;
     request.pattern = pattern(fixture, mode, bits);
+    // A fault-free preamble lengthens the prefix every batch shares.
+    request.pattern.preamble_cycles = p % 3;
     request.faults = faults;
     const auto graded = simulate_scan_protocol_faults(
         test::fixture_path(fixture), test::cell_map_path(), request, "fail");
     const auto reference = simulate_scan_protocol_faults_reference(
         test::fixture_path(fixture), test::cell_map_path(), request, "fail");
     REQUIRE(reference.size() == faults.size());
+    // The fault-free observations the grade returns (and compares every lane
+    // against) are the scalar oracle's for the same pattern.
+    REQUIRE(scan_observations_equal(
+        graded.golden, simulate_scan_pattern(test::fixture_path(fixture),
+                                             test::cell_map_path(), request.pattern,
+                                             "fail")));
     size_t lanes = 0;
     for (const auto& batch : graded.batches) {
       for (const auto& lane : batch.lanes) {

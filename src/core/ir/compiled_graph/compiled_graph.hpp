@@ -37,6 +37,11 @@ struct CompiledSimGraph {
   std::vector<int> level_starts;
   std::vector<int> observable;
   std::vector<int> pi_nets;
+  // pi_nets ordered by Yosys id (stable), so a cycle's input map, itself ordered
+  // by Yosys id, is walked alongside instead of searched once per input. Filled
+  // by GraphCompiler; a graph built any other way leaves it empty, and the
+  // simulator then searches per input.
+  std::vector<int> pi_nets_by_yosys;
   // Controllable pseudo-PI nets (e.g. blackbox output nets driven by an INPUT
   // source node). A subset of pi_nets, not backed by a real module port.
   std::vector<int> pseudo_pi_nets;
@@ -48,6 +53,11 @@ struct CompiledSimGraph {
   // function of the (immutable) topology, so it is computed once at compile and
   // reused by the ATPG cone extraction instead of being rebuilt per fault.
   std::vector<int> driver_index;
+  // True when no node holds state from one evaluation to the next (no flop, no
+  // clock gate): evaluating the graph again on the same inputs changes nothing.
+  // Set by GraphCompiler; a graph built any other way keeps false, which is
+  // always correct (the simulator then evaluates as if it held state).
+  bool stateless = false;
 };
 
 std::string canonical_site_key(const CompiledSimGraph& cg, uint32_t cidx);

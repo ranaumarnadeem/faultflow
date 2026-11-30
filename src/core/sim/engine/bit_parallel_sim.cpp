@@ -1,5 +1,6 @@
 #include "sim/engine/bit_parallel_sim.hpp"
 
+#include <map>
 #include <stdexcept>
 #include <type_traits>
 
@@ -12,22 +13,44 @@ uint64_t gather_input(const std::vector<uint64_t>& nv, uint32_t slot) {
   return slot == UNUSED_INPUT ? 0ULL : nv[slot];
 }
 
-// Returns vec.cycles by reference when present (no copy); otherwise fills the
-// caller-owned scratch with a single synthetic cycle and returns that. The hot
-// sequential paths call this once per batch over thousand-cycle scan vectors, so
-// the previous by-value return copied the whole cycle vector (each TestCycle
-// holding a std::map) on every call.
-const std::vector<TestCycle>& cycles_for(const TestVector& vec,
-                                         std::vector<TestCycle>& scratch) {
-  if (!vec.cycles.empty()) {
-    return vec.cycles;
+// One cycle of a grade, pointing at its inputs instead of holding a copy: a
+// TestCycle owns its input map, and every grade runs once per 63-fault batch, so
+// building TestCycles there copied each input map (a node per input) per batch.
+struct CycleView {
+  const std::map<int, bool>* inputs = nullptr;
+  bool sample_outputs = true;
+  int settle_cycles = 0;
+  bool fault_active = true;
+};
+
+CycleView view_of(const TestCycle& cycle) {
+  return {&cycle.inputs, cycle.sample_outputs, cycle.settle_cycles,
+          cycle.fault_active};
+}
+
+void broadcast_map(SimState& state, const CompiledSimGraph& cg,
+                   const std::map<int, bool>& inputs) {
+  auto& nv = state.current_values();
+  if (cg.pi_nets_by_yosys.size() == cg.pi_nets.size()) {
+    // Both in Yosys-id order: one pass over the map, no search per input. An
+    // input the map does not name is 0, as below.
+    auto it = inputs.begin();
+    for (int pi_idx : cg.pi_nets_by_yosys) {
+      const int yid = cg.compiled_to_yosys[pi_idx];
+      while (it != inputs.end() && it->first < yid) {
+        ++it;
+      }
+      const bool val = it != inputs.end() && it->first == yid && it->second;
+      nv[pi_idx] = val ? ~0ULL : 0ULL;
+    }
+    return;
   }
-  scratch.clear();
-  TestCycle c;
-  c.inputs = vec.inputs;
-  c.sample_outputs = true;
-  scratch.push_back(std::move(c));
-  return scratch;
+  for (int pi_idx : cg.pi_nets) {
+    const int yid = cg.compiled_to_yosys[pi_idx];
+    const auto it = inputs.find(yid);
+    const bool val = (it != inputs.end()) ? it->second : false;
+    nv[pi_idx] = val ? ~0ULL : 0ULL;
+  }
 }
 
 uint64_t active_mask(uint64_t value, Polarity polarity) {
@@ -57,13 +80,7 @@ void BitParallelSim::broadcast_inputs(SimState& state, const CompiledSimGraph& c
 void BitParallelSim::broadcast_cycle_inputs(SimState& state,
                                             const CompiledSimGraph& cg,
                                             const TestCycle& cycle) const {
-  auto& nv = state.current_values();
-  for (int pi_idx : cg.pi_nets) {
-    const int yid = cg.compiled_to_yosys[pi_idx];
-    const auto it = cycle.inputs.find(yid);
-    const bool val = (it != cycle.inputs.end()) ? it->second : false;
-    nv[pi_idx] = val ? ~0ULL : 0ULL;
-  }
+  broadcast_map(state, cg, cycle.inputs);
 }
 
 void BitParallelSim::inject_faults(std::vector<uint64_t>& nv,
@@ -158,7 +175,9 @@ void BitParallelSim::seed_ff_outputs(SimState& state, const CompiledSimGraph& cg
 void BitParallelSim::update_ff_states(SimState& state,
                                       const CompiledSimGraph& cg) const {
   const auto& nv = state.current_values();
-  std::vector<uint64_t> next = state.ff_states;
+  // In place: each flop's next state reads only its own current state (and the
+  // net values), so updating one flop never changes what another reads.
+  std::vector<uint64_t>& next = state.ff_states;
   for (size_t idx = 0; idx < cg.ff_nodes.size(); ++idx) {
     const SimNode& sn = cg.nodes.at(cg.ff_nodes[idx]);
     const CompiledFFConfig& cfg = cg.ff_configs.at(sn.ff_cfg);
@@ -214,7 +233,6 @@ void BitParallelSim::update_ff_states(SimState& state,
     value = (value & ~edge) | (capture & edge);
     next[idx] = value;
   }
-  state.ff_states = std::move(next);
 }
 
 uint64_t BitParallelSim::check_observation(const SimState& state,
@@ -249,47 +267,148 @@ bool BitParallelSim::simulate_single_fault(const CompiledSimGraph& cg,
 
 namespace {
 
-// The cycle loop every grade runs: `on_sample(index, net values)` at each
-// sampled cycle, in order. A callback returning bool ends the loop by returning
-// true.
-template <typename OnSample>
-void for_each_sample(const BitParallelSim& sim, const CompiledSimGraph& cg,
-                     const TestVector& vec, const FaultBatch& batch,
-                     OnSample&& on_sample) {
+// This thread's SimState, reset to exactly what SimState::init(net_count, 1,
+// ff_count) leaves, without reallocating: a grade runs once per 63-fault batch,
+// and allocating (and freeing) its net-sized arrays each time was most of the
+// cost of a small graph's grade. One SimState per thread, over the shared graph.
+SimState& thread_state() {
+  thread_local SimState state;
+  return state;
+}
+
+SimState& fresh_state(int net_count, int ff_count) {
+  SimState& state = thread_state();
+  state.frames.resize(1);
+  state.frames[0].assign(static_cast<size_t>(net_count), 0ULL);
+  state.current_frame = 0;
+  state.ff_states.assign(static_cast<size_t>(ff_count), 0ULL);
+  state.initial_ff_state.assign(static_cast<size_t>(ff_count), 0ULL);
+  state.prev_values.assign(static_cast<size_t>(net_count), 0ULL);
+  state.fault_present.assign(static_cast<size_t>(net_count), 0);
+  state.latches.clear();
+  state.settled = false;
+  return state;
+}
+
+// seed_ff_outputs over `outs` (flop i's output net, in ff_nodes order),
+// injecting only on the flops listed in `faulted` (those whose output carries a
+// fault of `batch`) instead of scanning the batch per flop: inject_faults
+// touches only the net it is given, and no two flops share one.
+void seed_ffs(const BitParallelSim& sim, SimState& state,
+              const std::vector<uint32_t>& outs, const FaultBatch& batch,
+              const std::vector<size_t>& faulted) {
+  auto& nv = state.current_values();
+  const std::vector<uint64_t>& ff_states = state.ff_states;
+  for (size_t idx = 0; idx < outs.size(); ++idx) {
+    nv[outs[idx]] = ff_states[idx];
+  }
+  for (size_t idx : faulted) {
+    sim.inject_faults(nv, batch, outs[idx]);
+  }
+}
+
+// The cycle loop every grade runs over `count` cycles, `cycle_at(i)` giving
+// cycle i: `on_sample(index, net values)` at each sampled cycle, in order. A
+// callback returning bool ends the loop by returning true. With `prefix`, the
+// run starts where that fault-free prefix left off (its state, after its
+// cycles and samples) instead of from cycle 0.
+template <typename CycleAt, typename OnSample>
+void run_cycles(const BitParallelSim& sim, const CompiledSimGraph& cg,
+                const std::map<uint32_t, bool>& initial_ff_state, size_t count,
+                CycleAt&& cycle_at, const FaultBatch& batch, OnSample&& on_sample,
+                const BitParallelSim::FaultFreePrefix* prefix = nullptr) {
   constexpr bool can_stop = std::is_same_v<
       std::invoke_result_t<OnSample&, size_t, const std::vector<uint64_t>&>,
       bool>;
-  SimState state;
-  state.init(cg.net_count, 1, static_cast<int>(cg.ff_configs.size()));
-  for (const auto& [idx, value] : vec.initial_ff_state) {
-    if (idx < state.initial_ff_state.size()) {
-      state.initial_ff_state[idx] = value ? ~0ULL : 0ULL;
+  size_t first = 0;
+  size_t sample_index = 0;
+  SimState* state_ptr = nullptr;
+  if (prefix != nullptr && prefix->cycles > 0) {
+    state_ptr = &thread_state();
+    *state_ptr = prefix->state;  // reuses this thread's capacity
+    first = prefix->cycles;
+    sample_index = prefix->samples.size();
+  } else {
+    state_ptr = &fresh_state(cg.net_count, static_cast<int>(cg.ff_configs.size()));
+    for (const auto& [idx, value] : initial_ff_state) {
+      if (idx < state_ptr->initial_ff_state.size()) {
+        state_ptr->initial_ff_state[idx] = value ? ~0ULL : 0ULL;
+      }
+    }
+    state_ptr->reset_ff_states();
+  }
+  SimState& state = *state_ptr;
+
+  // Per-call lists, bound to locals once (a thread_local named inside a loop
+  // costs a TLS lookup per use in a shared library):
+  // - outs: each flop's output net, in ff_nodes order;
+  // - held: the nets update_ff_states reads from prev_values -- each flop's D,
+  //   clock, enable or clear, scan in and scan enable; copying those alone
+  //   between cycles leaves every prev_values read as the full copy did (and a
+  //   graph without flops copies nothing);
+  // - faulted: the flops whose output carries a fault of the batch, each once.
+  thread_local std::vector<uint32_t> tls_outs;
+  thread_local std::vector<uint32_t> tls_held;
+  thread_local std::vector<size_t> tls_faulted;
+  std::vector<uint32_t>& outs = tls_outs;
+  std::vector<uint32_t>& held = tls_held;
+  std::vector<size_t>& faulted = tls_faulted;
+  outs.clear();
+  held.clear();
+  faulted.clear();
+  for (size_t idx = 0; idx < cg.ff_nodes.size(); ++idx) {
+    const SimNode& sn = cg.nodes.at(cg.ff_nodes[idx]);
+    (void)state.ff_states.at(idx);  // as seed_ff_outputs: a flop needs a state
+    outs.push_back(sn.out);
+    for (uint32_t in : {sn.in0, sn.in1, sn.in2, sn.in4, sn.in5}) {
+      if (in != UNUSED_INPUT) {
+        held.push_back(in);
+      }
     }
   }
-  state.reset_ff_states();
+  if (batch.size > 0 && !outs.empty()) {
+    auto& fp = state.fault_present;
+    for (int i = 0; i < batch.size; ++i) {
+      fp[batch.faults[i].net_index] = 1;
+    }
+    for (size_t idx = 0; idx < outs.size(); ++idx) {
+      if (fp[outs[idx]]) {
+        faulted.push_back(idx);
+      }
+    }
+    for (int i = 0; i < batch.size; ++i) {
+      fp[batch.faults[i].net_index] = 0;
+    }
+  }
+  static const std::vector<size_t> kNone;
+  const FaultBatch inactive_batch;
 
   const auto eval = [&](const FaultBatch& b) {
     sim.evaluate_combinational(state, cg, b);
   };
 
-  size_t sample_index = 0;
-  std::vector<TestCycle> cyc_scratch;
-  for (const TestCycle& cycle : cycles_for(vec, cyc_scratch)) {
-    FaultBatch inactive_batch;
+  for (size_t c = first; c < count; ++c) {
+    const CycleView cycle = cycle_at(c);
     const FaultBatch& active_batch = cycle.fault_active ? batch : inactive_batch;
-    sim.broadcast_cycle_inputs(state, cg, cycle);
+    const std::vector<size_t>& active_ffs = cycle.fault_active ? faulted : kNone;
+    broadcast_map(state, cg, *cycle.inputs);
     for (int i = 0; i < active_batch.size; ++i) {
       sim.inject_faults(state.current_values(), active_batch,
                         active_batch.faults[i].net_index);
     }
-    sim.seed_ff_outputs(state, cg, active_batch);
+    seed_ffs(sim, state, outs, active_batch, active_ffs);
     eval(active_batch);
-    sim.update_ff_states(state, cg);
-    sim.seed_ff_outputs(state, cg, active_batch);
-    eval(active_batch);
-    for (int i = 0; i < cycle.settle_cycles; ++i) {
-      sim.seed_ff_outputs(state, cg, active_batch);
+    // With no flop and no clock gate there is no edge to take and nothing that
+    // changes between evaluations: a second (or settle) evaluation would
+    // recompute exactly the values the first one left.
+    if (!cg.stateless) {
+      sim.update_ff_states(state, cg);
+      seed_ffs(sim, state, outs, active_batch, active_ffs);
       eval(active_batch);
+      for (int i = 0; i < cycle.settle_cycles; ++i) {
+        seed_ffs(sim, state, outs, active_batch, active_ffs);
+        eval(active_batch);
+      }
     }
     if (cycle.sample_outputs) {
       const size_t index = sample_index++;
@@ -301,27 +420,45 @@ void for_each_sample(const BitParallelSim& sim, const CompiledSimGraph& cg,
         on_sample(index, state.current_values());
       }
     }
-    state.prev_values = state.current_values();
+    {
+      const std::vector<uint64_t>& nv = state.current_values();
+      std::vector<uint64_t>& prev = state.prev_values;
+      for (uint32_t net : held) {
+        prev[net] = nv[net];
+      }
+    }
     state.settled = true;
   }
 }
 
-// The launch (fault inactive) and capture (fault active) cycles of a
-// two-frame transition test.
-TestVector transition_vector(const TestVector& v1, const TestVector& v2) {
-  TestCycle init_cycle;
-  init_cycle.inputs = v1.inputs;
-  init_cycle.sample_outputs = true;
-  init_cycle.fault_active = false;
+// run_cycles over a TestVector: its cycles, or one sampled, fault-active cycle
+// of its inputs when it has none.
+template <typename OnSample>
+void for_each_sample(const BitParallelSim& sim, const CompiledSimGraph& cg,
+                     const TestVector& vec, const FaultBatch& batch,
+                     OnSample&& on_sample) {
+  if (vec.cycles.empty()) {
+    const CycleView only{&vec.inputs, true, 0, true};
+    run_cycles(sim, cg, vec.initial_ff_state, 1, [&](size_t) { return only; },
+               batch, on_sample);
+    return;
+  }
+  run_cycles(sim, cg, vec.initial_ff_state, vec.cycles.size(),
+             [&](size_t c) { return view_of(vec.cycles[c]); }, batch, on_sample);
+}
 
-  TestCycle capture_cycle;
-  capture_cycle.inputs = v2.inputs;
-  capture_cycle.sample_outputs = true;
-  capture_cycle.fault_active = true;
-
-  TestVector combined;
-  combined.cycles = {init_cycle, capture_cycle};
-  return combined;
+// run_cycles over a two-frame transition test: the launch cycle (v1's inputs,
+// fault inactive) and the capture cycle (v2's inputs, fault active), both
+// sampled, from the all-zero flop state (v1's and v2's own cycles and flop
+// states play no part).
+template <typename OnSample>
+void for_each_transition_sample(const BitParallelSim& sim, const CompiledSimGraph& cg,
+                                const TestVector& v1, const TestVector& v2,
+                                const FaultBatch& batch, OnSample&& on_sample) {
+  static const std::map<uint32_t, bool> kNoFlopState;
+  const CycleView frames[2] = {{&v1.inputs, true, 0, false}, {&v2.inputs, true, 0, true}};
+  run_cycles(sim, cg, kNoFlopState, 2, [&](size_t c) { return frames[c]; }, batch,
+             on_sample);
 }
 
 }  // namespace
@@ -390,6 +527,59 @@ std::vector<std::vector<uint64_t>> BitParallelSim::simulate_batch_samples(
   return samples;
 }
 
+BitParallelSim::FaultFreePrefix BitParallelSim::fault_free_prefix(
+    const CompiledSimGraph& cg, const TestVector& vec) const {
+  FaultFreePrefix prefix;
+  size_t inactive = 0;
+  while (inactive < vec.cycles.size() && !vec.cycles[inactive].fault_active) {
+    ++inactive;
+  }
+  if (inactive == 0) {
+    return prefix;  // nothing every batch shares: each runs whole
+  }
+  const FaultBatch no_faults;
+  run_cycles(*this, cg, vec.initial_ff_state, inactive,
+             [&](size_t c) { return view_of(vec.cycles[c]); }, no_faults,
+             [&](size_t, const std::vector<uint64_t>& nv) {
+               prefix.samples.push_back(nv);
+             });
+  prefix.state = thread_state();
+  prefix.cycles = inactive;
+  return prefix;
+}
+
+std::vector<std::vector<uint64_t>> BitParallelSim::simulate_batch_samples_after(
+    const CompiledSimGraph& cg, const TestVector& vec, const FaultFreePrefix& prefix,
+    const FaultBatch& batch, const std::vector<uint32_t>& nets) const {
+  if (prefix.cycles == 0) {
+    return simulate_batch_samples(cg, vec, batch, nets);
+  }
+  for (uint32_t net : nets) {
+    if (net >= static_cast<uint32_t>(cg.net_count)) {
+      throw std::runtime_error("sampled net index out of range");
+    }
+  }
+  const auto pick = [&](const std::vector<uint64_t>& nv) {
+    std::vector<uint64_t> words;
+    words.reserve(nets.size());
+    for (uint32_t net : nets) {
+      words.push_back(nv[net]);
+    }
+    return words;
+  };
+  std::vector<std::vector<uint64_t>> samples;
+  for (const std::vector<uint64_t>& nv : prefix.samples) {
+    samples.push_back(pick(nv));
+  }
+  run_cycles(*this, cg, vec.initial_ff_state, vec.cycles.size(),
+             [&](size_t c) { return view_of(vec.cycles[c]); }, batch,
+             [&](size_t, const std::vector<uint64_t>& nv) {
+               samples.push_back(pick(nv));
+             },
+             &prefix);
+  return samples;
+}
+
 std::vector<std::vector<uint64_t>> BitParallelSim::simulate_batch_samples(
     const CompiledSimGraph& cg, const TestVector& vec, const FaultBatch& batch,
     const std::vector<uint32_t>& nets) const {
@@ -434,7 +624,7 @@ bool BitParallelSim::simulate_transition_single_fault(const CompiledSimGraph& cg
   const bool post_val = (fault.type == FaultType::SA0) ? true : false;
   bool launched = false;
   bool detected = false;
-  for_each_sample(*this, cg, transition_vector(v1, v2), batch,
+  for_each_transition_sample(*this, cg, v1, v2, batch,
                   [&](size_t index, const std::vector<uint64_t>& nv) {
                     const bool good = (nv.at(f.net_index) & 1ULL) != 0;
                     if (index == 0) {
@@ -462,7 +652,7 @@ uint64_t BitParallelSim::simulate_transition_batch(const CompiledSimGraph& cg,
                                                    const FaultBatch& batch) const {
   uint64_t qualified = 0ULL;
   uint64_t propagated = 0ULL;
-  for_each_sample(*this, cg, transition_vector(v1, v2), batch,
+  for_each_transition_sample(*this, cg, v1, v2, batch,
                   [&](size_t index, const std::vector<uint64_t>& nv) {
                     if (index == 0) {
                       // Transition qualification: the good machine (bit 0) at
