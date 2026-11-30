@@ -731,6 +731,16 @@ CompiledSimGraph GraphCompiler::compile(const NormalizedGraph& ng) {
       cg.driver_index[out] = static_cast<int>(i);
     }
   }
+  cg.pi_nets_by_yosys = cg.pi_nets;
+  std::stable_sort(cg.pi_nets_by_yosys.begin(), cg.pi_nets_by_yosys.end(),
+                   [&cg](int a, int b) {
+                     return cg.compiled_to_yosys[static_cast<size_t>(a)] <
+                            cg.compiled_to_yosys[static_cast<size_t>(b)];
+                   });
+  cg.stateless = std::none_of(cg.nodes.begin(), cg.nodes.end(), [](const SimNode& sn) {
+    return sn.type == GateType::DFF || sn.type == GateType::ICG_POS ||
+           sn.type == GateType::ICG_NEG;
+  });
   return cg;
 }
 

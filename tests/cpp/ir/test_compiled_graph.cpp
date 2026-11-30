@@ -67,6 +67,20 @@ TEST_CASE("CompiledSimGraph caches driver_index", "[compiled_graph][driver_index
   }
 }
 
+TEST_CASE("CompiledSimGraph records whether any node holds state",
+          "[compiled_graph][stateless]") {
+  // No flop and no clock gate: evaluating twice on the same inputs is a no-op.
+  CHECK(test::load_compiled("tiny_reconverge.json").stateless);
+  CHECK(test::load_compiled("tiny_and2.json").stateless);
+  CHECK(test::load_compiled("tiny_const.json").stateless);
+  // A flop, or a clock gate (its latch changes from one evaluation to the next).
+  CHECK_FALSE(test::load_compiled("tiny_dff.json").stateless);
+  CHECK_FALSE(test::load_compiled("tiny_scan_chain.json").stateless);
+  CHECK_FALSE(test::load_compiled("tiny_icg_only.json").stateless);
+  // A graph not built by GraphCompiler is assumed to hold state.
+  CHECK_FALSE(CompiledSimGraph{}.stateless);
+}
+
 TEST_CASE("CompiledSimGraph constant drivers", "[compiled_graph]") {
   const CompiledSimGraph cg = test::load_compiled("tiny_const.json");
   bool saw_const0 = false;

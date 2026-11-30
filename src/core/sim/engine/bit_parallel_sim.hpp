@@ -45,6 +45,25 @@ class BitParallelSim {
       const CompiledSimGraph& cg, const TestVector& vec, const FaultBatch& batch,
       const std::vector<uint32_t>& nets) const;
 
+  // The leading cycles of `vec` in which no fault is active (fault_active false)
+  // run the same for every batch: no lane differs from lane 0 there. A
+  // FaultFreePrefix is that run done once -- the state after its `cycles`
+  // cycles, and every net's word at each of its sampled cycles -- for any
+  // number of batches to continue from. A vector without cycles has none.
+  struct FaultFreePrefix {
+    size_t cycles = 0;
+    SimState state;
+    std::vector<std::vector<uint64_t>> samples;  // full net words per sample
+  };
+  FaultFreePrefix fault_free_prefix(const CompiledSimGraph& cg,
+                                    const TestVector& vec) const;
+
+  // simulate_batch_samples(cg, vec, batch, nets), continuing from `prefix`
+  // (made by fault_free_prefix for this graph and vector): the same samples.
+  std::vector<std::vector<uint64_t>> simulate_batch_samples_after(
+      const CompiledSimGraph& cg, const TestVector& vec, const FaultFreePrefix& prefix,
+      const FaultBatch& batch, const std::vector<uint32_t>& nets) const;
+
   // simulate_batch's cycle loop, detecting only on `observe` (compiled net
   // indices) at sampled cycles. first_sample[lane] = index, among the sampled
   // cycles, of the first one at which the lane differs from lane 0 on any
