@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -21,7 +22,7 @@ import faultflow.runner.runner as runner_mod
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def _run_atpg(cfg, netlist, model: str, **kwargs: object):
+def _run_atpg(cfg, netlist, model: str, **kwargs: Any):
     campaign_id = campaign_id_for_cfg(cfg, netlist)
     return run_progressive_native_atpg(
         cfg, netlist, model, campaign_id=campaign_id, **kwargs

@@ -160,7 +160,7 @@ def test_build_scan_atpg_view_scales_with_ff_count() -> None:
 
 
 def test_bit_index_rewire_consumers_and_removal() -> None:
-    module = {
+    module: dict[str, Any] = {
         "cells": {
             "g0": {"connections": {"A": [5], "Y": [6]}},  # reads net 5
             "g1": {"connections": {"A": [5], "B": [7], "Y": [8]}},  # also reads 5

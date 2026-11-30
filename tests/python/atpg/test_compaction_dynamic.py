@@ -35,7 +35,10 @@ def test_dynamic_compaction_preserves_coverage_and_not_worse_than_reverse(
     monkeypatch.chdir(tmp_path)
     sys.path.insert(0, str(ROOT / "tests/python/atpg"))
     from faultflow.config import load_config
-    from test_progressive_atpg import _model_id, _run_atpg
+    from test_progressive_atpg import (  # type: ignore[import-not-found]
+        _model_id,
+        _run_atpg,
+    )
 
     cfg_path = tmp_path / "c432.ofs"
     cfg_path.write_text(
@@ -89,6 +92,7 @@ max_rounds = 20
 
     # Coverage preserved: the packed set detects every originally-detected fault.
     core = _load_core()
+    assert core is not None, "C++ extension _faultflow_core is required"
     covered: set[int] = set()
     for vec in dyn_vs.vectors:
         covered |= set(

@@ -72,11 +72,15 @@ Implemented today:
   2. The bit-parallel engine with X (two words per net), checked lane by lane against the
      reference. With no X in a run, it must give exactly the two-valued engine's results.
   3. Unknown power-up state of flops, and a fault's detections split into definite (a 0
-     against a 1 at an output) and possible (a known value against X). Only definite
-     detections count toward coverage.
+     against a 1 at an output) and possible (a known value against X). A possible
+     detection has its own status and a coverage credit you can set, 50% by default; it
+     is reported as its own count, and the coverage denominator doesn't change. Neither
+     kind is credited where the fault-free machine itself is X.
   4. Level-sensitive latches: transparent while enabled, holding otherwise, starting at X.
-  5. Combinational loops, each settled to a fixed point starting from X; a loop that does
-     not settle reads X.
+  5. Combinational loops. A loop that holds state, such as a set/reset pair of gates,
+     keeps its value from one pass to the next (two-phase ternary simulation, after Seger
+     and Brzozowski) instead of being read as X every pass. The two-valued engine then
+     refuses a netlist with a loop, naming the loop's cells.
   6. Tristate buffers and buses driving Z: one enabled driver gives its value, none gives
      Z, a conflict gives X.
 
