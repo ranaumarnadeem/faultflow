@@ -146,7 +146,7 @@ def test_scan_check_does_not_rebuild_generic_json_sequence_outputs_twice(
             generic_json_calls.append(netlist_path)
         return original(netlist, *args, **kwargs)
 
-    runner._sequence_outputs = _counting_sequence_outputs
+    runner._sequence_outputs = _counting_sequence_outputs  # type: ignore[method-assign]
 
     result = runner.scan_check(require_techmap=True)
 

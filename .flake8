@@ -1,4 +1,6 @@
 [flake8]
 max-line-length = 88
 extend-ignore = E203,W503
-exclude = .git,build,venv,__pycache__
+# Also the git-ignored local folders at the repo root (./ anchors a pattern
+# there; tracked folders named scripts/ elsewhere stay checked).
+exclude = .git,build,venv,__pycache__,./build-*,./misc,./paper,./presentation,./scripts,./.claude,./docs/_build

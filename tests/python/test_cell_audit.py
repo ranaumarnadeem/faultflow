@@ -106,7 +106,9 @@ def test_session_check_cells_reports_uncovered(tmp_path: Path) -> None:
 
     assert report["total_cells"] == 2
     assert report["ok"] is False
-    uncovered = [entry["type"] for entry in report["uncovered"]]  # type: ignore[index]
+    entries = report["uncovered"]
+    assert isinstance(entries, list)
+    uncovered = [entry["type"] for entry in entries]
     assert "$scopeinfo" in uncovered
 
 
