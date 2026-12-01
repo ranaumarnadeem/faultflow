@@ -17,105 +17,15 @@ from typing import Any
 
 import pytest
 
+from clock_designs import TOP
+from clock_designs import ring as _ring
+from clock_designs import run_steps as _run
+from clock_designs import two_domains as _two_domains
+from clock_designs import write_design as _write
 from faultflow.config import ClockSpec, load_config
 from faultflow.scan.clocks import resolve_declared_clocks
 from faultflow.scan.errors import ScanError
 from faultflow.scan.manifest import manifest_clock_off_states
-
-ROOT = Path(__file__).resolve().parents[3]
-CELL_MAP_PATH = ROOT / "cells/sky130/sky130_fd_sc_hd.json"
-LIBERTY = ROOT / "cells/sky130/sky130_fd_sc_hd__tt_025C_1v80.lib"
-TOP = "chip"
-DFXTP = "sky130_fd_sc_hd__dfxtp_1"
-
-
-def _cell(kind: str, **conns: int) -> dict[str, Any]:
-    outputs = ("Q", "X", "Y")
-    return {
-        "hide_name": 0,
-        "type": kind,
-        "parameters": {},
-        "attributes": {},
-        "port_directions": {p: "output" if p in outputs else "input" for p in conns},
-        "connections": {p: [n] for p, n in conns.items()},
-    }
-
-
-def _gate(kind: str, a: int, b: int, x: int) -> dict[str, Any]:
-    return _cell(f"sky130_fd_sc_hd__{kind}_1", A=a, B=b, X=x)
-
-
-def _chip(
-    cells: dict[str, Any], inputs: dict[str, int], outputs: dict[str, int]
-) -> dict[str, Any]:
-    ports = {
-        **{n: {"direction": "input", "bits": [b]} for n, b in inputs.items()},
-        **{n: {"direction": "output", "bits": [b]} for n, b in outputs.items()},
-    }
-    module = {"attributes": {"top": "1"}, "ports": ports, "cells": cells}
-    module["netnames"] = {}
-    return {"modules": {TOP: module}}
-
-
-def _ring() -> dict[str, Any]:
-    """One clock, clk 2: r0 = d0 ^ r2, r1 = r0 & d1, r2 = r1 | d0; y = r2 ^ r0."""
-    cells = {
-        "g_x": _gate("xor2", 4, 19, 14),
-        "r0": _cell(DFXTP, CLK=2, D=14, Q=15),
-        "g_a": _gate("and2", 15, 5, 16),
-        "r1": _cell(DFXTP, CLK=2, D=16, Q=17),
-        "g_o": _gate("or2", 17, 4, 18),
-        "r2": _cell(DFXTP, CLK=2, D=18, Q=19),
-        "g_y": _gate("xor2", 19, 15, 20),
-    }
-    return _chip(cells, {"clk": 2, "d0": 4, "d1": 5}, {"y": 20})
-
-
-def _two_domains() -> dict[str, Any]:
-    """clk_a 2 clocks a0 and a1, clk_b 3 clocks b0 and b1; no flop of one feeds a
-    flop of the other (they meet at y only), so the two may capture together
-    whatever their off levels: a clock idling high captures on its pulse's
-    trailing edge, after the other's leading one."""
-    cells = {
-        "g_x": _gate("xor2", 4, 5, 14),
-        "a0": _cell(DFXTP, CLK=2, D=14, Q=15),
-        "g_a": _gate("and2", 15, 5, 16),
-        "a1": _cell(DFXTP, CLK=2, D=16, Q=17),
-        "g_o": _gate("or2", 21, 4, 18),
-        "b0": _cell(DFXTP, CLK=3, D=18, Q=19),
-        "g_b": _gate("xor2", 19, 5, 20),
-        "b1": _cell(DFXTP, CLK=3, D=20, Q=21),
-        "g_y": _gate("and2", 21, 17, 22),
-    }
-    return _chip(cells, {"clk_a": 2, "clk_b": 3, "d0": 4, "d1": 5}, {"y": 22})
-
-
-def _write(work: Path, chip: dict[str, Any], sections: str) -> Path:
-    netlist = work / "chip.json"
-    netlist.write_text(json.dumps(chip), encoding="utf-8")
-    ofs = work / "chip.ofs"
-    ofs.write_text(
-        f"[design]\nnetlist = {netlist}\ntop = {TOP}\ncell_lib = {CELL_MAP_PATH}\n"
-        f"liberty = {LIBERTY}\n\n{sections}",
-        encoding="utf-8",
-    )
-    return ofs
-
-
-def _run(ofs: Path, *steps: list[str]) -> list[int]:
-    """Each step's exit status, stopping at the first that fails (an error
-    exits instead of returning)."""
-    from faultflow.cli import main
-
-    codes: list[int] = []
-    for step in steps:
-        try:
-            codes.append(main([*step, "--top", TOP, "-c", str(ofs)]))
-        except SystemExit as exc:
-            codes.append(int(exc.code or 0))
-        if codes[-1]:
-            break
-    return codes
 
 
 @pytest.fixture

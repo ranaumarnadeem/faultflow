@@ -86,6 +86,11 @@ def scan_pattern_to_dict(pattern: ScanPattern) -> dict[str, Any]:
         ),
         **({"setup": setup_to_list(pattern.setup)} if pattern.setup else {}),
         **({"access": pattern.access} if pattern.access else {}),
+        **(
+            {"capture_clocks": list(pattern.capture_clocks)}
+            if pattern.capture_clocks is not None
+            else {}
+        ),
     }
 
 
@@ -129,4 +134,9 @@ def scan_pattern_from_dict(data: dict[str, Any]) -> ScanPattern:
         ),
         setup=setup_from_list(data.get("setup", []), "pattern setup"),
         access=str(data.get("access", "")),
+        capture_clocks=(
+            tuple(str(clock) for clock in data["capture_clocks"])
+            if data.get("capture_clocks") is not None
+            else None
+        ),
     )

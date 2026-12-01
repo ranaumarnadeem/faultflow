@@ -269,6 +269,20 @@ def retarget_pattern(
                     f"{where} needs SoC input {port}, which INTEST holds at "
                     f"{int(value)}, at {int(not value)}"
                 )
+    # Its capture set (faultflow.scan.capture_sets): the SoC clocks driving the
+    # block clocks it pulses, on the same edge.
+    capture_clocks: tuple[str, ...] | None = None
+    if pattern.capture_clocks is not None:
+        soc_clocks: set[str] = set()
+        for clock in pattern.capture_clocks:
+            trace = inputs.get(clock)
+            if trace is None or trace.port is None or trace.inverted:
+                raise RetargetError(
+                    f"{where} pulses block clock {clock}, which no SoC input drives "
+                    "through buffers"
+                )
+            soc_clocks.add(trace.port)
+        capture_clocks = tuple(sorted(soc_clocks))
     return ScanPattern(
         load_seqs={
             c: [False] * (longest - len(bits)) + _shift_order(bits)
@@ -289,6 +303,7 @@ def retarget_pattern(
         launch=pattern.launch,
         launch_scan_in=launch_scan_in,
         setup=tuple(setup),
+        capture_clocks=capture_clocks,
     )
 
 

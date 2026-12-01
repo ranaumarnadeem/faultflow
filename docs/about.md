@@ -47,7 +47,7 @@ The following capabilities are **implemented and working today**:
 | Scan | Generic scan-chain insertion and stitching; scan checking; scan SAT ATPG; Sky130 scan-cell techmap |
 | Test modes | IEEE 1500 wrapper of sky130 cells (functional / intest / extest), its flops on scan chains of their own |
 | Hierarchy | Per-block INTEST plus SoC EXTEST added into one chip coverage number, each fault counted once; block INTEST patterns retargeted onto the SoC |
-| Multi-clock | Domain-aware test protocol; per-domain at-speed; cross-domain paths masked |
+| Multi-clock | Declared clocks and off levels; one capture domain per pattern (synchronous groups and unrelated domains together); cross-domain transition paths excluded |
 | Design rules | `rule_check` — a DFT structural rule check whose rule set continues to grow |
 | PDKs | Sky130 HD (default) and OSU035, via JSON cell maps |
 | Verification | Optional iverilog gate that re-simulates the gate-level netlist against golden outputs |

@@ -150,7 +150,11 @@ held all the load, and has to be exported again. With
 those inputs hold everywhere but the capture (inactive: a scan flop's reset acts
 during shift too). A transition pattern carries `launch`: `loc`, a functional clock
 pulse between the load and the capture, or `los`, one more shift with scan enable on
-and each chain's `launch_scan_in` bit at its scan input. `capture_pi_values` holds the
+and each chain's `launch_scan_in` bit at its scan input. In a design with more than one
+capture set (see [`[clocks]`](configuration.md)), every pattern carries
+`capture_clocks`, the scan clocks its launch and capture pulse: the others stay at their
+off levels, their flops holding the load, while the load and unload shift every chain.
+`capture_pi_values` holds the
 primary inputs' values and the primary outputs' expected values at the capture
 (but an output a blackbox's unknown value reaches); a bus port's bits are named
 `port[i]`. With `[scan] test_setup`, every pattern carries the program as `setup`, the cycles to give before everything else. An EXTEST pattern of the wrapper `ff.py wrap` puts on loads and unloads

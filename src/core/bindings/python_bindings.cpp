@@ -475,14 +475,15 @@ py::dict solve_scan_los_transition_fault_atpg(
     bool cone_restrict = true, int64_t net_index_override = -1,
     int seed_width = 0, const atpg::SeedRows& seeded_inputs = {},
     const atpg::SeedRows& seeded_heads = {},
-    const atpg::SeedDefs& seed_defs = {}) {
+    const atpg::SeedDefs& seed_defs = {},
+    const std::map<std::string, int64_t>& select_nets = {}) {
   const atpg::SolveTransitionResult result =
       atpg::solve_scan_los_transition_fault_for_db(
           json_path, cell_map_path, db_path, fault_id, couple_ports,
           head_ppi_ports, blocked_patterns, conflict_limit, sat_timeout_seconds,
           unsupported_policy, blackbox_instances, cone_restrict,
           net_index_override, seed_width, seeded_inputs, seeded_heads,
-          seed_defs);
+          seed_defs, select_nets);
   py::dict out;
   out["result"] = result.result;
   out["launch"] = result.launch;
@@ -1297,7 +1298,8 @@ PYBIND11_MODULE(_faultflow_core, m) {
         py::arg("seed_width") = 0,
         py::arg("seeded_inputs") = faultflow::atpg::SeedRows{},
         py::arg("seeded_heads") = faultflow::atpg::SeedRows{},
-        py::arg("seed_defs") = faultflow::atpg::SeedDefs{});
+        py::arg("seed_defs") = faultflow::atpg::SeedDefs{},
+        py::arg("select_nets") = std::map<std::string, int64_t>{});
   m.def("verify_transition_candidate", &faultflow::verify_transition_candidate,
         py::arg("json_path"), py::arg("cell_map_path"), py::arg("db_path"),
         py::arg("fault_id"), py::arg("launch"), py::arg("capture"),

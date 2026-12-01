@@ -21,7 +21,6 @@ def reduced_protocol_matches(
     loc_two_capture: bool = False,
     los_two_capture: bool = False,
     los_launch_scan_in: dict[int, bool] | None = None,
-    active_clock_ports: list[str] | None = None,
 ) -> bool:
     verify_golden_scan_protocol(
         cfg,
@@ -35,7 +34,6 @@ def reduced_protocol_matches(
         loc_two_capture=loc_two_capture,
         los_two_capture=los_two_capture,
         los_launch_scan_in=los_launch_scan_in,
-        active_clock_ports=active_clock_ports,
     )
     return True
 
@@ -53,7 +51,6 @@ def verify_golden_scan_protocol(
     loc_two_capture: bool = False,
     los_two_capture: bool = False,
     los_launch_scan_in: dict[int, bool] | None = None,
-    active_clock_ports: list[str] | None = None,
 ) -> None:
     from faultflow.runner.runner import RunnerError, _load_core
 
@@ -101,7 +98,8 @@ def verify_golden_scan_protocol(
             loc_two_capture=loc_two_capture,
             los_two_capture=los_two_capture,
             los_launch_scan_in=los_launch_scan_in or {},
-            active_clock_ports=active_clock_ports or [],
+            # Its capture set's clocks alone pulse at its launch and capture.
+            active_clock_ports=list(pattern.capture_clocks or []),
             preamble_cycles=pattern.preamble_cycles,
             shift_pi_values=pattern.shift_pi_values,
             setup_cycles=setup_request(pattern.setup),

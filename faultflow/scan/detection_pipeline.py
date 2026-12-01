@@ -57,6 +57,7 @@ from faultflow.scan.atpg_view import (
     make_blackbox_transparent,
     make_nonscan_free,
 )
+from faultflow.scan.capture_sets import selected_set
 from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.manifest import (
     clock_path_nets,
@@ -182,6 +183,10 @@ class ScanPipelineContext:
     # The test setup program ([scan] test_setup, faultflow.scan.setup): every
     # pattern starts with it (_serialize). Empty: none.
     setup: tuple[SetupCycle, ...] = ()
+    # The view's capture sets (faultflow.scan.capture_sets): with more than one,
+    # each pattern pulses the one its select inputs pick (_serialize). Empty or
+    # one: every clock.
+    capture_sets: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass
@@ -262,6 +267,7 @@ def build_scan_pipeline_context(
     wrapper: dict[str, Any] | None = None,
     wrapper_scope: str | None = None,
     setup: tuple[SetupCycle, ...] = (),
+    capture_sets: Sequence[Sequence[str]] = (),
 ) -> ScanPipelineContext:
     q_stems = {
         str(entry["boundary"]["q_stem_site_key"])
@@ -344,6 +350,7 @@ def build_scan_pipeline_context(
         wrapper=wrapper,
         wrapper_scope=wrapper_scope,
         setup=tuple(setup),
+        capture_sets=tuple(tuple(members) for members in capture_sets),
     )
 
 
@@ -515,6 +522,9 @@ def _protocol_fault_sim_kwargs(
         "preamble_cycles": pattern.preamble_cycles,
         "shift_pi_values": dict(pattern.shift_pi_values),
         "setup_cycles": setup_request(pattern.setup),
+        # Its capture set's clocks alone pulse at its launch and capture (empty:
+        # every clock).
+        "active_clock_ports": list(pattern.capture_clocks or []),
     }
 
 
@@ -569,6 +579,7 @@ def _serialize(
         ctx.manifest,
         masked_ppo_ports=ctx.x_mask.ppo_ports,
         masked_outputs=ctx.x_mask.outputs,
+        capture_sets=ctx.capture_sets,
     )
     preamble = ctx.nonscan.preamble if ctx.nonscan is not None else 0
     if ctx.decompressor is not None:
@@ -979,6 +990,7 @@ def _testable_on_twin(
     los: bool,
     los_couple_ports: list[tuple[str, str]],
     los_head_ports: list[str],
+    los_selects: dict[str, int] | None = None,
 ) -> bool:
     """Re-solve a fault that is UNSAT in the scan ATPG view on a twin of it,
     where what the view ties is free and what it leaves unread observed: False
@@ -1002,6 +1014,7 @@ def _testable_on_twin(
             unsupported,
             cone_restrict=cone_restrict,
             net_index_override=index,
+            select_nets=los_selects or {},
         )
     elif transition:
         solved = core.solve_scan_transition_fault_atpg(
@@ -1082,7 +1095,6 @@ def _check_compaction_distinguishable(
     is_loc: bool,
     is_los: bool,
     head_bits: dict[int, bool],
-    active_clock_ports: list[str] | None,
     active_rows: list[_FaultRow],
     generic_site_index: dict[str, int],
     passed_fault_ids: list[int],
@@ -1135,7 +1147,6 @@ def _check_compaction_distinguishable(
             loc_two_capture=is_loc,
             los_two_capture=is_los,
             los_launch_scan_in=head_bits,
-            active_clock_ports=active_clock_ports or [],
             capture_diffs=True,
             **base_kwargs,
         )
@@ -1281,14 +1292,28 @@ def build_los_couples(
     return couple_ports, head_ports, head_by_chain
 
 
+def los_select_nets(pseudo_port_map: dict[str, dict[str, Any]]) -> dict[str, int]:
+    """Per scan flop's PPI port, the view net that is 1 while its capture set is
+    selected (faultflow.scan.capture_sets): the LOS launch shift moves it only
+    then. Empty with one capture set: every flop shifts."""
+    return {
+        str(entry["ppi_port"]): int(entry["capture_select_net_id"])
+        for entry in pseudo_port_map.values()
+        if entry.get("capture_select_net_id") is not None
+    }
+
+
 def _derive_los_capture(
     launch_vector: dict[str, bool],
     head_scan_in_by_chain: dict[int, bool],
     pseudo_port_map: dict[str, dict[str, Any]],
+    capture_count: int = 1,
 ) -> dict[str, bool]:
     """LOS capture vector V2 over reduced PIs: each scan FF's capture-frame PPI is
     its chain predecessor's LAUNCH PPI (the shift V2[p]=V1[p-1]); the chain head's
-    PPI is the fresh launch scan-in bit; real PIs are held from V1."""
+    PPI is the fresh launch scan-in bit; real PIs are held from V1. With
+    `capture_count` capture sets, the launch shift pulses the selected set's
+    clocks alone: a flop of another set holds its launch value."""
     capture = {
         name: bool(value)
         for name, value in launch_vector.items()
@@ -1298,11 +1323,14 @@ def _derive_los_capture(
         (int(e["chain_id"]), int(e["position_in_chain"])): e
         for e in pseudo_port_map.values()
     }
+    selected = selected_set(launch_vector, capture_count) if capture_count > 1 else None
     for entry in pseudo_port_map.values():
         chain = int(entry["chain_id"])
         pos = int(entry["position_in_chain"])
         ppi = str(entry["ppi_port"])
-        if pos == 0:
+        if selected is not None and int(entry["capture_set"]) != selected:
+            capture[ppi] = bool(launch_vector.get(ppi, False))
+        elif pos == 0:
             capture[ppi] = bool(head_scan_in_by_chain.get(chain, False))
         else:
             pred = by_pos[(chain, pos - 1)]
@@ -1334,7 +1362,6 @@ def _process_scan_candidate(
     launch_mode: str = "loc",
     los_head_scan_in: dict[int, bool] | None = None,
     candidate_key: str | None = None,
-    active_clock_ports: list[str] | None = None,
     seed: Sequence[bool] | None = None,
     new_blocks: list[tuple[int, str]] | None = None,
     detections: list[int] | None = None,
@@ -1403,7 +1430,10 @@ def _process_scan_candidate(
     if transition:
         if is_los:
             capture_vector = _derive_los_capture(
-                vector, head_bits, scan_ctx.pseudo_port_map
+                vector,
+                head_bits,
+                scan_ctx.pseudo_port_map,
+                len(scan_ctx.capture_sets),
             )
         else:
             capture_vector = _derive_loc_capture(
@@ -1481,7 +1511,6 @@ def _process_scan_candidate(
             loc_two_capture=is_loc,
             los_two_capture=is_los,
             los_launch_scan_in=head_bits,
-            active_clock_ports=active_clock_ports,
         )
     except Exception as exc:
         conn.execute(
@@ -1684,7 +1713,6 @@ def _process_scan_candidate(
                         loc_two_capture=is_loc,
                         los_two_capture=is_los,
                         los_launch_scan_in=head_bits,
-                        active_clock_ports=active_clock_ports or [],
                         **protocol_fault_sim_kwargs,
                     )
                 )
@@ -1739,7 +1767,6 @@ def _process_scan_candidate(
                     loc_two_capture=is_loc,
                     los_two_capture=is_los,
                     los_launch_scan_in=head_bits,
-                    active_clock_ports=active_clock_ports or [],
                     sim_threads=sim_threads,
                     **protocol_fault_sim_kwargs,
                 )
@@ -1775,7 +1802,6 @@ def _process_scan_candidate(
             is_loc,
             is_los,
             head_bits,
-            active_clock_ports,
             active_rows,
             generic_site_index,
             passed_fault_ids,
@@ -1872,10 +1898,13 @@ def run_progressive_scan_atpg(
     los_couple_ports: list[tuple[str, str]] = []
     los_head_ports: list[str] = []
     los_head_by_chain: dict[int, str] = {}
+    # With capture sets, a flop shifts at the launch only in its set.
+    los_selects: dict[str, int] = {}
     if los:
         los_couple_ports, los_head_ports, los_head_by_chain = build_los_couples(
             scan_ctx.pseudo_port_map
         )
+        los_selects = los_select_nets(scan_ctx.pseudo_port_map)
 
     core = _load_core()
     if core is None:
@@ -2275,6 +2304,7 @@ def run_progressive_scan_atpg(
                     tier.seconds,
                     unsupported,
                     cone_restrict=cfg.atpg.cone_restrict,
+                    select_nets=los_selects,
                     **seed,
                 )
             )
@@ -2364,6 +2394,7 @@ def run_progressive_scan_atpg(
                 list(los_head_ports) if los else [],
                 [],  # bb_instances: the reduced view models blackboxes opaque
                 cfg.atpg.incremental_sat,  # scan_stuck_at ignores it for now
+                dict(los_selects),
             )
             for row in dispatch_rows
         ]
@@ -2767,6 +2798,7 @@ def run_progressive_scan_atpg(
                             los=los,
                             los_couple_ports=los_couple_ports,
                             los_head_ports=los_head_ports,
+                            los_selects=los_selects,
                         ):
                             untestable = label
                             break
@@ -2936,7 +2968,10 @@ def _grade_launch_candidate(
     )
     if is_los:
         capture_vector = _derive_los_capture(
-            vector, head_bits, scan_ctx.pseudo_port_map
+            vector,
+            head_bits,
+            scan_ctx.pseudo_port_map,
+            len(scan_ctx.capture_sets),
         )
     else:
         capture_vector = _derive_loc_capture(

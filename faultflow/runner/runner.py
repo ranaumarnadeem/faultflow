@@ -57,6 +57,11 @@ from faultflow.scan import (
 from faultflow.rule_check.model import RuleCheckReport
 from faultflow.scan.checks import Transparent, check_scan_structure
 from faultflow.scan.atpg_view import build_scan_atpg_view
+from faultflow.scan.capture_sets import (
+    CaptureSets,
+    capture_crossings,
+    plan_capture_sets,
+)
 from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.clock_gates import clock_path_problems
 from faultflow.scan.clocks import resolve_declared_clocks
@@ -468,6 +473,48 @@ class Runner:
                 self.cfg.clocks,
                 self.cfg.clock_groups,
                 implicit=[wrapper_clock_port] if wrapper_clock_port else (),
+            )
+        except ScanError as exc:
+            raise RunnerError(str(exc)) from exc
+
+    def _capture_sets(
+        self,
+        cfg: FaultflowConfig,
+        manifest: dict[str, Any],
+        generic_json: Path,
+        view: dict[str, Any],
+        pseudo_port_map: dict[str, dict[str, Any]],
+    ) -> CaptureSets:
+        """The campaign's capture sets (faultflow.scan.capture_sets), planned from
+        the data paths `view` (built without them) has between the domains."""
+        ports = manifest_clock_ports(manifest, generic_json, error_cls=RunnerError)
+        if len(ports) < 2:
+            return (tuple(ports),)
+        core = _load_core()
+        if core is None:
+            raise RunnerError(
+                "C++ extension _faultflow_core is required. "
+                "Run: cmake --build build -- -j2"
+            )
+        # A file of its own: the core's graph cache keys a path by its size and
+        # time, and the view is written again at its own path.
+        path = self.cfg.intermediate_dir / "scan_atpg_view.domains.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(view), encoding="utf-8")
+        try:
+            crossings = capture_crossings(
+                core,
+                path,
+                resolve_scan_cell_map(cfg),
+                cfg.simulation.unsupported_cells,
+                pseudo_port_map,
+                dict(zip(manifest_clock_net_ids(manifest), ports)),
+            )
+        finally:
+            path.unlink(missing_ok=True)
+        try:
+            return plan_capture_sets(
+                ports, manifest_clock_off_states(manifest), cfg.clock_groups, crossings
             )
         except ScanError as exc:
             raise RunnerError(str(exc)) from exc
@@ -2304,6 +2351,7 @@ class Runner:
             self.cfg.top,
             manifest,
             holds=dict(self.cfg.scan.hold),
+            groups=self.cfg.clock_groups,
         )
         txt_path = self.cfg.output_dir / "rule_check.rpt"
         json_path = self.cfg.output_dir / "rule_check.json"
@@ -3317,6 +3365,19 @@ class Runner:
             blackbox_instances=cfg.scan_boundary_instances,
             nonscan=nonscan,
         )
+        # One capture domain per pattern (faultflow.scan.capture_sets): planned on
+        # this view; with more than one set, the view selects the set.
+        capture_sets = self._capture_sets(
+            cfg, run_manifest, generic_json, view, pseudo_port_map
+        )
+        if len(capture_sets) > 1:
+            view, pseudo_port_map = build_scan_atpg_view(
+                _load_json_object(generic_json),
+                run_manifest,
+                blackbox_instances=cfg.scan_boundary_instances,
+                nonscan=nonscan,
+                capture_sets=capture_sets,
+            )
 
         atpg_view_path = self.cfg.intermediate_dir / "scan_atpg_view.json"
         pseudo_map_path = self.cfg.intermediate_dir / "scan_pseudo_port_map.json"
@@ -3366,6 +3427,7 @@ class Runner:
             wrapper=wrapper if scope is not None else None,
             wrapper_scope=scope,
             setup=setup,
+            capture_sets=capture_sets,
         )
 
         from faultflow.scan.atpg_view import ATPG_VIEW_SCHEMA_VER

@@ -303,16 +303,20 @@ def _pattern_cycles(
             {pin: seq[t] if t < len(seq) else 0 for pin, seq in words.items()}
         )
         own.append(Cycle(index, "load", values, {}))
+    # Its launch and capture pulse its capture set's clocks alone; the load and
+    # unload shift every chain.
+    pulsed = _capture_clocks(chip, pattern, index)
     launch = str(pattern.get("launch", ""))
     if launch == "loc":
-        own.append(Cycle(index, "launch", dict(capture), {}))
+        own.append(Cycle(index, "launch", dict(capture), {}, clocks=pulsed))
     elif launch == "los":
         heads = {c: [b] for c, b in pattern.get("launch_scan_in", {}).items()}
-        own.append(Cycle(index, "launch", _shifting(chip, shift, heads, 0), {}))
+        launched = _shifting(chip, shift, heads, 0)
+        own.append(Cycle(index, "launch", launched, {}, clocks=pulsed))
     elif launch:
         raise ScanError(f"pattern {index}: unknown launch {launch!r}")
     strobed = {n: int(v) for n, v in given.items() if n in outputs}
-    own.append(Cycle(index, "capture", dict(capture), dict(strobed)))
+    own.append(Cycle(index, "capture", dict(capture), dict(strobed), clocks=pulsed))
     for t in range(shifts):
         shifting = _shifting(chip, shift, {}, t)
         unload = _unloaded(chip, pattern, t)
@@ -357,6 +361,24 @@ def _setup_cycles(
             )
         )
     return found
+
+
+def _capture_clocks(
+    chip: Chip, pattern: Mapping[str, Any], index: int
+) -> tuple[str, ...] | None:
+    """The scan clocks pattern `index`'s launch and capture pulse, sorted (its
+    capture set, ScanPattern.capture_clocks); None: all of them."""
+    raw = pattern.get("capture_clocks")
+    if raw is None:
+        return None
+    clocks = tuple(sorted(str(clock) for clock in raw))
+    stray = [clock for clock in clocks if clock not in chip.clocks]
+    if stray or not clocks:
+        raise ScanError(
+            f"pattern {index}: capture clocks {', '.join(clocks) or 'none'} aren't "
+            f"scan clocks ({', '.join(chip.clocks)})"
+        )
+    return None if set(clocks) == set(chip.clocks) else clocks
 
 
 def _shift_length(chip: Chip, pattern: Mapping[str, Any], index: int) -> int:
