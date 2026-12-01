@@ -15,6 +15,7 @@ from faultflow.scan.manifest import (
     clock_path_cells,
     clock_path_nets,
     manifest_clock_net_ids,
+    manifest_clock_off_states,
     manifest_clock_ports,
 )
 from faultflow.scan.stitch import (
@@ -834,15 +835,19 @@ def _clock_read_as_data(module: dict[str, Any], manifest: dict[str, Any]) -> boo
 
 
 def _tie_clocks_read_as_data(module: dict[str, Any], manifest: dict[str, Any]) -> None:
-    """A scan clock is 0 whenever logic settles for a capture or an output is
-    strobed: it pulses after the strobe. Left an input of the view, ATPG would find
-    patterns with it at 1 that no scan test can apply, so when something reads one
-    as data its port goes and a tie drives its net, as a held input's does. The hold
-    twin frees that tie: a fault only a clock at 1 could test isn't redundant. A bus
-    with a clock bit stays as the patterns name its bits: one port each."""
+    """A scan clock is at its off level ([clocks] off; 0 unless declared) whenever
+    logic settles for a capture or an output is strobed: it pulses after the strobe.
+    Left an input of the view, ATPG would find patterns with it at the other level
+    that no scan test can apply, so when something reads one as data its port goes
+    and a tie to its off level drives its net, as a held input's does. The hold
+    twin frees that tie: a fault only the other level could test isn't redundant. A
+    bus with a clock bit stays as the patterns name its bits: one port each."""
     if not _clock_read_as_data(module, manifest):
         return
-    clocks = set(manifest_clock_net_ids(manifest))
+    off = dict(
+        zip(manifest_clock_net_ids(manifest), manifest_clock_off_states(manifest))
+    )
+    clocks = set(off)
     ports = module.get("ports", {})
     cells = module.get("cells", {})
     for name, port in list(ports.items()):
@@ -853,7 +858,7 @@ def _tie_clocks_read_as_data(module: dict[str, Any], manifest: dict[str, Any]) -
         for index, bit in enumerate(bits):
             bit_name = name if len(bits) == 1 else f"{name}[{index}]"
             if bit in clocks:
-                cells[f"{HOLD_TIE_PREFIX}{bit_name}"] = _tie(0, bit, {})
+                cells[f"{HOLD_TIE_PREFIX}{bit_name}"] = _tie(off[bit], bit, {})
             else:
                 ports[bit_name] = {"direction": "input", "bits": [bit]}
 

@@ -281,9 +281,11 @@ def test_a_clock_on_a_bit_of_a_bus_is_exported_by_that_bit(
         encoding="utf-8",
     )
     ofs = tmp_path / "ck.ofs"
+    # Two scan clocks must be declared: the bus by name declares both bits.
+    declared = "[clocks]\nports = clk\n\n" if len(clocks) > 1 else ""
     ofs.write_text(
         f"[design]\nnetlist = {rtl}\ncell_lib = {CELL_MAP}\nliberty = {LIBERTY}\n\n"
-        f"[scan]\nchains = {len(clocks)}\n",
+        f"{declared}[scan]\nchains = {len(clocks)}\n",
         encoding="utf-8",
     )
     patterns = tmp_path / "patterns.json"

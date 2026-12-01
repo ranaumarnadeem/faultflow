@@ -159,6 +159,19 @@ def wrapper_record(
     return record
 
 
+def wrapper_clock(manifest: Mapping[str, Any]) -> str | None:
+    """WRCK, the clock port FaultFlow's IEEE 1500 wrapper adds with its WSP, of a
+    scan manifest's wrapper -- a block's (wrapper_record) or a SoC's
+    (faultflow.project.soc_wrapper) -- or None: no wrapper, or one set by mode
+    pins, which runs on a clock of the core's ([wrap] clock)."""
+    wrapper = manifest.get("wrapper")
+    if not isinstance(wrapper, Mapping) or wrapper.get("control") != "wsp":
+        return None
+    if "blocks" in wrapper:
+        return str(wrapper["wsp"]["wrck"])
+    return str(wrapper["clock"]["port"])
+
+
 def mode_holds(manifest: Mapping[str, Any], mode: str) -> dict[str, int]:
     """The inputs a scan test in ``mode`` holds for the wrapper, and their values:
     its mode pins -- or, with a WSP, the WSP's inputs, the same in every mode

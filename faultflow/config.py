@@ -527,11 +527,13 @@ class CompactionConfig:
 
 @dataclass(frozen=True)
 class ClockSpec:
-    """A declared clock domain (Phase 6, `add_clock` / `[clocks]`).
+    """A declared scan clock (`add_clock` / `[clocks] ports`).
 
-    ``off_state`` is the clock's inactive level (0 for active-high/posedge,
-    1 for a negedge clock); the test protocol returns each clock to its
-    off-state between pulses.
+    ``off_state`` is the level the clock idles at between pulses (0: idles low,
+    pulses high; 1: idles high, pulses low). ``ff.py scan`` records it in the
+    scan manifest; the protocol, the STIL and the tester program apply it. A
+    design with more than one scan clock must declare each
+    (scan/clocks.py: resolve_declared_clocks).
     """
 
     port: str

@@ -61,6 +61,7 @@ from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.manifest import (
     clock_path_nets,
     manifest_clock_net_ids,
+    manifest_clock_off_states,
     manifest_clock_ports,
 )
 from faultflow.scan.stitch import _top_module
@@ -160,6 +161,9 @@ class ScanPipelineContext:
     # candidate -- a real cost at scale (the "Python per-candidate JSON
     # re-parse in _protocol_fault_sim_kwargs" lever from cva6_perf_roadmap.md).
     clock_ports: list[str] = field(default_factory=list)
+    # Each clock's off level, in clock_ports' order: the level it idles at
+    # between pulses ([clocks] off, recorded in the manifest by ff.py scan).
+    clock_off_states: list[bool] = field(default_factory=list)
     # The observation points a blackbox output's unknown value reaches, for
     # this campaign's launch mode (faultflow.scan.x_mask): no detection credit,
     # no SAT target, don't-care in every pattern. Empty without blackboxes.
@@ -329,6 +333,7 @@ def build_scan_pipeline_context(
         seeded_heads=seeded_heads,
         compaction_map=compaction_map,
         clock_ports=clock_ports,
+        clock_off_states=[bool(level) for level in manifest_clock_off_states(manifest)],
         x_mask=x_mask if x_mask is not None else XMask(),
         nonscan=nonscan,
         input_holds=(
@@ -495,6 +500,7 @@ def _protocol_fault_sim_kwargs(
         raise RunnerError("manifest scan_inputs/scan_outputs must be lists")
     return {
         "clock_ports": ctx.clock_ports,
+        "clock_off_states": list(ctx.clock_off_states),
         "scan_enable_port": str(ctx.manifest["scan_enable"]),
         "scan_input_ports": [str(name) for name in scan_inputs],
         "scan_output_ports": [str(name) for name in scan_outputs],

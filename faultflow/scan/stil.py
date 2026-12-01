@@ -70,6 +70,15 @@ class _Groups:
     so: list[str]
     clk: list[str]
     se: str
+    # Each clock's off level, in clk's order ([clocks] off): 0 idles low and
+    # pulses high (waveform characters 0, P), 1 idles high and pulses low (1, N).
+    clk_off: list[int]
+
+    def idle(self) -> str:
+        return "".join("1" if off else "0" for off in self.clk_off)
+
+    def pulse(self) -> str:
+        return "".join("N" if off else "P" for off in self.clk_off)
 
 
 def _groups(chip: Chip) -> _Groups:
@@ -84,6 +93,7 @@ def _groups(chip: Chip) -> _Groups:
         so=so,
         clk=clk,
         se=chip.scan_enable,
+        clk_off=[int(chip.clock_off.get(clock, 0)) for clock in clk],
     )
 
 
@@ -156,10 +166,18 @@ def write_stil(
     for group in ("_pi", "_si", "_se"):
         if group in present:
             lines.append(f"            {_quoted(group)} {{ 01 {{ '0ns' D/U; }} }}")
-    lines.append(
-        f"            {_quoted('_clk')} {{ 0P {{ '0ns' D; "
-        f"'{timing.clock_rise}ns' D/U; '{timing.clock_fall}ns' D; }} }}"
-    )
+    if any(groups.clk_off):
+        # A clock that idles high (1) pulses low at the rise time and back high at
+        # the fall time (N): its flops capture on the rise that ends the pulse.
+        lines.append(
+            f"            {_quoted('_clk')} {{ 0P1N {{ '0ns' D/D/U/U; "
+            f"'{timing.clock_rise}ns' D/U/U/D; '{timing.clock_fall}ns' D/D/U/U; }} }}"
+        )
+    else:
+        lines.append(
+            f"            {_quoted('_clk')} {{ 0P {{ '0ns' D; "
+            f"'{timing.clock_rise}ns' D/U; '{timing.clock_fall}ns' D; }} }}"
+        )
     for group in ("_po", "_so"):
         if group in present:
             lines.append(
@@ -186,7 +204,7 @@ def write_stil(
         f"        C {{ {_assign(held)} }}",
     ]
     shifted = [("_si", "#" * len(groups.si))] if groups.si else []
-    shifted += [("_so", "#" * len(groups.so)), ("_clk", "P" * len(groups.clk))]
+    shifted += [("_so", "#" * len(groups.so)), ("_clk", groups.pulse())]
     lines += [f"        Shift {{ V {{ {_assign(shifted)} }} }}", "    }", "}", ""]
     if setup:
         lines += [
@@ -212,11 +230,16 @@ def _setup_run(program: Sequence[Cycle]) -> list[Cycle]:
     return []
 
 
-def _clock_data(cycle: Cycle, clocks: Sequence[str]) -> str:
-    """Each scan clock's waveform character in `cycle`: P where it pulses."""
+def _clock_data(cycle: Cycle, groups: _Groups) -> str:
+    """Each scan clock's waveform character in `cycle`: P (N for a clock idling
+    high) where it pulses, 0 (1) where it idles."""
     return "".join(
-        "P" if cycle.pulse and (cycle.clocks is None or clock in cycle.clocks) else "0"
-        for clock in clocks
+        (
+            pulse
+            if cycle.pulse and (cycle.clocks is None or clock in cycle.clocks)
+            else idle
+        )
+        for clock, pulse, idle in zip(groups.clk, groups.pulse(), groups.idle())
     )
 
 
@@ -229,7 +252,7 @@ def _full_vector(cycle: Cycle, groups: _Groups) -> list[tuple[str, str]]:
         ("_se", _drive(cycle, [groups.se])),
         ("_po", _compare(cycle, groups.po)),
         ("_so", _compare(cycle, groups.so)),
-        ("_clk", _clock_data(cycle, groups.clk)),
+        ("_clk", _clock_data(cycle, groups)),
     ]
 
 
@@ -321,7 +344,7 @@ class _Patterns:
                 ("_so", "X" * len(groups.so)),
             ]
         )
-        pulse = "P" * len(groups.clk)
+        pulse = groups.pulse()
         self.lines.append(
             f"    Loop {len(cycles)} {{ V {{ {_assign([('_clk', pulse)])} }} }}"
         )

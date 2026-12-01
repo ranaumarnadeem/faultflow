@@ -59,6 +59,7 @@ from faultflow.scan.checks import Transparent, check_scan_structure
 from faultflow.scan.atpg_view import build_scan_atpg_view
 from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.clock_gates import clock_path_problems
+from faultflow.scan.clocks import resolve_declared_clocks
 from faultflow.scan.compression import (
     ContinuousDecompressor,
     insert_continuous_compression,
@@ -72,7 +73,11 @@ from faultflow.scan.instrument_guard import (
     check_test_instruments,
     manifest_instrument_globs,
 )
-from faultflow.scan.manifest import manifest_clock_net_ids, manifest_clock_ports
+from faultflow.scan.manifest import (
+    manifest_clock_net_ids,
+    manifest_clock_off_states,
+    manifest_clock_ports,
+)
 from faultflow.scan.reports import (
     format_dry_run,
     hash_file,
@@ -107,6 +112,7 @@ from faultflow.wrap.record import (
     mode_holds,
     mode_setup,
     serial_nets,
+    wrapper_clock,
     wrapper_record,
 )
 from faultflow.wrap.serial import (
@@ -445,6 +451,44 @@ class Runner:
             conn, campaign_type or self._campaign_type(scan), payload
         )
 
+    def _declared_clock_off_states(
+        self,
+        scan_clock_ports: list[str],
+        module: dict[str, Any],
+        wrapper_clock_port: str | None = None,
+    ) -> tuple[int, ...]:
+        """[clocks] checked against the scan clocks (faultflow.scan.clocks): each
+        scan clock's off level, or RunnerError. `wrapper_clock_port`: the IEEE
+        1500 wrapper's clock, FaultFlow's own (declared already)."""
+        inputs = [name for name, _ in port_bits(module, "input")]
+        try:
+            return resolve_declared_clocks(
+                scan_clock_ports,
+                inputs,
+                self.cfg.clocks,
+                self.cfg.clock_groups,
+                implicit=[wrapper_clock_port] if wrapper_clock_port else (),
+            )
+        except ScanError as exc:
+            raise RunnerError(str(exc)) from exc
+
+    def _check_manifest_clocks(
+        self, manifest: dict[str, Any], module: dict[str, Any]
+    ) -> None:
+        """The scan manifest's clocks are the config's: a [clocks] edited after
+        `ff.py scan` (an off level, a clock declared or dropped) would grade with
+        levels the scanned netlist's manifest doesn't record."""
+        ports = manifest_clock_ports(manifest, module=module, error_cls=RunnerError)
+        wanted = list(
+            self._declared_clock_off_states(ports, module, wrapper_clock(manifest))
+        )
+        # A manifest that records none reads every clock at 0.
+        if manifest_clock_off_states(manifest) != wanted:
+            raise RunnerError(
+                "[clocks] differs from what ff.py scan recorded in the scan manifest "
+                "(the clocks' off levels): re-run ff.py scan"
+            )
+
     def _config_fingerprint_payload(self) -> dict[str, object]:
         payload: dict[str, object] = {
             "top": self.cfg.top,
@@ -510,6 +554,16 @@ class Runner:
                 self.cfg.compression.effective_ring_width
             )
             payload["compression_warmup"] = self.cfg.compression.effective_warmup
+        if self.cfg.clocks:
+            # The declared clocks' off levels are the levels every scan test holds
+            # them at between pulses. Keyed only when declared, so a design
+            # without [clocks] keeps its config_hash.
+            payload["clocks"] = [
+                [clock.port, clock.off_state] for clock in self.cfg.clocks
+            ]
+        if self.cfg.clock_groups:
+            # Clocks pulsed together decide which faults are cross-domain.
+            payload["clock_groups"] = [list(group) for group in self.cfg.clock_groups]
         if self.cfg.simulation.unsupported_cells == "blackbox":
             # The cells this leaves out have unknown outputs: nothing they reach
             # is credited, and what only they block is blackbox_unresolved. A
@@ -852,6 +906,13 @@ class Runner:
             raise RunnerError(str(exc)) from exc
         if wrapper is not None:
             manifest["wrapper"] = wrapper
+        off_states = self._declared_clock_off_states(
+            list(result.clock_ports), stitched, wrapper_clock(manifest)
+        )
+        if self.cfg.clocks:
+            # The level each scan clock idles at in every scan test (an
+            # undeclared single-clock design's manifest stays as it was: 0).
+            manifest["clock_off_states"] = list(off_states)
         write_scan_artifacts(
             self.cfg.manifests_dir,
             scan_report_path or self.cfg.scan_report_path,
@@ -2045,6 +2106,8 @@ class Runner:
         if not manifest_path.exists():
             raise RunnerError(f"scan manifest not found: {manifest_path}")
         manifest = load_manifest(manifest_path)
+        _, scanned = _json_top_module(Path(str(manifest["generic_json"])), self.cfg.top)
+        self._check_manifest_clocks(manifest, scanned)
         structural = check_scan_structure(
             manifest,
             require_techmap=require_techmap,
@@ -2702,6 +2765,8 @@ class Runner:
             raise RunnerError(
                 "generic scanned JSON hash does not match scan_manifest.json"
             )
+        _, scanned = _json_top_module(generic_json, self.cfg.top)
+        self._check_manifest_clocks(manifest, scanned)
         latest = manifest.get("latest_check")
         if not isinstance(latest, dict) or latest.get("status") != "PASS":
             raise RunnerError(

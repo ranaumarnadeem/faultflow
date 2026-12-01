@@ -239,13 +239,21 @@ OpenTestability.
 
 ## `[clocks]`
 
-Declare multiple clock domains (also settable interactively with `add_clock`, or
-one-shot from the CLI with `add-clock`).
+Declare the design's scan clocks (also settable interactively with `add_clock`, or
+one-shot from the CLI with `add-clock`). A design whose flip-flops run on more than one
+scan clock must declare every one of them, or `ff.py scan` refuses it, naming the
+clocks it found; a single-clock design needs no declaration (its clock then idles low).
+WRCK, the clock port FaultFlow's IEEE 1500 wrapper adds with its WSP (`[wrap] control =
+wsp`), is declared already, at 0, and doesn't count: a wrapped single-clock core still
+declares nothing. A bus port declared by
+name (`clk`) declares each of its bits (`clk[0]`, `clk[1]`); a bit's own entry wins.
+`ff.py scan` records each clock's off level in the scan manifest, and `scan-check` and
+`sim --scan` refuse a `[clocks]` that has changed since: re-run `ff.py scan`.
 
 | Key | Format | Meaning |
 |---|---|---|
-| `ports` | comma list, e.g. `clk_a, clk_b` | Clock port names |
-| `off` | comma list of `port:0\|1` | Per-port inactive level |
+| `ports` | comma list, e.g. `clk_a, clk_b` | The scan clock ports. Each must be an input of the design; an input with no scan flip-flops on it (a TCK) may be declared too |
+| `off` | comma list of `port:0\|1` | Each clock's off level, the level it idles at between pulses: `0` (the default) idles low and pulses high, `1` idles high and pulses low. Every pattern, the exported STIL (waveform `1`/`N`) and the tester program apply it. A rising-edge flip-flop on a clock that idles high captures at the end of its pulse, after those on clocks that idle low |
 | `groups` | `;`-separated groups, e.g. `clk wrck; clk_b clk_c` | Scan clocks a tester pulses together, at speed: one domain to a transition test, so a path from one to another is tested rather than `excluded_cross_domain`. FaultFlow pulses every scan clock in each capture; a group says the chip's clocks really are synchronous. Each must be a scan clock |
 
 ### The test setup program (`[scan] test_setup`)
@@ -259,9 +267,10 @@ one-shot from the CLI with `add-clock`).
 
 Each cycle sets every input of the scanned chip to the value it gives it (an input is
 named as a pattern names it: the port, or `port[i]` for a bus bit), 0 if it doesn't
-name it -- `[scan] hold` doesn't apply in it. The scan clocks stay low but those in
-`pulse`, which rise at the cycle's end and fall again with the same inputs, so a
-falling-edge flop takes the cycle's inputs, as on a tester. A clock that isn't a scan
+name it -- `[scan] hold` doesn't apply in it. The scan clocks stay at their off levels
+(`[clocks] off`, low by default) but those in `pulse`, which go to the other level at
+the cycle's end and back again with the same inputs, so a flop clocked on the pulse's
+trailing edge takes the cycle's inputs, as on a tester. A clock that isn't a scan
 clock (a TCK) is an input like any other, set as a level. The file is checked when the
 config loads.
 

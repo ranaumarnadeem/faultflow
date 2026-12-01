@@ -67,11 +67,12 @@ COMMAND_HELP = {
     "add_clock": CommandHelp(
         "Project",
         "add_clock PORT [-off 0|1]",
-        "Declare a clock domain",
-        "Registers PORT as a clock. -off sets the inactive level (0=default for "
-        "posedge/active-high, 1 for negedge). A second add_clock for the same port "
-        "replaces the prior entry. Declared clocks take authority over the name "
-        "heuristic for domain identification.",
+        "Declare a scan clock",
+        "Registers PORT as a scan clock. -off sets its off level, where it idles "
+        "between pulses (0, the default: idles low and pulses high; 1: idles high and "
+        "pulses low). A design with more than one scan clock must declare each before "
+        "add_scan, which records the off levels. A second add_clock for the same "
+        "port replaces the prior entry.",
         "A design session (read_netlist not required).",
         "add_clock clk_a\nadd_clock clk_b -off 1",
     ),

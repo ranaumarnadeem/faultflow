@@ -75,7 +75,7 @@ from faultflow.control_trace import (
 )
 from faultflow.coverage.site_key import SiteProvenance, canonical_site_key
 from faultflow.scan.errors import ScanError
-from faultflow.scan.manifest import manifest_clock_net_ids
+from faultflow.scan.manifest import manifest_clock_net_ids, manifest_clock_off_states
 from faultflow.scan.setup import SetupCycle, check_setup
 from faultflow.scan.setup_sim import SetupSimulator, changed_by
 from faultflow.scan.stitch import PARSED_CONST_NETS
@@ -292,10 +292,12 @@ def analyze_nonscan(
 def scan_clock_off(
     module: Mapping[str, Any], manifest: Mapping[str, Any]
 ) -> dict[str, int]:
-    """Each scan clock input bit of ``module``, by name, and its off level: 0, as
+    """Each scan clock input bit of ``module``, by name, and its off level -- the
+    level it idles at between pulses ([clocks] off, recorded in the manifest), as
     FaultFlow grades and a tester applies (tester_program)."""
-    clocks = set(manifest_clock_net_ids(dict(manifest)))
-    return {name: 0 for name, net in port_bits(module, "input") if net in clocks}
+    nets = manifest_clock_net_ids(dict(manifest))
+    off = dict(zip(nets, manifest_clock_off_states(dict(manifest))))
+    return {name: off[net] for name, net in port_bits(module, "input") if net in off}
 
 
 @dataclass(frozen=True)

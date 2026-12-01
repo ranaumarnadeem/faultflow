@@ -5,7 +5,7 @@ from typing import Any
 
 from faultflow.config import FaultflowConfig
 from faultflow.scan.cell_map import resolve_scan_cell_map
-from faultflow.scan.manifest import manifest_clock_ports
+from faultflow.scan.manifest import manifest_clock_off_states, manifest_clock_ports
 from faultflow.scan.protocol import ScanPattern
 from faultflow.scan.setup import setup_request
 
@@ -65,6 +65,7 @@ def verify_golden_scan_protocol(
         )
 
     clock_ports = manifest_clock_ports(manifest, generic_json, error_cls=RunnerError)
+    clock_off_states = [bool(level) for level in manifest_clock_off_states(manifest)]
 
     scan_inputs = manifest.get("scan_inputs", [])
     scan_outputs = manifest.get("scan_outputs", [])
@@ -87,6 +88,7 @@ def verify_golden_scan_protocol(
             str(generic_json),
             str(cell_map),
             clock_ports,
+            clock_off_states=clock_off_states,
             scan_enable_port=scan_enable,
             scan_input_ports=scan_input_ports,
             scan_output_ports=scan_output_ports,
