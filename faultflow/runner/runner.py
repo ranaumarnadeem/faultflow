@@ -897,6 +897,7 @@ class Runner:
                 nonscan_cells=self.cfg.scan.nonscan_cells,
                 wrapper_chains=self.cfg.scan.wrapper_chains,
                 holds=dict(self.cfg.scan.hold),
+                test_mode_port=self.cfg.scan.test_mode_port,
             )
             log.info(
                 "scan   inserted  %d chains  %d scan cells  %.1fs",
@@ -1671,11 +1672,31 @@ class Runner:
         }
         return path, run_manifest, chains, box.cores
 
+    def _test_mode_hold(self, manifest: Mapping[str, Any]) -> dict[str, int]:
+        """The test-mode input falling-edge flops' clocks are turned by
+        (stitch._TestModeClocks) at 1, as every scan test holds it; none without
+        one. [scan] hold holding it at 0 is an error."""
+        port = manifest.get("test_mode_port")
+        if not port:
+            return {}
+        user = dict(self.cfg.scan.hold)
+        if user.get(str(port), 1) != 1:
+            raise RunnerError(
+                f"[scan] hold {port}:0 contradicts the scan test, which holds the "
+                f"test-mode input {port} at 1 (falling-edge flops capture on the "
+                "rising edge there)"
+            )
+        return {str(port): 1}
+
     def _holds(self, manifest: Mapping[str, Any]) -> tuple[tuple[str, int], ...]:
-        """[scan] hold, and an IEEE 1500 wrapper's mode pins at the campaign's test
-        mode (faultflow.wrap.record.mode_holds)."""
+        """[scan] hold, the test-mode input at 1 (_test_mode_hold), and an IEEE
+        1500 wrapper's mode pins at the campaign's test mode
+        (faultflow.wrap.record.mode_holds)."""
         try:
-            modes = mode_holds(manifest, str(self.cfg.test_mode))
+            modes = {
+                **mode_holds(manifest, str(self.cfg.test_mode)),
+                **self._test_mode_hold(manifest),
+            }
         except WrapError as exc:
             raise RunnerError(str(exc)) from exc
         user = dict(self.cfg.scan.hold)
@@ -1818,7 +1839,13 @@ class Runner:
         clock_names: list[str],
         extra_inputs: dict[str, bool] | None = None,
         cell_map_path: Path | None = None,
+        lead_high: bool = False,
     ) -> list[dict[str, bool]]:
+        """Each vector as one clock pulse, low then high -- or, `lead_high`, high,
+        low, high: a design with flops on the clocks' falling edge, scanned on
+        test mode (stitch._TestModeClocks), whose original and scanned netlists
+        must see the falling edge in the same cycle (the core's first cycle reads
+        every net's previous value as 0)."""
         core = _load_core()
         if core is None:
             raise RunnerError(
@@ -1836,7 +1863,7 @@ class Runner:
             for clk in clock_names:
                 low[clk] = False
                 high[clk] = True
-            sequences.append([low, high])
+            sequences.append([dict(high), low, high] if lead_high else [low, high])
         cell_map = cell_map_path if cell_map_path is not None else self.cfg.cell_lib
         return list(
             core.fault_free_sequence_outputs(
@@ -1871,6 +1898,9 @@ class Runner:
         )
         scan_extra = {str(manifest["scan_enable"]): False}
         scan_extra.update({name: False for name in scan_inputs})
+        # In function the test-mode input is 0 (stitch._TestModeClocks).
+        if manifest.get("test_mode_port"):
+            scan_extra[str(manifest["test_mode_port"])] = False
         scanned_vectors = VectorSet(
             source=vectors.source,
             input_order=sorted(set(vectors.input_order) | set(scan_extra)),
@@ -1925,6 +1955,7 @@ class Runner:
             vector_source,
         ) = self._scan_normal_mode_context(manifest, vectors_path)
 
+        lead_high = bool(manifest.get("test_mode_port"))
         scanned = self._sequence_outputs(
             generic_json,
             scanned_vectors,
@@ -1932,12 +1963,13 @@ class Runner:
             clock_names,
             extra_inputs=scan_extra,
             cell_map_path=resolve_scan_cell_map(self.cfg),
+            lead_high=lead_high,
         )
         # A chip composed of scanned blocks has no netlist from before scan: an SoC's
         # manifest names the scanned one as its source, with nothing to compare.
         if source_json != generic_json:
             original = self._sequence_outputs(
-                source_json, vectors, output_order, clock_names
+                source_json, vectors, output_order, clock_names, lead_high=lead_high
             )
             if original != scanned:
                 raise RunnerError(
@@ -2017,6 +2049,7 @@ class Runner:
             clock_names,
             extra_inputs=scan_extra,
             cell_map_path=self.cfg.cell_lib,
+            lead_high=bool(manifest.get("test_mode_port")),
         )
         if generic_out != techmap_out:
             raise RunnerError(
@@ -2029,6 +2062,7 @@ class Runner:
             clock_names,
             extra_inputs=scan_extra,
             cell_map_path=self.cfg.cell_lib,
+            lead_high=bool(manifest.get("test_mode_port")),
         )
         if generic_out != sky130_out:
             raise RunnerError(
@@ -2087,6 +2121,7 @@ class Runner:
         except ScanError as exc:
             raise RunnerError(str(exc)) from exc
 
+        lead_high = bool(manifest.get("test_mode_port"))
         generic_out = self._sequence_outputs(
             generic_json,
             scanned_vectors,
@@ -2094,6 +2129,7 @@ class Runner:
             clock_names,
             extra_inputs=scan_extra,
             cell_map_path=resolve_scan_cell_map(self.cfg),
+            lead_high=lead_high,
         )
         mapped_out = self._sequence_outputs(
             mapped_json,
@@ -2102,6 +2138,7 @@ class Runner:
             clock_names,
             extra_inputs=scan_extra,
             cell_map_path=self.cfg.cell_lib,
+            lead_high=lead_high,
         )
         if generic_out != mapped_out:
             raise RunnerError(
@@ -2177,10 +2214,15 @@ class Runner:
             generic_json = Path(str(manifest["generic_json"]))
             _, module = _json_top_module(generic_json, self.cfg.top)
             cell_map = _load_json_object(resolve_scan_cell_map(self.cfg))
-            # Each scan flop's clock traced again, with [scan] hold as it is now.
+            # Each scan flop's clock traced again, with [scan] hold as it is now
+            # (and the test-mode input at 1: the scan test's falling-edge flops
+            # clock on the rising edge).
             errors.extend(
                 clock_path_problems(
-                    module, manifest, cell_map, dict(self.cfg.scan.hold)
+                    module,
+                    manifest,
+                    cell_map,
+                    {**dict(self.cfg.scan.hold), **self._test_mode_hold(manifest)},
                 )
             )
             if not errors:
@@ -2268,6 +2310,7 @@ class Runner:
                         clock_names,
                         extra_inputs=scan_extra,
                         cell_map_path=resolve_scan_cell_map(self.cfg),
+                        lead_high=bool(manifest.get("test_mode_port")),
                     )
                 techmap_equivalence = self._run_scan_techmap_equivalence_check(
                     manifest,

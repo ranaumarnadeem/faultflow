@@ -51,9 +51,10 @@ open), those holds, the cells driving those nets (`cells`), and the nets among t
 that a cell with other inputs drives (`cell_outputs`). A scan cell clocked through
 such cells also has its pin's
 net (`pin_clock_net`). The flops left out of scan are listed with their reason,
-among them `clock_not_from_port` (a clock no input port pulses) and
-`inverted_clock` (one a port pulses through an inverter, or whose clock gate runs on
-the inverted clock).
+among them `clock_not_from_port` (a clock no input port pulses), and
+`negedge_clock` and `inverted_clock` (a falling-edge flop behind a clock gate). A
+design whose falling-edge flops were scanned on test mode records the test-mode input
+as `test_mode_port`: every scan test holds it at 1.
 Later steps add their own entries (`latest_check`, `compression`, `compaction`).
 
 ## `coverage.rpt`

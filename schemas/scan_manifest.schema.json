@@ -41,6 +41,11 @@
       "type": "array",
       "items": {"type": "string"}
     },
+    "test_mode_port": {
+      "description": "The test-mode input falling-edge flops' clocks are turned by (faultflow.scan.stitch._TestModeClocks): every scan test holds it at 1, where they capture on the rising edge. Absent: no such flop.",
+      "type": "string",
+      "minLength": 1
+    },
     "clock_off_states": {
       "description": "Each clock's off level, in clock_nets' order: the level it idles at between pulses in every scan test ([clocks] off; faultflow.scan.clocks). Recorded when the design declares its clocks; absent, every clock idles at 0.",
       "type": "array",

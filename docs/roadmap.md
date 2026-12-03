@@ -27,8 +27,9 @@ Implemented today:
   wrapper boundary register, hierarchical block-to-SoC coverage aggregation, and
   scan-pattern retargeting.
 - **Multi-clock** scan test: declared clocks with their off levels, one capture set per
-  pattern (a domain, its `[clocks] groups`, and domains no data path joins to it), and
-  transition faults only another domain launches `excluded_cross_domain`.
+  pattern (a domain, its `[clocks] groups`, and domains no data path joins to it),
+  transition faults only another domain launches `excluded_cross_domain`, and
+  falling-edge flops scanned by test-mode clock inversion.
 - A **DFT rule check** command (`rule_check`) whose structural rule set continues to grow.
 - OpenTestability test-point insertion (`add_tp` / `reject_tp`) and coverage-oracle mode
   (`run -c`).

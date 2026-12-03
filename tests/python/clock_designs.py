@@ -15,7 +15,7 @@ TOP = "chip"
 DFXTP = "sky130_fd_sc_hd__dfxtp_1"
 
 
-def cell(kind: str, **conns: int) -> dict[str, Any]:
+def cell(kind: str, **conns: int | str) -> dict[str, Any]:
     outputs = ("Q", "X", "Y")
     return {
         "hide_name": 0,
@@ -92,6 +92,35 @@ def crossing_domains() -> dict[str, Any]:
         "g_y": gate("and2", 21, 15, 22),
     }
     return chip(cells, {"clk_a": 2, "clk_b": 3, "d0": 4, "d1": 5}, {"y": 22})
+
+
+DFRTN = "sky130_fd_sc_hd__dfrtn_1"
+
+
+def negedge_mix() -> dict[str, Any]:
+    """One clock, clk 2, both edges: r0 = d0 ^ r2 and r2 = n1 | d0 on its rising
+    edge, n1 = r0 & d1 on its falling edge (a dfrtn, its reset tied off);
+    y = r2 ^ n1."""
+    cells = {
+        "g_x": gate("xor2", 4, 19, 14),
+        "r0": cell(DFXTP, CLK=2, D=14, Q=15),
+        "g_a": gate("and2", 15, 5, 16),
+        "n1": cell(DFRTN, CLK_N=2, D=16, RESET_B="1", Q=17),
+        "g_o": gate("or2", 17, 4, 18),
+        "r2": cell(DFXTP, CLK=2, D=18, Q=19),
+        "g_y": gate("xor2", 19, 17, 20),
+    }
+    return chip(cells, {"clk": 2, "d0": 4, "d1": 5}, {"y": 20})
+
+
+def inverted_mix() -> dict[str, Any]:
+    """negedge_mix with n1 a rising-edge flop behind an inverter of clk: the same
+    falling-edge capture."""
+    design = negedge_mix()
+    cells = design["modules"][TOP]["cells"]
+    cells["n1"] = cell(DFXTP, CLK=30, D=16, Q=17)
+    cells["g_ck"] = cell("sky130_fd_sc_hd__inv_1", A=2, Y=30)
+    return design
 
 
 def write_design(work: Path, design: dict[str, Any], sections: str) -> Path:

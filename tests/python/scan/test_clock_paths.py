@@ -357,11 +357,12 @@ def test_a_clock_mux_nothing_holds_leaves_its_flops_out_of_scan(
 @pytest.mark.parametrize(
     "fixture,reason",
     [
-        (INVERTED, "inverted_clock"),
+        # Inverted around a clock gate: test mode doesn't turn it (the gate's
+        # latch opens on the other phase).
         (INVERTED_AROUND_GATE, "inverted_clock"),
         (DIVIDED, "clock_not_from_port"),
     ],
-    ids=["inverted", "inverted_around_gate", "divided"],
+    ids=["inverted_around_gate", "divided"],
 )
 def test_a_flop_whose_clock_no_port_pulses_as_is_stays_out_of_scan(
     tmp_path: Path,
@@ -444,6 +445,24 @@ def _hold_ties(cfg: Any) -> list[str]:
         (cfg.intermediate_dir / "scan_atpg_view.json").read_text(encoding="utf-8")
     )
     return [n for n in view["modules"]["ck"]["cells"] if n.startswith("$nshold_")]
+
+
+@pytest.mark.integration
+def test_flops_on_an_inverted_clock_scan_on_test_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flow_tools: None
+) -> None:
+    """Their edge is the port pulse's trailing one: each scan flop reads the
+    inverted clock through an XOR with the test-mode input, held at 1 in the scan
+    test (stitch._TestModeClocks)."""
+    monkeypatch.chdir(tmp_path)
+    cfg, _, patterns = _flow(tmp_path, INVERTED)
+    manifest = _manifest(cfg)
+    # One flop on clk, three behind its inverter: all four scanned.
+    assert manifest["cell_count"] == 4 and not manifest["ineligible_ffs"]
+    assert manifest["clock_ports"] == ["clk"]
+    assert manifest["test_mode_port"] == "scan_test_mode"
+    assert replay_on_cells(cfg, patterns, tmp_path / "replay") == []
+    assert credit_not_reproduced(cfg, patterns) == []
 
 
 @pytest.mark.integration
