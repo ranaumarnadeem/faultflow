@@ -12,6 +12,13 @@ Manufacturing test of digital chips depends on ATPG, and the established tools (
 - Benchmarks: [docs/benchmarking.md](docs/benchmarking.md)
 - Engine: C++17 core, Python bridge (pybind11), CaDiCaL SAT solver
 
+## Branches
+
+`main` is the benchmarked release: the results below come from it.
+[`dev`](https://github.com/ranaumarnadeem/faultflow/tree/dev) is the most up to date,
+but it is not part of `main`, because most of the features on `dev` have not been
+benchmarked yet.
+
 ## Features
 
 - **Native SAT ATPG** (CaDiCaL) for combinational and full-scan designs — cone-of-influence
