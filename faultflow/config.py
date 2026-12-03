@@ -443,6 +443,11 @@ class ScanConfig:
     scan_out: str = "scan_out"
     scan_enable: str = "scan_en"
     run_techmap: bool = True
+    # The test-mode input ff.py scan reads a falling-edge flop's clock through
+    # (faultflow.scan.stitch, test-mode clock inversion): 1 in every scan test, 0
+    # in function. Added only where such a flop is scanned; an input of the
+    # design's name is used as is.
+    test_mode_port: str = "scan_test_mode"
     # Flops left out of scan on purpose (instance-name globs) -- a JTAG TAP and its
     # IJTAG network, tested through TCK instead -- and inputs held at a constant in
     # every scan pattern (e.g. trst_n:0 keeping the TAP in reset).
@@ -527,11 +532,13 @@ class CompactionConfig:
 
 @dataclass(frozen=True)
 class ClockSpec:
-    """A declared clock domain (Phase 6, `add_clock` / `[clocks]`).
+    """A declared scan clock (`add_clock` / `[clocks] ports`).
 
-    ``off_state`` is the clock's inactive level (0 for active-high/posedge,
-    1 for a negedge clock); the test protocol returns each clock to its
-    off-state between pulses.
+    ``off_state`` is the level the clock idles at between pulses (0: idles low,
+    pulses high; 1: idles high, pulses low). ``ff.py scan`` records it in the
+    scan manifest; the protocol, the STIL and the tester program apply it. A
+    design with more than one scan clock must declare each
+    (scan/clocks.py: resolve_declared_clocks).
     """
 
     port: str
@@ -904,6 +911,10 @@ def _parse_scan(parser: ConfigParser) -> ScanConfig:
         scan_out=parser.get("scan", "scan_out", fallback="scan_out"),
         scan_enable=parser.get("scan", "scan_enable", fallback="scan_en"),
         run_techmap=_bool(parser, "scan", "run_techmap", True),
+        test_mode_port=(
+            parser.get("scan", "test_mode_port", fallback="").strip()
+            or "scan_test_mode"
+        ),
         nonscan_cells=nonscan_cells,
         hold=_parse_holds(parser, "scan"),
         shift_controls=shift_controls,

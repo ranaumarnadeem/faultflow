@@ -68,6 +68,19 @@ def manifest_clock_ports(
     return ports
 
 
+def manifest_clock_off_states(manifest: dict[str, Any]) -> list[int]:
+    """Each scan clock's off level, in ``clock_nets``' order: the level it idles at
+    between pulses in every scan test. ``ff.py scan`` records them
+    (``clock_off_states``) when the design declares its clocks; a manifest without
+    them -- an undeclared single-clock design, or one from before -- reads every
+    clock at 0."""
+    nets = manifest_clock_net_ids(manifest)
+    recorded = manifest.get("clock_off_states")
+    if isinstance(recorded, list) and len(recorded) == len(nets):
+        return [int(level) for level in recorded]
+    return [0] * len(nets)
+
+
 def clock_path_nets(manifest: dict[str, Any]) -> set[int]:
     """Every net on a scan flop's clock path (``clock_paths``): its pin's, the
     root port's and each between -- clock nets (Policy 3)."""

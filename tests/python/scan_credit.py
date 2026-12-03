@@ -24,7 +24,7 @@ from faultflow.runner.runner import (
     _positional_bus_bits,
 )
 from faultflow.scan.cell_map import resolve_scan_cell_map
-from faultflow.scan.manifest import manifest_clock_ports
+from faultflow.scan.manifest import manifest_clock_off_states, manifest_clock_ports
 from faultflow.scan.pattern_export import scan_pattern_from_dict
 from faultflow.scan.setup import setup_request
 from faultflow.scan.site_resolution import build_site_key_index, fault_type_to_sa_code
@@ -235,6 +235,10 @@ def _grader(
             preamble_cycles=(pattern.preamble_cycles if preamble is None else preamble),
             shift_pi_values=pattern.shift_pi_values,
             setup_cycles=setup_request(pattern.setup),
+            # The clocks idle at their off levels; the pattern's capture set's
+            # alone pulse at its launch and capture.
+            clock_off_states=[bool(v) for v in manifest_clock_off_states(manifest)],
+            active_clock_ports=list(pattern.capture_clocks or []),
         )
         return {
             int(dict(lane)["fault_index"])
@@ -538,6 +542,8 @@ def soc_credit_not_reproduced(
                 preamble_cycles=pattern.preamble_cycles,
                 shift_pi_values=pattern.shift_pi_values,
                 setup_cycles=setup_request(pattern.setup),
+                clock_off_states=[bool(v) for v in manifest_clock_off_states(manifest)],
+                active_clock_ports=list(pattern.capture_clocks or []),
             )
             found |= {
                 owners[int(dict(lane)["fault_index"])]

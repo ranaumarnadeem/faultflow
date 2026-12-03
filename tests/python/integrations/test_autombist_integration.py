@@ -159,7 +159,10 @@ def _assert_unload_independent_of_memory(
     bit the pattern's unload_mask compares must come out as expected."""
     from faultflow.runner.runner import _load_core
     from faultflow.scan.cell_map import resolve_scan_cell_map
-    from faultflow.scan.manifest import manifest_clock_ports
+    from faultflow.scan.manifest import (
+        manifest_clock_off_states,
+        manifest_clock_ports,
+    )
     from faultflow.scan.pattern_export import scan_pattern_from_dict
 
     core = _load_core()
@@ -213,6 +216,10 @@ def _assert_unload_independent_of_memory(
             loc_two_capture=loc,
             blackbox_instances=blackboxes,
             preamble_cycles=pattern.preamble_cycles,
+            # Its capture set's clocks alone pulse at its capture (clk and tck
+            # capture apart: a path joins their domains).
+            clock_off_states=[bool(v) for v in manifest_clock_off_states(manifest)],
+            active_clock_ports=list(pattern.capture_clocks or []),
         )
         return {int(k): list(v) for k, v in dict(result["unload_seqs"]).items()}
 

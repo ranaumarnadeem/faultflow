@@ -151,7 +151,6 @@ def test_check_compaction_distinguishable_honours_the_pattern_unload_mask(
         is_loc=False,
         is_los=False,
         head_bits={},
-        active_clock_ports=None,
         active_rows=[
             _FaultRow(fault_id=1, fault_site_key="s1", fault_type="sa0", net_index=0)
         ],
@@ -199,7 +198,6 @@ def test_check_compaction_distinguishable_all_observable(
         is_loc=False,
         is_los=False,
         head_bits={},
-        active_clock_ports=None,
         active_rows=active_rows,
         generic_site_index={"s1": 0, "s2": 1},
         passed_fault_ids=[1, 2],
@@ -231,7 +229,6 @@ def test_check_compaction_distinguishable_po_only_diff_always_included(
         is_loc=False,
         is_los=False,
         head_bits={},
-        active_clock_ports=None,
         active_rows=active_rows,
         generic_site_index={"s1": 0},
         passed_fault_ids=[1],
@@ -262,7 +259,6 @@ def test_check_compaction_distinguishable_excludes_aliased_fault(
         is_loc=False,
         is_los=False,
         head_bits={},
-        active_clock_ports=None,
         active_rows=active_rows,
         generic_site_index={"s1": 0},
         passed_fault_ids=[1],
@@ -291,7 +287,6 @@ def test_check_compaction_distinguishable_missing_site_index_passes_through(
         is_loc=False,
         is_los=False,
         head_bits={},
-        active_clock_ports=None,
         active_rows=active_rows,
         generic_site_index={},  # s1 has no compiled index
         passed_fault_ids=[1],

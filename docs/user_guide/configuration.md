@@ -217,6 +217,7 @@ scan-in, scan-enable or async set/reset. The report lists the cells
 | `scan_in` | `scan_in` | Scan input port base name |
 | `scan_out` | `scan_out` | Scan output port base name |
 | `scan_enable` | `scan_en` | Scan enable port name |
+| `test_mode_port` | `scan_test_mode` | Test-mode input a falling-edge flop (a negedge cell, or one behind an inverted clock) is scanned on: its rising-edge scan cell reads its clock through an XOR with it, so it captures on the falling edge in function (0) and on the rising edge in every scan test, which holds it at 1. Added only where such a flop is scanned; an input of the design by that name is used as is |
 | `run_techmap` | `true` | Run the Sky130 scan-cell techmap after stitching |
 | `golden_engine` | `bit_parallel` | The engine the golden gate replays each scan ATPG candidate on: the full scan protocol on the scanned netlist, fault-free, whose outputs and unloads must match what the reduced ATPG view expects. `bit_parallel` or `scalar` (the scalar reference simulator, about 3x slower). Both give the same replay, so coverage and patterns don't change |
 | `nonscan_cells` | (none) | Instance-name globs, e.g. `u_tap__*, u_sib_*`: flip-flops left out of scan on purpose, like a JTAG TAP and its IJTAG network that `ff.py jtag` tests through TCK. Each must hold still for the whole scan test: either a `hold` input keeps its clear or preset active, and the scan view ties its output at the value that forces, or the `test_setup` program loads it and it holds that value through the test (its clock held, its enable held off, or its D tracing back to that value, its own output through a mux a held input selects, say: a *programmed* flop, tied at that value), or its clock is held and nothing free can reset it, and its output is unknown, masked like an unknown blackbox output, or it *settles*: a scan clock clocks it, the holds keep its clear and preset inactive, and its D traces to holds, constants and other settled flops (a reset synchronizer with `rst_n` held inactive). A settled flop is tied at the value it settles to, every pattern starts with the pulses that settle it (`preamble_cycles`), and its own faults are `excluded_reset`. One that changes but that nothing sees -- its output reaches no output port and no cell but gates and other such flops, through gates the holds and the programmed and settled flops don't block -- is *isolated*: unknown, like a held clock's (an IEEE 1500 WSP's bypass register in WS_EXTEST, behind the WSO mux its instruction deselects). Anything else is an error. The other non-scan flops' faults, and those only they see, are `excluded_jtag`; a glob selects settled flops or others, not both |
@@ -239,14 +240,32 @@ OpenTestability.
 
 ## `[clocks]`
 
-Declare multiple clock domains (also settable interactively with `add_clock`, or
-one-shot from the CLI with `add-clock`).
+Declare the design's scan clocks (also settable interactively with `add_clock`, or
+one-shot from the CLI with `add-clock`). A design whose flip-flops run on more than one
+scan clock must declare every one of them, or `ff.py scan` refuses it, naming the
+clocks it found; a single-clock design needs no declaration (its clock then idles low).
+WRCK, the clock port FaultFlow's IEEE 1500 wrapper adds with its WSP (`[wrap] control =
+wsp`), is declared already, at 0, and doesn't count: a wrapped single-clock core still
+declares nothing. A bus port declared by
+name (`clk`) declares each of its bits (`clk[0]`, `clk[1]`); a bit's own entry wins.
+`ff.py scan` records each clock's off level in the scan manifest, and `scan-check` and
+`sim --scan` refuse a `[clocks]` that has changed since: re-run `ff.py scan`.
 
 | Key | Format | Meaning |
 |---|---|---|
-| `ports` | comma list, e.g. `clk_a, clk_b` | Clock port names |
-| `off` | comma list of `port:0\|1` | Per-port inactive level |
-| `groups` | `;`-separated groups, e.g. `clk wrck; clk_b clk_c` | Scan clocks a tester pulses together, at speed: one domain to a transition test, so a path from one to another is tested rather than `excluded_cross_domain`. FaultFlow pulses every scan clock in each capture; a group says the chip's clocks really are synchronous. Each must be a scan clock |
+| `ports` | comma list, e.g. `clk_a, clk_b` | The scan clock ports. Each must be an input of the design; an input with no scan flip-flops on it (a TCK) may be declared too |
+| `off` | comma list of `port:0\|1` | Each clock's off level, the level it idles at between pulses: `0` (the default) idles low and pulses high, `1` idles high and pulses low. Every pattern, the exported STIL (waveform `1`/`N`) and the tester program apply it. A rising-edge flip-flop on a clock that idles high captures at the end of its pulse, after those on clocks that idle low |
+| `groups` | `;`-separated groups, e.g. `clk wrck; clk_b clk_c` | Scan clocks a tester pulses together, at speed: one domain, captured in one pulse, and to a transition test, so a path from one to another is tested rather than `excluded_cross_domain`. A group says the chip's clocks really are synchronous; its clocks must have the same off level. Each must be a scan clock |
+
+Each pattern's launch and capture pulse one *capture set*: a clock domain (a group's
+clocks together), plus every other domain no data path joins to it (no path, no race).
+Two domains a path joins never capture in one pulse: their asynchronous clocks would race,
+the flop at the path's end taking its source's old value or its new one by the clocks'
+skew. FaultFlow plans the sets from the scan ATPG view, SAT picks the set that tests each
+fault, and a flop whose clock doesn't pulse holds what the load left in it. The exported
+patterns name each one's set (`capture_clocks`), which the STIL and the tester program
+pulse alone; the load and unload shift every chain. A design with one set (one clock, or
+domains no path joins) is tested as before.
 
 ### The test setup program (`[scan] test_setup`)
 
@@ -259,9 +278,10 @@ one-shot from the CLI with `add-clock`).
 
 Each cycle sets every input of the scanned chip to the value it gives it (an input is
 named as a pattern names it: the port, or `port[i]` for a bus bit), 0 if it doesn't
-name it -- `[scan] hold` doesn't apply in it. The scan clocks stay low but those in
-`pulse`, which rise at the cycle's end and fall again with the same inputs, so a
-falling-edge flop takes the cycle's inputs, as on a tester. A clock that isn't a scan
+name it -- `[scan] hold` doesn't apply in it. The scan clocks stay at their off levels
+(`[clocks] off`, low by default) but those in `pulse`, which go to the other level at
+the cycle's end and back again with the same inputs, so a flop clocked on the pulse's
+trailing edge takes the cycle's inputs, as on a tester. A clock that isn't a scan
 clock (a TCK) is an input like any other, set as a level. The file is checked when the
 config loads.
 

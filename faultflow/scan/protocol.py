@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from faultflow.scan.atpg_view import PPI_PREFIX, PPO_PREFIX
+from faultflow.scan.capture_sets import CAPTURE_SELECT_PREFIX, selected_set
 from faultflow.scan.protocol_constants import load_sequence, unload_sequence
 from faultflow.scan.setup import SetupCycle
 
@@ -196,6 +197,11 @@ class ScanPattern:
     # "WS_EXTEST" an IEEE 1500 wrapper's boundary register from WSI to WSO, the
     # chip's serial chain (faultflow.wrap.serial.serial_manifest).
     access: str = ""
+    # The scan clocks its launch and capture pulse -- one capture set
+    # (faultflow.scan.capture_sets); the others' flops hold their load. None:
+    # every scan clock (a design with one capture set). The load and unload
+    # shift every chain whatever it is.
+    capture_clocks: tuple[str, ...] | None = None
 
 
 def _chain_lengths(manifest: dict[str, Any]) -> dict[int, int]:
@@ -220,11 +226,14 @@ def serialize_vector(
     *,
     masked_ppo_ports: frozenset[str] = frozenset(),
     masked_outputs: frozenset[str] = frozenset(),
+    capture_sets: Sequence[Sequence[str]] = (),
 ) -> ScanPattern:
     """`masked_ppo_ports` and `masked_outputs` are the observation points a
     blackbox output's unknown value reaches (x_mask.XMask): their expected
     bits are don't-care, marked in unload_mask or left out of the output
-    values carried in capture_pi_values."""
+    values carried in capture_pi_values. `capture_sets` (the view's, when more
+    than one): the vector's select inputs pick the set whose clocks the pattern
+    pulses (capture_clocks)."""
     lengths = _chain_lengths(manifest)
     max_chain_length = int(
         manifest.get("max_chain_length", max(lengths.values(), default=0))
@@ -279,8 +288,14 @@ def serialize_vector(
         for name, value in vector.items()
         if not name.startswith(PPI_PREFIX)
         and not name.startswith(PPO_PREFIX)
+        and not name.startswith(CAPTURE_SELECT_PREFIX)
         and name not in masked_outputs
     }
+    capture_clocks = (
+        tuple(capture_sets[selected_set(vector, len(capture_sets))])
+        if len(capture_sets) > 1
+        else None
+    )
     return ScanPattern(
         load_seqs=load_seqs,
         capture_pi_values=capture_pi_values,
@@ -290,4 +305,5 @@ def serialize_vector(
             if any(not care for bits in unload_mask.values() for care in bits)
             else None
         ),
+        capture_clocks=capture_clocks,
     )

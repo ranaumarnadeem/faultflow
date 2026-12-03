@@ -58,6 +58,9 @@ SCAN_CELL_TYPES = frozenset(
 DEFAULT_SCAN_IN = "scan_in"
 DEFAULT_SCAN_OUT = "scan_out"
 DEFAULT_SCAN_ENABLE = "scan_en"
+# The test-mode input a falling-edge flop's scan clock is turned by
+# (_TestModeClocks; [scan] test_mode_port).
+DEFAULT_TEST_MODE_PORT = "scan_test_mode"
 
 # The net ids the core gives Yosys's constant bits (parsed_graph.cpp parse_bit):
 # a flop whose D synthesis tied to a constant has one of these as its data_net,
@@ -94,8 +97,11 @@ INELIGIBLE_REASONS = {
     "inverted_output_used",
     # A clock no input port pulses through buffers, clock gates and the cells
     # [scan] hold keeps passing it on -- a divided clock, an unheld clock mux
-    # (faultflow.scan.clock_gates.clock_path) -- or one a port pulses inverted.
+    # (faultflow.scan.clock_gates.clock_path).
     "clock_not_from_port",
+    # A falling-edge flop (negedge_clock: its cell's; inverted_clock: its path's)
+    # behind a clock gate: test-mode clock inversion (_TestModeClocks) scans the
+    # others.
     "inverted_clock",
 }
 
@@ -168,6 +174,9 @@ class ScanStitchResult(ScanPlan):
     # (_clock_paths).
     clock_ports: list[str] = dataclasses.field(default_factory=list)
     clock_paths: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
+    # The test-mode input a falling-edge flop's clock is turned by
+    # (_TestModeClocks), held at 1 in every scan test; None: no such flop.
+    test_mode_port: str | None = None
 
 
 def _clock_paths(flops: Sequence["_EligibleFF"]) -> dict[str, dict[str, Any]]:
@@ -241,6 +250,10 @@ class _EligibleFF:
     clock_holds: tuple[tuple[str, int], ...] = ()
     clock_cell_outputs: tuple[int, ...] = ()
     clock_cells: tuple[str, ...] = ()
+    # A falling-edge cell, and a path inverting the clock: the rising-edge scan
+    # cell's clock is turned (_TestModeClocks) where they don't cancel.
+    negedge: bool = False
+    clock_inverted: bool = False
 
 
 def _truthy_attr(value: object) -> bool:
@@ -504,9 +517,9 @@ def _reason_for_ff(
         enable_net, enable_const = _resolve_enable_bit(conns, enable_pin)
         if enable_net is None and enable_const is None:
             return "unsupported_ff_shape"
-    if ff_meta.get("trigger") == "NEGEDGE":
-        return "negedge_clock"
-    if ff_meta.get("trigger") != "POSEDGE":
+    # A falling-edge flop is scanned on test mode (_TestModeClocks), unless a clock
+    # gate is on its path (_collect_ffs).
+    if ff_meta.get("trigger") not in ("POSEDGE", "NEGEDGE"):
         return "unsupported_ff_shape"
 
     for key, reason in (
@@ -534,8 +547,9 @@ def _collect_ffs(
     does an IEEE 1500 WSP's (faultflow.wrap.wsp: reason ``wsp``). Each one's clock
     is followed back to the input port that pulses it (clock_gates.clock_path,
     ``holds`` the scan test's held inputs); one no port pulses that way stays out
-    (``clock_not_from_port``), and so does one a port pulses inverted
-    (``inverted_clock``)."""
+    (``clock_not_from_port``). One capturing on the falling edge -- a negedge cell,
+    or a path inverting the clock -- is scanned on test mode (_TestModeClocks),
+    unless a clock gate is on its path (``negedge_clock``, ``inverted_clock``)."""
     from faultflow.control_trace import Netlist  # it imports this module
     from faultflow.wrap.wsp import WSP_ATTR  # wrap imports scan
 
@@ -649,10 +663,17 @@ def _collect_ffs(
                 IneligibleFF(str(instance), cell_type, "clock_not_from_port")
             )
             continue
-        if found.inverted:
-            # Its edge is the port pulse's trailing one: it would capture out of
-            # step with the chains it shifts on, as a negedge flop would.
-            ineligible.append(IneligibleFF(str(instance), cell_type, "inverted_clock"))
+        negedge = ff_meta.get("trigger") == "NEGEDGE"
+        if (negedge or found.inverted) and path:
+            # Its edge is the port pulse's trailing one, behind a clock gate: test
+            # mode doesn't turn it (the gate's latch opens on the other phase).
+            ineligible.append(
+                IneligibleFF(
+                    str(instance),
+                    cell_type,
+                    "negedge_clock" if negedge else "inverted_clock",
+                )
+            )
             continue
         if path:
             # Gated: scanned on its root clock, each gate opened in shift by its
@@ -690,9 +711,129 @@ def _collect_ffs(
                 enable_level=enable_level,
                 enable_const=enable_const,
                 library=library,
+                negedge=negedge,
+                clock_inverted=found.inverted,
             )
         )
     return eligible, ineligible
+
+
+@dataclass(frozen=True)
+class _ClockTurn:
+    """What test-mode clock inversion adds to a flop's clock path: the net its
+    scan cell clocks on, the cells driving the nets added, the nets a cell with
+    other inputs drives (the XOR), and the input it holds."""
+
+    clock_net: int
+    cells: tuple[str, ...] = ()
+    nets: tuple[int, ...] = ()
+    cell_outputs: tuple[int, ...] = ()
+    holds: tuple[tuple[str, int], ...] = ()
+
+
+class _TestModeClocks:
+    """Test-mode clock inversion. A flop capturing on its clock port's falling
+    edge -- a negedge cell, or a rising-edge cell behind an inverted path -- is
+    scanned by the rising-edge scan cell, its clock read through the library's XOR
+    with the test-mode input (``port``): ``pin XNOR test_mode`` (an XOR with the
+    input's complement) for a negedge cell, ``pin XOR test_mode`` behind an
+    inversion. In function (test mode 0) it still captures on the falling edge;
+    every scan test holds test mode at 1, where it captures on the rising edge with
+    every other scan flop -- one edge, so chains mix and the one-frame view stays
+    exact. A negedge cell behind an inversion captures on the rising edge already:
+    an inverter alone. The input is added on first use, unless the design has it."""
+
+    def __init__(
+        self, module: dict[str, Any], cell_map: dict[str, Any], port: str
+    ) -> None:
+        self.module = module
+        self.cell_map = cell_map
+        self.port = port
+        self.port_net: int | None = None
+        self.roles: dict[str, Any] = {}
+        self.complement: dict[str, int] = {}  # by library: INV(test mode)
+
+    @property
+    def used(self) -> bool:
+        return self.port_net is not None
+
+    def _roles(self, library: str) -> Any:
+        from faultflow.pdk.roles import library_maps, library_roles
+
+        if library not in self.roles:
+            own = library_maps(self.cell_map).get(library, {})
+            self.roles[library] = library_roles(own, name=library or None)
+        return self.roles[library]
+
+    def _add(
+        self, name: str, role: str, library: str, inputs: dict[str, int], out: int
+    ) -> None:
+        from faultflow.pdk.roles import PdkError, role_cell
+
+        try:
+            found = role_cell(
+                self._roles(library),
+                role,
+                {"faultflow_test_mode_clock": "1"},
+                inputs,
+                {"out": out},
+            )
+        except PdkError as exc:
+            raise ScanError(
+                f"test-mode clock inversion needs the library's {role}: {exc}"
+            ) from exc
+        self.module["cells"][name] = found
+
+    def _test_mode(self, next_id: int) -> tuple[int, int]:
+        if self.port_net is None:
+            port = (self.module.get("ports") or {}).get(self.port)
+            if port is None:
+                self.port_net = next_id
+                next_id += 1
+                _add_port(self.module, self.port, "input", self.port_net)
+            else:
+                bits = port.get("bits") or []
+                if (
+                    port.get("direction") != "input"
+                    or len(bits) != 1
+                    or not isinstance(bits[0], int)
+                ):
+                    raise ScanError(
+                        f"[scan] test_mode_port {self.port} is a port of the design "
+                        "that isn't a one-bit input"
+                    )
+                self.port_net = int(bits[0])
+        return self.port_net, next_id
+
+    def clock(
+        self, ff: "_EligibleFF", pin_net: int, next_id: int
+    ) -> tuple[_ClockTurn, int]:
+        """The clock ``ff``'s scan cell reads (its pin's net ``pin_net`` before),
+        and the next free net id."""
+        if ff.negedge == ff.clock_inverted:
+            if not ff.negedge:
+                return _ClockTurn(pin_net), next_id
+            out, name = next_id, f"$tmclk_inv_{ff.instance}"
+            self._add(name, "inv", ff.library, {"a": pin_net}, out)
+            return _ClockTurn(out, (name,), (out,)), next_id + 1
+        test_mode, next_id = self._test_mode(next_id)
+        other = test_mode
+        if ff.negedge:
+            if ff.library not in self.complement:
+                self.complement[ff.library] = next_id
+                self._add(
+                    f"$tmclk_n_{ff.library or 'primary'}",
+                    "inv",
+                    ff.library,
+                    {"a": test_mode},
+                    next_id,
+                )
+                next_id += 1
+            other = self.complement[ff.library]
+        out, name = next_id, f"$tmclk_xor_{ff.instance}"
+        self._add(name, "xor2", ff.library, {"a": pin_net, "b": other}, out)
+        turn = _ClockTurn(out, (name,), (out,), (out,), ((self.port, 1),))
+        return turn, next_id + 1
 
 
 class _TestClockGates:
@@ -1308,13 +1449,15 @@ def stitch_scan_json(
     *,
     wrapper_chains: int | None = None,
     holds: Mapping[str, int] | None = None,
+    test_mode_port: str = DEFAULT_TEST_MODE_PORT,
 ) -> ScanStitchResult:
     """``netlist_json`` scanned into ``output_json``: its core flops on the requested
     chains; an IEEE 1500 wrapper's flops (faultflow.wrap) on chains of their own,
     after them, in ring order -- ``wrapper_chains`` of them, else as many as keep
     each no longer than the longest core chain. A wrapper an IEEE 1500 WSP controls
     gets its serial instructions' path through those chains
-    (faultflow.wrap.wsp.link_wsp)."""
+    (faultflow.wrap.wsp.link_wsp). A flop capturing on its clock's falling edge is
+    scanned on test mode (_TestModeClocks, input ``test_mode_port``)."""
     from faultflow.wrap.errors import WrapError  # wrap imports scan
     from faultflow.pdk.roles import library_roles
     from faultflow.wrap.wsp import link_wsp, wsp_of
@@ -1348,6 +1491,8 @@ def stitch_scan_json(
     # NOT re-scanned per FF (_next_net_id is O(module size); this loop can
     # touch thousands of FFs on real designs).
     mux_next_id = free_id
+    test_clocks = _TestModeClocks(stitched_module, cell_map, test_mode_port)
+    turns: dict[str, _ClockTurn] = {}
     for record in plan.cells:
         ff = by_instance[record.instance]
         attrs = dict(ff.cell.get("attributes", {}))
@@ -1388,11 +1533,16 @@ def stitch_scan_json(
                 ff.enable_const if ff.enable_level == "HIGH" else not ff.enable_const
             )
             data_net = data_net if active else record.q_net
+        # A flop stays on its pin's clock: a buffer's, a gate's -- turned by test
+        # mode if it captures on the falling edge.
+        turn, mux_next_id = test_clocks.clock(
+            ff,
+            record.pin_clock_net if record.pin_clock_net >= 0 else record.clock_net,
+            mux_next_id,
+        )
+        turns[record.instance] = turn
         connections = {
-            # A flop stays on its pin's clock: a buffer's, a gate's.
-            "CLK": [
-                record.pin_clock_net if record.pin_clock_net >= 0 else record.clock_net
-            ],
+            "CLK": [turn.clock_net],
             "D": [data_net],
             "SDI": [record.scan_in_net],
             "SE": [record.scan_enable_net],
@@ -1466,7 +1616,21 @@ def stitch_scan_json(
             next(ff.clock_port for ff in eligible if ff.clock_net == net)
             for net in plan.clock_nets
         ],
-        clock_paths=_clock_paths([ff for ff in eligible if ff.instance in scanned]),
+        clock_paths=_clock_paths(
+            [
+                dataclasses.replace(
+                    ff,
+                    clock_path_nets=ff.clock_path_nets + turns[ff.instance].nets,
+                    clock_holds=ff.clock_holds + turns[ff.instance].holds,
+                    clock_cell_outputs=ff.clock_cell_outputs
+                    + turns[ff.instance].cell_outputs,
+                    clock_cells=ff.clock_cells + turns[ff.instance].cells,
+                )
+                for ff in eligible
+                if ff.instance in scanned
+            ]
+        ),
+        test_mode_port=test_mode_port if test_clocks.used else None,
     )
 
 

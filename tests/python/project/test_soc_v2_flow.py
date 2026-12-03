@@ -100,6 +100,32 @@ def test_the_soc_is_composed_traced_and_recorded(
 
 
 @pytest.mark.integration
+def test_the_soc_records_its_declared_clocks_off_levels(
+    tmp_path: Path, flow_tools: None
+) -> None:
+    """[clocks] checked against the SoC's scan clocks and its off levels recorded
+    in the SoC's scan manifest, as ff.py scan records a chip's."""
+    import dataclasses
+
+    from faultflow.config import ClockSpec
+    from faultflow.project.manifest import ProjectError
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(tmp_path)
+        project = load_soc_project(write_soc_v2(tmp_path))
+        base = load_config(project.base_config, project.soc.top)
+        wrong = dataclasses.replace(base, clocks=(ClockSpec("nope"),))
+        with pytest.raises(ProjectError, match="nope is not an input"):
+            build_soc(project, wrong, tmp_path / "wrong")
+        declared = dataclasses.replace(base, clocks=(ClockSpec("clk", 1),))
+        build = build_soc(project, declared, tmp_path / "out")
+        manifest = json.loads(build.cfg.scan_manifest_path.read_text("utf-8"))
+    assert manifest["clock_ports"] == ["clk"]
+    assert manifest["clock_off_states"] == [1]
+    manifest_validator().validate(manifest)
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "source,replaced",
     [

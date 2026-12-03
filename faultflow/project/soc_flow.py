@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from faultflow.config import FaultflowConfig
-from faultflow.control_trace import Netlist
+from faultflow.control_trace import Netlist, port_bits
 from faultflow.pdk.synth import SynthLibrary
 from faultflow.project.assemble import assemble_soc
 from faultflow.project.chip import chip_manifest
@@ -32,10 +32,12 @@ from faultflow.project.manifest import BlockSpec, ProjectError, SocProject
 from faultflow.project.soc_wrapper import soc_wrapper
 from faultflow.retarget import retarget_patterns
 from faultflow.scan.cell_map import resolve_scan_cell_map
+from faultflow.scan.clocks import resolve_declared_clocks
+from faultflow.scan.errors import ScanError
 from faultflow.scan.reports import hash_file
 from faultflow.scan.techmap import scan_techmap_config, write_scan_techmap
 from faultflow.scan.yosys import run_scan_techmap
-from faultflow.wrap.record import mode_holds, serial_nets
+from faultflow.wrap.record import mode_holds, serial_nets, wrapper_clock
 
 # Where each block's INTEST patterns are exported, in its scope's output directory:
 # what retargeting onto the SoC reads.
@@ -178,6 +180,21 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
         remaps,
         manifest["chains"],
     )
+    # [clocks] checked against the SoC's scan clocks (its shared WRCK FaultFlow's
+    # own), and their off levels recorded as ff.py scan records them (runner.scan).
+    wrck = wrapper_clock(manifest)
+    try:
+        off_states = resolve_declared_clocks(
+            [str(port) for port in manifest["clock_ports"]],
+            [name for name, _ in port_bits(module, "input")],
+            cfg.clocks,
+            cfg.clock_groups,
+            implicit=[wrck] if wrck else (),
+        )
+    except ScanError as exc:
+        raise ProjectError(f"SoC {project.soc.top}: {exc}") from exc
+    if cfg.clocks:
+        manifest["clock_off_states"] = list(off_states)
     techmap = write_scan_techmap(
         cfg.generated_scripts_dir / "faultflow_scanff_map.v",
         scan_techmap_config(resolve_scan_cell_map(cfg)),

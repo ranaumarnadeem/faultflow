@@ -67,8 +67,8 @@ shown by `help`. Run `help <command>` for the live version of this reference, or
 | `load_json PATH -top MODULE` | Load an already-synthesized Yosys JSON directly, skipping `synth` (rejects Verilog). Mainly for resuming from a previously synthesized netlist. |
 | `use_lib_cells PROFILE` | Select the PDK profile: `sky130`, `osu035`, or `<pdk>/<library>` of an installed PDK, with `+<library>` for each further library the design instantiates cells of (`sky130A/sky130_fd_sc_hd+sky130_fd_sc_hvl`) |
 | `synth` | Synthesize loaded Verilog with Yosys. On already-synthesized JSON, validates and returns `already_synthesized`. |
-| `add_clock PORT [-off 0\|1]` | Declare a clock domain; `-off` sets the inactive level (`0`=posedge/active-high default, `1`=negedge). Re-declaring a port replaces its entry. |
-| `report_clocks` | List declared clock domains (port + off-state) |
+| `add_clock PORT [-off 0\|1]` | Declare a scan clock; `-off` sets its off level, where it idles between pulses (`0`, the default: idles low and pulses high; `1`: idles high and pulses low). A design with more than one scan clock must declare each before `add_scan`, which records the off levels. Re-declaring a port replaces its entry. |
+| `report_clocks` | List declared scan clocks (port + off level) |
 | `add_blackbox INSTANCE` | Model an instance as a test boundary: its inputs become observable (pseudo-PO), its outputs controllable (pseudo-PI). The instance itself is not simulated. Repeat calls accumulate; a duplicate is ignored. |
 | `report_blackbox` | List blackboxed instances |
 | `list_memories -top NAME -spec PATH [-pattern GLOB ...]` | List the memory macro instances an MBIST insertion file names, with their pins and an entry to paste ([MBIST insertion](mbist.md)) |

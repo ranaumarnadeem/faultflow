@@ -126,8 +126,10 @@ def _ofs(tmp_path: Path, name: str, scan: str = "", chains: int = 2) -> Path:
     source = tmp_path / "mini.json"
     source.write_text(json.dumps(_mini_json()), encoding="utf-8")
     ofs = tmp_path / name
+    # The TAP scanned makes tck a second scan clock: both declared.
     ofs.write_text(
         f"[design]\nnetlist = {source}\ncell_lib = {CELL_MAP}\n\n"
+        "[clocks]\nports = clk, tck\n\n"
         f"[scan]\nchains = {chains}\nrun_techmap = false\n{scan}\n",
         encoding="utf-8",
     )

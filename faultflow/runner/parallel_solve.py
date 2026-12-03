@@ -68,7 +68,11 @@ def solve_fault_worker(args: tuple) -> tuple[int, str, dict[str, Any]]:
         los_head_ports,
         bb_instances,
         incremental,
+        *extra,
     ) = args
+    # A LOS task's capture-set selects (detection_pipeline.los_select_nets);
+    # the other tasks' tuples stop at `incremental`.
+    los_selects: dict[str, int] = dict(extra[0]) if extra else {}
     seed = _seed
 
     # The C extension lives in build/src/core/, not on the default sys.path.
@@ -105,6 +109,7 @@ def solve_fault_worker(args: tuple) -> tuple[int, str, dict[str, Any]]:
                     unsupported,
                     blackbox_instances=bb_instances,
                     cone_restrict=cone_restrict,
+                    select_nets=los_selects,
                     **seed,
                 )
             )

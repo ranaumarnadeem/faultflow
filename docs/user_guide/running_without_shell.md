@@ -579,7 +579,11 @@ config file so subsequent `init` / `sim` / etc. runs pick it up.
 |---|---|---|---|
 | `port` (positional) | yes | — | Clock port name |
 | `-c`, `--config PATH` | no | `config.ofs` | Config file to edit |
-| `--off {0,1}` | no | `0` | Clock's inactive level (`0`=active-high/posedge, `1`=negedge) |
+| `--off {0,1}` | no | `0` | Clock's off level, where it idles between pulses (`0` idles low and pulses high, `1` idles high and pulses low) |
+
+A design with more than one scan clock must declare each of them before `ff.py scan`
+(see [`[clocks]`](configuration.md)); `ff.py scan` records the off levels, so declare
+them first or re-run `scan` after.
 
 ## `cell-map`
 

@@ -14,8 +14,9 @@ compression or compaction the one ``scan-compress`` or ``scan-compact`` composed
 pattern's channel words (``channel_seqs``) are driven on the compression channels,
 one per shift of the load, and the decompressor's cells load the chains; the
 channels are 0 in every other cycle. A compacted unload is compared on the
-compactor's channels, each channel bit the XOR of the unload bits it reads. Scan
-clocks idle at 0."""
+compactor's channels, each channel bit the XOR of the unload bits it reads. Each
+scan clock idles at its off level ([clocks] off, recorded in the manifest: 0 unless
+declared); a pulse takes it to the other level and back, within the cycle."""
 
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from faultflow.scan.errors import ScanError
+from faultflow.scan.manifest import manifest_clock_net_ids, manifest_clock_off_states
 from faultflow.scan.setup import SetupCycle, setup_from_list
 
 # A pattern's phases, in the order its cycles come.
@@ -81,6 +83,9 @@ class Chip:
     # continuous decompressor's warm-up: the first scan-ins fall off the chains'
     # far ends); the unload takes the longest chain's alone.
     warmup: int = 0
+    # Each scan clock's off level, by name: the level it idles at; a pulse takes
+    # it to the other level and back.
+    clock_off: Mapping[str, int] = field(default_factory=dict)
 
     @property
     def inputs(self) -> list[str]:
@@ -99,14 +104,21 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
     """The chip a scan manifest describes, as a tester connects to it."""
     generic = json.loads(Path(str(manifest["generic_json"])).read_text("utf-8"))
     core = generic["modules"][str(manifest["top"])]
-    clock_nets = set(manifest["clock_nets"])
-    clocks = tuple(
-        name if len(port["bits"]) == 1 else f"{name}[{index}]"
+    off_by_net = dict(
+        zip(
+            manifest_clock_net_ids(dict(manifest)),
+            manifest_clock_off_states(dict(manifest)),
+        )
+    )
+    clock_bits = [
+        (name if len(port["bits"]) == 1 else f"{name}[{index}]", bit)
         for name, port in core["ports"].items()
         if port["direction"] == "input"
         for index, bit in enumerate(port["bits"])
-        if bit in clock_nets
-    )
+        if bit in off_by_net
+    ]
+    clocks = tuple(name for name, _ in clock_bits)
+    clock_off = {name: int(off_by_net[bit]) for name, bit in clock_bits}
     compression = _enabled(manifest.get("compression"))
     compaction = _enabled(manifest.get("compaction"))
     if compression and compaction and not compaction.get("with_decompressor"):
@@ -161,6 +173,7 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
         fanout=fanout,
         chain_lengths={int(c["index"]): int(c["length"]) for c in manifest["chains"]},
         max_chain_length=int(manifest["max_chain_length"]),
+        clock_off=clock_off,
     )
 
 
@@ -290,16 +303,20 @@ def _pattern_cycles(
             {pin: seq[t] if t < len(seq) else 0 for pin, seq in words.items()}
         )
         own.append(Cycle(index, "load", values, {}))
+    # Its launch and capture pulse its capture set's clocks alone; the load and
+    # unload shift every chain.
+    pulsed = _capture_clocks(chip, pattern, index)
     launch = str(pattern.get("launch", ""))
     if launch == "loc":
-        own.append(Cycle(index, "launch", dict(capture), {}))
+        own.append(Cycle(index, "launch", dict(capture), {}, clocks=pulsed))
     elif launch == "los":
         heads = {c: [b] for c, b in pattern.get("launch_scan_in", {}).items()}
-        own.append(Cycle(index, "launch", _shifting(chip, shift, heads, 0), {}))
+        launched = _shifting(chip, shift, heads, 0)
+        own.append(Cycle(index, "launch", launched, {}, clocks=pulsed))
     elif launch:
         raise ScanError(f"pattern {index}: unknown launch {launch!r}")
     strobed = {n: int(v) for n, v in given.items() if n in outputs}
-    own.append(Cycle(index, "capture", dict(capture), dict(strobed)))
+    own.append(Cycle(index, "capture", dict(capture), dict(strobed), clocks=pulsed))
     for t in range(shifts):
         shifting = _shifting(chip, shift, {}, t)
         unload = _unloaded(chip, pattern, t)
@@ -344,6 +361,24 @@ def _setup_cycles(
             )
         )
     return found
+
+
+def _capture_clocks(
+    chip: Chip, pattern: Mapping[str, Any], index: int
+) -> tuple[str, ...] | None:
+    """The scan clocks pattern `index`'s launch and capture pulse, sorted (its
+    capture set, ScanPattern.capture_clocks); None: all of them."""
+    raw = pattern.get("capture_clocks")
+    if raw is None:
+        return None
+    clocks = tuple(sorted(str(clock) for clock in raw))
+    stray = [clock for clock in clocks if clock not in chip.clocks]
+    if stray or not clocks:
+        raise ScanError(
+            f"pattern {index}: capture clocks {', '.join(clocks) or 'none'} aren't "
+            f"scan clocks ({', '.join(chip.clocks)})"
+        )
+    return None if set(clocks) == set(chip.clocks) else clocks
 
 
 def _shift_length(chip: Chip, pattern: Mapping[str, Any], index: int) -> int:

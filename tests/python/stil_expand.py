@@ -134,7 +134,7 @@ def expand(text: str, *, inherit: bool = False) -> list[ExpandedCycle]:
             data = "".join(streams[signal].pop(0) for signal in signals)
         for signal, character in zip(signals, data):
             allowed = (
-                "0P"
+                "0P1N"  # a clock idling high holds at 1 and pulses low (N)
                 if signal in clocks
                 else "01" if direction[signal] == "In" else "LHX"
             )
@@ -149,7 +149,7 @@ def expand(text: str, *, inherit: bool = False) -> list[ExpandedCycle]:
         undefined = [s for s, v in state.items() if v is None and direction[s] == "In"]
         if undefined:
             raise ValueError(f"STIL: a vector with inputs undefined: {undefined}")
-        pulsed = sorted(clock for clock in clocks if state[clock] == "P")
+        pulsed = sorted(clock for clock in clocks if state[clock] in ("P", "N"))
         cycles.append(
             ExpandedCycle(
                 inputs={

@@ -5,7 +5,7 @@ from typing import Any
 
 from faultflow.config import FaultflowConfig
 from faultflow.scan.cell_map import resolve_scan_cell_map
-from faultflow.scan.manifest import manifest_clock_ports
+from faultflow.scan.manifest import manifest_clock_off_states, manifest_clock_ports
 from faultflow.scan.protocol import ScanPattern
 from faultflow.scan.setup import setup_request
 
@@ -21,7 +21,6 @@ def reduced_protocol_matches(
     loc_two_capture: bool = False,
     los_two_capture: bool = False,
     los_launch_scan_in: dict[int, bool] | None = None,
-    active_clock_ports: list[str] | None = None,
 ) -> bool:
     verify_golden_scan_protocol(
         cfg,
@@ -35,7 +34,6 @@ def reduced_protocol_matches(
         loc_two_capture=loc_two_capture,
         los_two_capture=los_two_capture,
         los_launch_scan_in=los_launch_scan_in,
-        active_clock_ports=active_clock_ports,
     )
     return True
 
@@ -53,7 +51,6 @@ def verify_golden_scan_protocol(
     loc_two_capture: bool = False,
     los_two_capture: bool = False,
     los_launch_scan_in: dict[int, bool] | None = None,
-    active_clock_ports: list[str] | None = None,
 ) -> None:
     from faultflow.runner.runner import RunnerError, _load_core
 
@@ -65,6 +62,7 @@ def verify_golden_scan_protocol(
         )
 
     clock_ports = manifest_clock_ports(manifest, generic_json, error_cls=RunnerError)
+    clock_off_states = [bool(level) for level in manifest_clock_off_states(manifest)]
 
     scan_inputs = manifest.get("scan_inputs", [])
     scan_outputs = manifest.get("scan_outputs", [])
@@ -87,6 +85,7 @@ def verify_golden_scan_protocol(
             str(generic_json),
             str(cell_map),
             clock_ports,
+            clock_off_states=clock_off_states,
             scan_enable_port=scan_enable,
             scan_input_ports=scan_input_ports,
             scan_output_ports=scan_output_ports,
@@ -99,7 +98,8 @@ def verify_golden_scan_protocol(
             loc_two_capture=loc_two_capture,
             los_two_capture=los_two_capture,
             los_launch_scan_in=los_launch_scan_in or {},
-            active_clock_ports=active_clock_ports or [],
+            # Its capture set's clocks alone pulse at its launch and capture.
+            active_clock_ports=list(pattern.capture_clocks or []),
             preamble_cycles=pattern.preamble_cycles,
             shift_pi_values=pattern.shift_pi_values,
             setup_cycles=setup_request(pattern.setup),
