@@ -1,4 +1,5 @@
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,24 @@ if str(ROOT) not in sys.path:
 TESTS_PYTHON = Path(__file__).resolve().parent
 if str(TESTS_PYTHON) not in sys.path:
     sys.path.insert(0, str(TESTS_PYTHON))
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _shell_history_out_of_home(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[None]:
+    """The shell saves its line-editing history at exit to ~/.faultflow_history
+    (faultflow.shell.lineedit): a test that runs the shell would write the user's
+    real file when pytest exits. The suite's goes to a file of its own."""
+    from faultflow.shell import lineedit
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            lineedit,
+            "_DEFAULT_HISTORY",
+            tmp_path_factory.mktemp("shell") / ".faultflow_history",
+        )
+        yield
 
 
 @pytest.fixture(scope="module")
