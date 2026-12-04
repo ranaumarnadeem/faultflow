@@ -233,7 +233,13 @@ still captures on the falling edge; every scan test holds test mode at 1, where 
 captures on the rising edge with every other scan flop, so chains mix freely and the
 one-frame ATPG view stays exact. A negedge cell behind an inversion already captures
 on the rising edge and gets an inverter alone. The cost is an XOR in those flops'
-functional clock path, for static timing to account for. A falling-edge flop behind a
+functional clock path, for static timing to account for. The test-mode input's own
+faults (and its inverter's) stay `hold_unresolved`, as a held clock-mux select's do:
+stuck the other way, a flop is back on its falling edge, and the load the scan protocol
+takes as fault-free would shift wrong too, so no grade of the scan test can credit them.
+In a SoC project, one SoC input must drive every block's test-mode input through
+buffers; the SoC's scan test holds it at 1, and its manifest records it as
+`test_mode_port`. A falling-edge flop behind a
 clock gate stays out of scan (`negedge_clock`, `inverted_clock`): the gate's latch
 opens on the other phase. Flops behind any number of buffers from one
 port are one clock domain and share its chains; each keeps its pin on its own

@@ -95,6 +95,43 @@ def block_scope(base: FaultflowConfig, out: Path, block: BlockSpec) -> Faultflow
     return dataclasses.replace(cfg, netlist=cfg.scan_json_path)
 
 
+def _soc_test_mode(
+    netlist: Netlist,
+    module: dict[str, Any],
+    blocks: dict[str, tuple[str, dict[str, Any]]],
+    remaps: dict[str, dict[int, int | str]],
+    block_jsons: dict[str, Path],
+) -> str | None:
+    """The SoC input driving the test-mode inputs of the blocks that have one
+    (their scan manifests' ``test_mode_port``), through buffers; None when no
+    block has one. ProjectError when a block's isn't driven so, or two SoC
+    inputs drive them."""
+    inputs = {net: name for name, net in port_bits(module, "input")}
+    found: dict[str, str] = {}  # SoC input -> the first block it drives
+    for instance, (name, manifest) in blocks.items():
+        port = manifest.get("test_mode_port")
+        if not port:
+            continue
+        block = _load(block_jsons[instance])["modules"][str(manifest["top"])]
+        bits = block.get("ports", {}).get(str(port), {}).get("bits") or [None]
+        net = remaps.get(instance, {}).get(bits[0], bits[0])
+        through = netlist.through(net, {}, {})
+        if through.inverted or through.source not in inputs:
+            raise ProjectError(
+                f"block {name}'s test-mode input {port} isn't driven from a SoC "
+                "input through buffers: drive it from one, which the SoC's scan "
+                "test holds at 1 (its falling-edge flops capture on the rising "
+                "edge there)"
+            )
+        found.setdefault(inputs[through.source], name)
+    if len(found) > 1:
+        raise ProjectError(
+            "the blocks' test-mode inputs come from SoC inputs "
+            f"{', '.join(sorted(found))}: drive them from one"
+        )
+    return next(iter(found), None)
+
+
 def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild:
     """Compose `project`'s SoC under `out`, and stage its scope's scan workspace:
     the scan manifest (chains, wrappers) and the sky130 Verilog."""
@@ -158,6 +195,16 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
         for instance, (_, block_manifest) in blocks.items()
         for net, value in serial_nets(block_manifest["wrapper"]).items()
     }
+    # The blocks' test-mode inputs (scan.stitch._TestModeClocks): one SoC input
+    # drives them, held at 1 in the SoC's scan test, where the flops they turn
+    # capture on the rising edge -- the scan cells' clocks are traced so.
+    test_mode = _soc_test_mode(trace, module, blocks, remaps, paths)
+    holds = dict(cfg.scan.hold)
+    if test_mode is not None and holds.setdefault(test_mode, 1) != 1:
+        raise ProjectError(
+            f"[scan] hold holds {test_mode} at 0: it drives the blocks' test-mode "
+            "inputs, which the SoC's scan test holds at 1"
+        )
     manifest = chip_manifest(
         module,
         project.soc.top,
@@ -165,8 +212,10 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
         composed,
         original_types=original,
         known=known,
-        holds=dict(cfg.scan.hold),
+        holds=holds,
     )
+    if test_mode is not None:
+        manifest["test_mode_port"] = test_mode
     manifest["ineligible_ffs"] = [
         {**item, "instance": f"{instance}__{item['instance']}"}
         for instance, (_, block_manifest) in blocks.items()

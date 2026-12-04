@@ -129,3 +129,41 @@ def test_falling_edge_flops_patterns_hold_on_the_cells(
     if model != "los":
         assert credit_not_reproduced(cfg, patterns, loc=model == "loc") == []
     assert replay_on_cells(cfg, patterns, tmp_path / "replay") == []
+
+
+@pytest.mark.integration
+def test_the_test_mode_logic_is_never_credited_by_scan(
+    tmp_path: Path, flow_tools: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The test-mode input and its inverter steer the converted flops' clocks:
+    stuck the other way, a flop is back on its falling edge, and the load the
+    protocol takes as fault-free would shift wrong too -- the shift isn't the same
+    for these faults, so no grade of the scan test can credit them. Every one
+    stays hold_unresolved, as a held clock-mux select does."""
+    import sqlite3
+
+    monkeypatch.chdir(tmp_path)
+    ofs = write_design(
+        tmp_path,
+        negedge_mix(),
+        "[fault_model]\ncollapsing = false\n\n[scan]\nchains = 1\n",
+    )
+    steps = (["init"], ["scan"], ["scan-check"], ["sim", "--scan"])
+    assert run_steps(ofs, *steps) == [0] * len(steps)
+    cfg = load_config(ofs, TOP)
+    manifest = json.loads(cfg.scan_manifest_path.read_text(encoding="utf-8"))
+    module = json.loads(Path(manifest["generic_json"]).read_text(encoding="utf-8"))[
+        "modules"
+    ][TOP]
+    (tm,) = module["ports"]["scan_test_mode"]["bits"]
+    (inverted,) = module["cells"]["$tmclk_n_primary"]["connections"]["Y"]
+    conn = sqlite3.connect(cfg.db_path)
+    rows = conn.execute(
+        "SELECT fault_site_key, fault_type, status, hold_unresolved FROM faults "
+        "WHERE campaign_id = (SELECT MAX(id) FROM campaigns) "
+        "AND fault_site_key IN (?, ?)",
+        (f"net:{tm}:stem", f"net:{inverted}:stem"),
+    ).fetchall()
+    conn.close()
+    assert len(rows) == 4
+    assert {(str(s), int(h)) for _, _, s, h in rows} == {("undetected", 1)}

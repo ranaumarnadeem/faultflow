@@ -221,6 +221,9 @@ What the glue must do:
   each SoC chain is all wrapper flops or all core flops;
 - drive each block's mode pins (`wbr_intest`, `wbr_extest`) from SoC inputs,
   through buffers or inverters at most;
+- drive each block's test-mode input (the `test_mode_port` its scan manifest records,
+  where `ff.py scan` turned falling-edge flops onto it) from one SoC input, through
+  buffers: the SoC's scan test holds that input at 1;
 - share one scan enable, an SoC input;
 - be combinational.
 
