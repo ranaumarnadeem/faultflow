@@ -37,6 +37,10 @@ from faultflow.wrap.wsp import WSP_ATTR
 
 CORE = "__core__"
 CORE_TYPE = "$faultflow_core"
+# A compressed block's shell cells carry this attribute (faultflow.project.
+# composed_block), the head muxes EXTEST passes through the second value.
+DFT_ATTR = "faultflow_dft"
+EXTMUX = "extmux"
 
 
 def with_core(
@@ -80,6 +84,13 @@ def _cores(cells: Mapping[str, Any], wrapper: Mapping[str, Any]) -> dict[str, se
         str(name)
         for name, cell in cells.items()
         if WSP_ATTR in cell.get("attributes", {})
+    }
+    # The muxes a compressed block's EXTEST pin opens its wrapper chain heads
+    # through: on the wrapper chains' path, the SoC's.
+    kept |= {
+        str(name)
+        for name, cell in cells.items()
+        if cell.get("attributes", {}).get(DFT_ATTR) == EXTMUX
     }
     if "blocks" not in wrapper:
         return {CORE: set(cells) - kept}

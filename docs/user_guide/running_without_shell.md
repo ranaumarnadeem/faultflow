@@ -227,7 +227,20 @@ What the glue must do:
 - share one scan enable, an SoC input;
 - be combinational.
 
-Blocks with scan compression or compaction are refused.
+A block with scan compression or compaction is spliced as `scan-compress` and
+`scan-compact` left it: the glue instantiates it by the ports of its composed chip --
+its channel bus (`tdi`, `tdo`), and for the wrapper chains EXTEST loads, the plain
+ports `<scan-in>_ext` and, with compaction, `<scan-out>_ext` (see
+[EXTEST of a compressed or compacted block](configuration.md#extest-of-a-compressed-or-compacted-block))
+-- each on SoC pins of its own, and the core chains' scan ports it no longer has are
+left out. The composed chip is spliced in the core's own coordinates, so fault
+identities and every block's INTEST are what they are for the scanned block (run
+compressed, with the block manifest's decompressor and compactor). The decompressors
+and compactors are the *shell*: cells tagged `faultflow_dft`, not part of any scope's
+chip number. The SoC's chains are the wrapper chains alone, traced from the SoC's
+inputs through each block's plain head port while the EXTEST pin holds its mux open;
+the blocks' own chains are checked in their own flows. Blocks a WSP controls aren't
+supported with compression yet.
 
 The run:
 1. **Compose.** The glue is synthesized with each block as a blackbox, and each

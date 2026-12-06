@@ -55,7 +55,11 @@ from faultflow.scan import (
     verilog_to_json,
 )
 from faultflow.rule_check.model import RuleCheckReport
-from faultflow.scan.checks import Transparent, check_scan_structure
+from faultflow.scan.checks import (
+    Transparent,
+    check_scan_structure,
+    compressed_block_bridges,
+)
 from faultflow.scan.atpg_view import build_scan_atpg_view
 from faultflow.scan.capture_sets import (
     CaptureSets,
@@ -2220,6 +2224,7 @@ class Runner:
             cell_map=_load_json_object(resolve_scan_cell_map(self.cfg)),
             holds=dict(self._holds(manifest)),
             known=known,
+            bridges=compressed_block_bridges(manifest),
         )
 
     def scan_check(
