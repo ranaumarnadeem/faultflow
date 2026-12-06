@@ -225,6 +225,63 @@ def test_overlapped_each_load_unloads_the_pattern_before(tmp_path: Path) -> None
     assert cycles(chip, [], overlap=True) == []
 
 
+def test_overlapped_a_capture_without_the_decompressors_clock_arms_nothing(
+    tmp_path: Path,
+) -> None:
+    """The decompressor clears its ring on a pulse of its own clock with scan enable
+    low. A capture that pulses another capture set's clock alone leaves it out: that
+    pattern's unload is given alone, a preamble cycle follows, and the next load
+    starts from a cleared ring -- it isn't overlapped with the unload."""
+    from dataclasses import replace
+
+    manifest = _manifest(tmp_path)
+    ports = {name: port for name, port in CORE_PORTS.items() if "scan_in" not in name}
+    ports["tdi"] = {"direction": "input", "bits": list(range(20, 28))}
+    manifest["compression"] = {
+        **_composed(tmp_path, "core_compressed", ports),
+        "architecture": "continuous",
+        "num_channels": 8,
+        "channel_port": "tdi",
+        "warmup": 2,
+        "clock_port": "clk",
+    }
+    chip = chip_of(manifest)
+    assert chip.reseed_clock == "clk"
+    chip = replace(chip, clocks=("clk", "clk2"))
+    channel_seqs = {str(k): [False] * 4 for k in range(8)}
+    base = {**PATTERN, "channel_seqs": channel_seqs, "preamble_cycles": 1}
+    patterns = [
+        {**base, "capture_clocks": ["clk2"]},
+        {**base, "capture_clocks": ["clk"]},
+        {**base, "capture_clocks": ["clk2"]},
+    ]
+    program = cycles(chip, patterns, overlap=True)
+    assert [(c.pattern, c.phase, c.unloading) for c in program] == [
+        (0, "preamble", None),
+        *[(0, "load", None)] * 4,
+        (0, "capture", None),
+        # clk2 alone: no arm. Pattern 0 unloads alone; a preamble re-arms.
+        (0, "unload", 0),
+        (0, "unload", 0),
+        (1, "preamble", None),
+        *[(1, "load", None)] * 4,
+        (1, "capture", None),
+        # clk pulsed: armed. Pattern 2 loads while pattern 1 unloads.
+        (2, "load", 1),
+        (2, "load", 1),
+        (2, "load", None),
+        (2, "load", None),
+        (2, "capture", None),
+        (2, "unload", 2),
+        (2, "unload", 2),
+    ]
+    assert program[-2].clocks is None and program[0].clocks is None
+    # Without a decompressor the same patterns overlap as before.
+    plain = replace(chip, reseed_clock="")
+    overlapped = cycles(plain, patterns, overlap=True)
+    assert [c.phase for c in overlapped].count("preamble") == 1
+
+
 def test_a_pattern_loading_one_chain_shifts_its_length(tmp_path: Path) -> None:
     """shift_length: an EXTEST pattern loads the wrapper chain alone, here chain 1
     (one flop). It shifts once to load and once to unload; chain 0 shifts that

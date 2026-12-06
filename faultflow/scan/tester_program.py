@@ -86,6 +86,13 @@ class Chip:
     # Each scan clock's off level, by name: the level it idles at; a pulse takes
     # it to the other level and back.
     clock_off: Mapping[str, int] = field(default_factory=dict)
+    # With compression, the decompressor's clock: it re-arms the ring's clear (the
+    # scan enable's rise, seen through a flop of the previous scan enable) only on
+    # a pulse of this clock with scan enable low. "" without a decompressor.
+    reseed_clock: str = ""
+    # The module's Yosys JSON file, which FaultFlow's own simulator replays the
+    # tester program on (scan.chip_replay). None for a chip built by hand.
+    json_path: Path | None = None
 
     @property
     def inputs(self) -> list[str]:
@@ -130,9 +137,11 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
     if composed is None:
         top, module, prefix = str(manifest["top"]), core, ""
         verilog = manifest.get("sky130_verilog")
+        json_path = Path(str(manifest["generic_json"]))
     else:
         top = str(composed["composed_top"])
-        data = json.loads(Path(str(composed["composed_json"])).read_text("utf-8"))
+        json_path = Path(str(composed["composed_json"]))
+        data = json.loads(json_path.read_text("utf-8"))
         module, prefix = data["modules"][top], f"{CORE_INSTANCE}__"
         verilog = composed.get("sky130_verilog")
     scan_outputs = [str(p) for p in manifest["scan_outputs"]]
@@ -147,6 +156,7 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
         channel_bits = _bus(str(compaction.get("channel_port", "tdo")), len(fanout))
     channel_ins: tuple[str, ...] = ()
     warmup = 0
+    reseed_clock = ""
     if compression:
         if compression.get("architecture") != "continuous":
             raise ScanError(
@@ -156,6 +166,7 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
         port = str(compression.get("channel_port", "tdi"))
         channel_ins = _bus(port, int(compression["num_channels"]))
         warmup = int(compression["warmup"])
+        reseed_clock = str(compression.get("clock_port", ""))
     return Chip(
         top=top,
         module=module,
@@ -174,6 +185,8 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
         chain_lengths={int(c["index"]): int(c["length"]) for c in manifest["chains"]},
         max_chain_length=int(manifest["max_chain_length"]),
         clock_off=clock_off,
+        reseed_clock=reseed_clock,
+        json_path=json_path,
     )
 
 
@@ -213,7 +226,10 @@ def cycles(
     (scan.nonscan's proof), and every flop a preamble settles stays settled under
     the holds, so the setup program -- the patterns' one -- and then the longest
     preamble are given once, first, and each capture's pulse, scan enable off, arms
-    the decompressor's reseed for the next load. A last unload ends the patterns;
+    the decompressor's reseed for the next load -- unless it pulses other clocks
+    alone (a multi-clock capture set without the decompressor's): then that
+    pattern's unload is given alone, with a preamble cycle after it, before the next
+    load (the unload doesn't overlap that load). A last unload ends the patterns;
     every pattern must shift as long (shift_length)."""
     inputs = [name for name in chip.inputs if name not in chip.clocks]
     outputs = set(chip.outputs)
@@ -244,8 +260,15 @@ def cycles(
         preamble = max(sum(c.phase == "preamble" for c in o) for o in own)
         program += [_preamble_cycle(chip, own[0])] * preamble
     previous: list[Cycle] = []  # the unload of the pattern before
+    armed = True  # the program's preamble armed the first load's reseed
     for pattern_cycles in own:
         loads = [cycle for cycle in pattern_cycles if cycle.phase == "load"]
+        if previous and not armed:
+            # The capture before left the decompressor's clock out: its unload goes
+            # alone, and a preamble cycle arms this load's reseed.
+            program += previous
+            program.append(_preamble_cycle(chip, pattern_cycles))
+            previous = []
         for t, load in enumerate(loads):
             if previous and t < len(previous):
                 unload = previous[t]
@@ -253,9 +276,19 @@ def cycles(
                     load, expect=dict(unload.expect), unloading=unload.pattern
                 )
             program.append(load)
-        program += [c for c in pattern_cycles if c.phase in ("launch", "capture")]
+        captures = [c for c in pattern_cycles if c.phase in ("launch", "capture")]
+        program += captures
+        armed = _arms_reseed(chip, [c for c in captures if c.phase == "capture"])
         previous = [cycle for cycle in pattern_cycles if cycle.phase == "unload"]
     return program + previous
+
+
+def _arms_reseed(chip: Chip, captures: list[Cycle]) -> bool:
+    """Whether the captures arm the decompressor's reseed: each pulses its clock (or
+    every clock), scan enable low. Always true without a decompressor."""
+    return not chip.reseed_clock or all(
+        c.clocks is None or chip.reseed_clock in c.clocks for c in captures
+    )
 
 
 def _preamble_cycle(chip: Chip, first: list[Cycle]) -> Cycle:
