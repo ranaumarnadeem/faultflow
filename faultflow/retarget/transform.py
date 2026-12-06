@@ -29,6 +29,7 @@ INTEST, isn't compared.
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
@@ -307,6 +308,82 @@ def retarget_pattern(
     )
 
 
+def retarget_compressed_pattern(
+    pattern: ScanPattern,
+    number: int,
+    *,
+    record: Mapping[str, Any],
+    inputs: Mapping[str, Trace],
+    outputs: set[str],
+    mode_pins: Mapping[str, int],
+    holds: Mapping[str, int],
+    dropped: frozenset[str],
+) -> ScanPattern:
+    """A compressed block's INTEST pattern (`pattern`, number `number`) as the SoC
+    takes it. It stays channel data: the words the tester drives on the block's
+    channels, and the unload it compares on the block's compactor channels or its
+    chains' scan outputs -- the same bits, on the SoC pins the block's reach
+    (`record`, the SoC manifest's ``compressed_blocks`` entry); every other SoC pin
+    idles at 0, and the block inputs the pattern sets become the SoC inputs that
+    drive them, as for any block."""
+    where = f"block pattern {number}"
+    if pattern.channel_seqs is None:
+        raise RetargetError(f"{where} has no channel words")
+    if pattern.shift_length is not None:
+        raise RetargetError(f"{where} shifts only some of the block's chains")
+    if pattern.setup:
+        raise RetargetError(
+            f"{where} starts with a test setup program, which isn't retargeted"
+        )
+    if not record.get("channel_outs"):
+        for chain, pin in enumerate(record.get("scan_outs", [])):
+            bits = pattern.expected_unload.get(chain, [])
+            mask = (pattern.unload_mask or {}).get(chain)
+            if bits and (mask is None or any(mask)) and not pin:
+                raise RetargetError(
+                    f"{where} compares block chain {chain}'s unload, whose scan "
+                    "output reaches no SoC output: compact the block, or bring the "
+                    "scan output to a pin"
+                )
+    values = _soc_values(
+        pattern.capture_pi_values, inputs, outputs, mode_pins, where, dropped
+    )
+    shift_values = _soc_values(
+        pattern.shift_pi_values, inputs, outputs, mode_pins, where, dropped
+    )
+    for port, value in holds.items():
+        for given in (values, shift_values):
+            if given.setdefault(port, bool(value)) != bool(value):
+                raise RetargetError(
+                    f"{where} needs SoC input {port}, which INTEST holds at "
+                    f"{int(value)}, at {int(not value)}"
+                )
+    # The chip's network selects the block: its select bus holds the block's value
+    # through the whole pattern (the shift values start from the capture's).
+    select = record.get("select")
+    if isinstance(select, dict):
+        for k, pin in enumerate(select["pins"]):
+            values[str(pin)] = bool((int(select["value"]) >> k) & 1)
+    capture_clocks: tuple[str, ...] | None = None
+    if pattern.capture_clocks is not None:
+        soc_clocks: set[str] = set()
+        for clock in pattern.capture_clocks:
+            trace = inputs.get(clock)
+            if trace is None or trace.port is None or trace.inverted:
+                raise RetargetError(
+                    f"{where} pulses block clock {clock}, which no SoC input drives "
+                    "through buffers"
+                )
+            soc_clocks.add(trace.port)
+        capture_clocks = tuple(sorted(soc_clocks))
+    return dataclasses.replace(
+        pattern,
+        capture_pi_values=values,
+        shift_pi_values=shift_values if pattern.shift_pi_values else {},
+        capture_clocks=capture_clocks,
+    )
+
+
 def retarget_patterns(
     patterns: Sequence[Mapping[str, Any]],
     *,
@@ -321,10 +398,53 @@ def retarget_patterns(
     """The exported INTEST patterns of the block instantiated as `instance`, as
     exported patterns of the SoC (faultflow.scan.pattern_export): on its chains,
     from its inputs, every block in INTEST. `holds`: the SoC inputs its INTEST
-    holds, and its [scan] hold."""
+    holds, and its [scan] hold. A compressed or compacted block's stay channel data
+    on the SoC pins its channels reach, and carry ``access: block:<instance>``."""
     wrapper = block_manifest.get("wrapper")
     if not isinstance(wrapper, dict):
         raise RetargetError(f"{instance}'s scan manifest records no wrapper")
+    record = next(
+        (
+            r
+            for r in soc_manifest.get("compressed_blocks", [])
+            if r.get("instance") == instance
+        ),
+        None,
+    )
+    if record is not None:
+        if wrapper.get("control") == "wsp":
+            raise RetargetError(f"{instance}: a WSP with compression isn't retargeted")
+        mode_pins = {
+            str(wrapper["intest"]["port"]): 1,
+            str(wrapper["extest"]["port"]): 0,
+        }
+        scan_pins = frozenset(
+            {
+                str(block_manifest["scan_enable"]),
+                *(str(port) for port in block_manifest.get("scan_inputs", [])),
+                *scan_clock_off(block_module, block_manifest),
+            }
+        )
+        inputs = block_inputs(block_module, soc_module, cell_map, instance)
+        outputs = {label for label, _ in port_bits(block_module, "output")}
+        return [
+            {
+                **scan_pattern_to_dict(
+                    retarget_compressed_pattern(
+                        scan_pattern_from_dict(dict(raw)),
+                        number,
+                        record=record,
+                        inputs=inputs,
+                        outputs=outputs,
+                        mode_pins=mode_pins,
+                        holds=holds,
+                        dropped=scan_pins,
+                    )
+                ),
+                "access": f"block:{instance}",
+            }
+            for number, raw in enumerate(patterns)
+        ]
     block_setup: tuple[SetupCycle, ...] = ()
     setup: tuple[SetupCycle, ...] = ()
     dropped: frozenset[str] = frozenset()

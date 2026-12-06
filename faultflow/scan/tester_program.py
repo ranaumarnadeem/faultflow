@@ -41,6 +41,9 @@ CORE_INSTANCE = "core_inst"
 # "scan_outputs": [...]}, each chain's pin by chain index, "" for a chain without
 # one (faultflow.wrap.serial).
 PLAIN_ACCESS = "plain_access"
+# A SoC manifest's view of one compressed block's INTEST: the block's record of
+# faultflow.project.soc_flow's ``compressed_blocks`` (the pins its channels reach).
+BLOCK_ACCESS = "block_access"
 
 
 def port_bits(ports: Mapping[str, Any], direction: str) -> list[str]:
@@ -113,6 +116,58 @@ def _enabled(entry: Any) -> dict[str, Any] | None:
     return entry if isinstance(entry, dict) and entry.get("enabled") else None
 
 
+def _block_chip(
+    manifest: Mapping[str, Any],
+    record: Mapping[str, Any],
+    generic: Mapping[str, Any],
+    module: Mapping[str, Any],
+    clocks: tuple[str, ...],
+    clock_off: Mapping[str, int],
+) -> Chip:
+    """The SoC as one of its compressed blocks' INTEST patterns reaches it
+    (faultflow.project.soc_flow's ``compressed_blocks`` record): the SoC's pins that
+    drive the block's channels and clock, the pins its compactor's channels or its
+    chains' scan outputs come out on, the block's own warm-up and chains. The SoC's
+    other pins idle at 0."""
+    pins = [str(pin) for pin in record.get("channel_ins", [])]
+    outs = [str(pin) for pin in record.get("channel_outs", [])]
+    if "" in pins or "" in outs:
+        raise ScanError(
+            f"block {record.get('name')}'s channels reach no SoC pin: drive them "
+            "from SoC inputs and bring its compactor's to SoC outputs"
+        )
+    lengths = {int(k): int(v) for k, v in record["chain_lengths"].items()}
+    top, prefix = str(manifest["top"]), ""
+    netlist = manifest.get("sky130_verilog")
+    json_path = Path(str(manifest["generic_json"]))
+    dft = manifest.get("dft")
+    if record.get("chip") == "dft" and isinstance(dft, dict):
+        # The SoC wrapped in its generated channel network: what a tester connects to.
+        top, prefix = str(dft["top"]), f"{CORE_INSTANCE}__"
+        netlist = dft.get("sky130_verilog")
+        json_path = Path(str(dft["json"]))
+        module = json.loads(json_path.read_text("utf-8"))["modules"][top]
+    return Chip(
+        top=top,
+        module=module,
+        netlist=Path(str(netlist)) if netlist else None,
+        instance_prefix=prefix,
+        clocks=clocks,
+        scan_enable=str(manifest["scan_enable"]),
+        scan_ins=(),
+        scan_outs=() if outs else tuple(str(p) for p in record.get("scan_outs", [])),
+        channel_ins=tuple(pins),
+        channel_bits=tuple(outs),
+        fanout=tuple(tuple(int(c) for c in row) for row in record.get("fanout", [])),
+        chain_lengths=lengths,
+        max_chain_length=int(record["max_chain_length"]),
+        warmup=int(record.get("warmup", 0)),
+        clock_off=dict(clock_off),
+        reseed_clock=str(record.get("clock_pin", "")),
+        json_path=json_path,
+    )
+
+
 def chip_of(manifest: Mapping[str, Any]) -> Chip:
     """The chip a scan manifest describes, as a tester connects to it."""
     generic = json.loads(Path(str(manifest["generic_json"])).read_text("utf-8"))
@@ -132,6 +187,9 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
     ]
     clocks = tuple(name for name, _ in clock_bits)
     clock_off = {name: int(off_by_net[bit]) for name, bit in clock_bits}
+    block = manifest.get(BLOCK_ACCESS)
+    if isinstance(block, dict):
+        return _block_chip(manifest, block, generic, core, clocks, clock_off)
     compression = _enabled(manifest.get("compression"))
     compaction = _enabled(manifest.get("compaction"))
     if compression and compaction and not compaction.get("with_decompressor"):

@@ -37,6 +37,10 @@ from faultflow.wrap.wsp import WSP_ATTR
 
 CORE = "__core__"
 CORE_TYPE = "$faultflow_core"
+# A compressed block's shell cells carry this attribute (faultflow.project.
+# composed_block), the head muxes EXTEST passes through the second value.
+DFT_ATTR = "faultflow_dft"
+EXTMUX = "extmux"
 
 
 def with_core(
@@ -80,6 +84,13 @@ def _cores(cells: Mapping[str, Any], wrapper: Mapping[str, Any]) -> dict[str, se
         str(name)
         for name, cell in cells.items()
         if WSP_ATTR in cell.get("attributes", {})
+    }
+    # The muxes a compressed block's EXTEST pin opens its wrapper chain heads
+    # through: on the wrapper chains' path, the SoC's.
+    kept |= {
+        str(name)
+        for name, cell in cells.items()
+        if cell.get("attributes", {}).get(DFT_ATTR) == EXTMUX
     }
     if "blocks" not in wrapper:
         return {CORE: set(cells) - kept}
@@ -196,7 +207,7 @@ def chip_patterns(
     chip: list[dict[str, Any]] = []
     for pattern in patterns:
         if pattern.get("load_care") is not None or pattern.get("channel_seqs"):
-            raise WrapError("a compressed pattern can't be one of EXTEST's")
+            raise WrapError("a compressed pattern can't be one of a block's EXTEST")
         converted = dict(pattern)
         if access:
             converted["access"] = access
@@ -209,6 +220,11 @@ def chip_patterns(
         converted["shift_length"] = shift_length
         chip.append(converted)
     return chip
+
+
+def is_soc_wrapper(wrapper: Any) -> bool:
+    """Whether a scan manifest's wrapper record is a SoC's (one per block)."""
+    return isinstance(wrapper, Mapping) and "blocks" in wrapper
 
 
 def _wrapper_manifest(
@@ -228,7 +244,18 @@ def _wrapper_manifest(
         if isinstance(manifest.get(key), dict) and manifest[key].get("enabled")
     ]
     wrapper = manifest.get("wrapper")
-    if composed and not (isinstance(wrapper, dict) and wrapper.get("control") == "wsp"):
+    if composed and is_soc_wrapper(wrapper):
+        # A SoC's own decompressor and compactor serve its chains, all of them wrapper
+        # chains EXTEST loads: they stay, the chain numbers are the chip's.
+        if any(c.get("kind") != "wrapper" for c in manifest["chains"]):
+            raise WrapError(
+                "scan compression on a SoC needs every one of its chains to be a "
+                "wrapper chain: the glue's flops are on chains of their own"
+            )
+        composed = []
+    elif composed and not (
+        isinstance(wrapper, dict) and wrapper.get("control") == "wsp"
+    ):
         plain_extest_manifest(manifest)  # a chain without a plain port raises
     manifest = {k: v for k, v in manifest.items() if k not in composed}
     chip_chains = sorted(

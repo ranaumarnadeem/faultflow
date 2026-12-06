@@ -56,6 +56,30 @@ class Transparent:
     cell_map: Mapping[str, Any]
     holds: Mapping[str, int] = field(default_factory=dict)
     known: Mapping[int, int] = field(default_factory=dict)
+    # A compressed block's wrapper chain heads, which the EXTEST pin's hold opens to a
+    # plain port through a mux of gates no single net passes: the head's net -> the
+    # plain port's (manifest["compressed_blocks"]).
+    bridges: Mapping[int, int] = field(default_factory=dict)
+
+
+def compressed_block_bridges(manifest: Mapping[str, Any]) -> dict[int, int]:
+    """Each plain head port's net -> the net of the wrapper chain head it loads, over
+    the compressed blocks a SoC's scan manifest records."""
+    return {
+        int(plain): int(head)
+        for block in manifest.get("compressed_blocks", [])
+        for plain, head in block.get("bridges", {}).items()
+    }
+
+
+def compressed_block_cells(manifest: Mapping[str, Any]) -> set[str]:
+    """The scan cells of the compressed blocks' own chains, which a SoC's chains
+    don't hold: their decompressors drive them, and each block's flow checks them."""
+    return {
+        str(cell)
+        for block in manifest.get("compressed_blocks", [])
+        for cell in block.get("core_cells", [])
+    }
 
 
 def _source(
@@ -91,6 +115,13 @@ def _collect_chain_cells(
     manifest's scan enable (`se_net`), likewise."""
     holds = dict(transparent.holds) if transparent is not None else {}
     known = dict(transparent.known) if transparent is not None else {}
+    # A head the EXTEST pin opens to its plain port (a compressed block's): the
+    # chain's input is the port's net.
+    by_head = (
+        {head: plain for plain, head in transparent.bridges.items()}
+        if transparent is not None
+        else {}
+    )
     shifting = {**holds, scan_enable: 1} if scan_enable else dict(holds)
     node_by_in: dict[int, str] = {}
     out_by_node: dict[str, int] = {}
@@ -102,6 +133,7 @@ def _collect_chain_cells(
         instance = str(instance)
         names.add(instance)
         chain_in = _source(netlist, _conn_bit(cell, "SDI", instance), shifting, known)
+        chain_in = by_head.get(chain_in, chain_in)
         if chain_in in node_by_in:
             errors.append(f"multiple scan cells share SDI net {chain_in}")
         node_by_in[chain_in] = instance
@@ -211,7 +243,8 @@ def check_scan_structure(
         seen: set[str] = set()
         _validate_chains(module, chains, ff_in, ff_out, seen, errors)
 
-        missing = ff_names - seen
+        # A SoC's compressed blocks' own chains are the blocks' to check.
+        missing = ff_names - seen - compressed_block_cells(manifest)
         extra = seen - ff_names
         if missing:
             errors.append(

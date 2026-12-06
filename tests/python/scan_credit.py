@@ -293,6 +293,7 @@ def compressed_credit_not_reproduced(
     cfg: Any,
     patterns_path: Path,
     words_of: Callable[[int, dict[str, Any]], dict[int, list[bool]]] | None = None,
+    campaign_type: str = "scan",
 ) -> dict[str, list[Any]]:
     """Every fault the latest (stuck-at) scan campaign credits must be detected
     by its exported patterns on the COMPRESSED chip itself: the composed
@@ -348,7 +349,7 @@ def compressed_credit_not_reproduced(
     blackboxes = [f"{CORE_INSTANCE}__{name}" for name in cfg.blackbox_instances]
     conn = sqlite3.connect(cfg.db_path)
     (campaign,) = conn.execute(
-        "SELECT MAX(id) FROM campaigns WHERE campaign_type = 'scan'"
+        "SELECT MAX(id) FROM campaigns WHERE campaign_type = ?", (campaign_type,)
     ).fetchone()
     credited = conn.execute(
         "SELECT fault_site_key, fault_type FROM faults "
@@ -570,6 +571,116 @@ def soc_credit_not_reproduced(
                 for batch in result["batches"]
                 for lane in batch["lanes"]
                 if dict(lane)["outcome"] == "pass"
+            }
+        reproduced.append(found)
+    both = reproduced[0] & reproduced[1]
+    return [credited[i] for i in range(len(credited)) if i not in both]
+
+
+def soc_compressed_credit_not_reproduced(
+    block_cfg: Any,
+    soc_cfg: Any,
+    patterns_path: Path,
+    soc_sites: Mapping[str, Collection[str]],
+    environment: Collection[str],
+) -> list[tuple[str, str]]:
+    """For a compressed block's INTEST patterns retargeted onto its SoC
+    (`patterns_path`, access ``block:<instance>``): the (block site key, fault type)
+    of each fault the block's INTEST campaign credits that the tester program they
+    make doesn't detect on the SoC chip itself -- its decompressors, compactors and
+    glue as built -- with the SoC inputs they leave unset (`environment`) all at 0
+    and all at 1, at any of its SoC sites (`soc_sites`: block site key -> the SoC's
+    site keys that stand for it). The fault is active from the launch on (the
+    setup, preamble and load are fault-free, as the block's grade runs them), and
+    each cycle compares what the pattern compares there. A credit with no SoC site is
+    listed."""
+    from faultflow.scan.chip_replay import sim_rows
+    from faultflow.scan.tester_program import chip_of, cycles
+    from faultflow.wrap.serial import for_patterns
+
+    core = _load_core()
+    assert core is not None
+    manifest = json.loads(soc_cfg.scan_manifest_path.read_text(encoding="utf-8"))
+    cell_map = str(resolve_scan_cell_map(soc_cfg))
+    raw = json.loads(patterns_path.read_text(encoding="utf-8"))
+    chip = chip_of(
+        for_patterns(
+            manifest, raw, json.loads(Path(cell_map).read_text(encoding="utf-8"))
+        )
+    )
+    assert chip.json_path is not None
+    unsupported = soc_cfg.simulation.unsupported_cells
+    conn = sqlite3.connect(block_cfg.db_path)
+    (campaign,) = conn.execute(
+        "SELECT MAX(id) FROM campaigns WHERE campaign_type = 'scan'"
+    ).fetchone()
+    credited = [
+        (str(key), str(fault_type))
+        for key, fault_type in conn.execute(
+            "SELECT fault_site_key, fault_type FROM faults "
+            "WHERE campaign_id = ? AND status = 'detected'",
+            (campaign,),
+        ).fetchall()
+    ]
+    conn.close()
+    assert credited, "the block's campaign credits nothing"
+    index = build_site_key_index(core, chip.json_path, cell_map, unsupported, [])
+    # A chip that wraps the SoC (its generated network): the SoC's sites there.
+    renumber: dict[int, int] | None = None
+    if chip.instance_prefix:
+        soc_module = json.loads(Path(str(manifest["generic_json"])).read_text("utf-8"))[
+            "modules"
+        ][str(manifest["top"])]
+        renumber = _core_to_composed_nets(soc_module, dict(chip.module))
+    specs: list[tuple[Any, Any]] = []
+    owners: list[int] = []
+    for number, (key, fault_type) in enumerate(credited):
+        for site in sorted(soc_sites.get(key, ())):
+            chip_site = _composed_site_key(site, renumber) if renumber else site
+            specs.append((index[chip_site], fault_type_to_sa_code(fault_type)))
+            owners.append(number)
+    program = cycles(chip, raw)
+    rows, _, _, _ = sim_rows(chip, program)
+    order = chip.inputs
+    active: list[bool] = []
+    compared: list[frozenset[str]] = []
+    for cycle in program:
+        live = cycle.phase in ("launch", "capture", "unload")
+        seen = frozenset(p for p, v in cycle.expect.items() if v is not None)
+        active += [live] * (2 if cycle.pulse else 1)
+        compared += [seen] + ([frozenset()] if cycle.pulse else [])
+    groups: dict[frozenset[str], list[int]] = {}
+    for row, ports in enumerate(compared):
+        if ports:
+            groups.setdefault(ports, []).append(row)
+    reproduced: list[set[int]] = []
+    for level in (False, True):
+        env = {order.index(name) for name in environment if name in order}
+        leveled = [[level if k in env else v for k, v in enumerate(r)] for r in rows]
+        found: set[int] = set()
+        for ports, sampled in groups.items():
+            remaining = [i for i in range(len(specs)) if owners[i] not in found]
+            if not remaining:
+                break
+            result = core.simulate_sequence_faults(
+                str(chip.json_path),
+                cell_map,
+                list(order),
+                leveled,
+                [r in sampled for r in range(len(leveled))],
+                sorted(ports),
+                [specs[i] for i in remaining],
+                unsupported,
+                [],
+                1,
+                False,
+                False,
+                fault_active=active,
+            )
+            found |= {
+                owners[remaining[i]]
+                for i, first in enumerate(result["first_sample"])
+                if first >= 0
             }
         reproduced.append(found)
     both = reproduced[0] & reproduced[1]

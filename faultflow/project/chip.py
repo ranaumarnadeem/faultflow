@@ -55,11 +55,19 @@ def trace_chains(
     module: Mapping[str, Any],
     cell_map: Mapping[str, Any],
     known: Mapping[int, int] | None = None,
+    bridges: Mapping[int, int] | None = None,
+    exempt: Iterable[str] = (),
 ) -> list[TracedChain]:
     """Every scan chain of the composed `module`, in the order of its chip inputs.
-    `known`: nets held at a value while the chains shift."""
+    `known`: nets held at a value while the chains shift. `bridges`: a net -> the
+    net it passes to while the test holds it (a compressed block's plain head port to
+    the wrapper chain head its EXTEST pin opens it to). `exempt`: scan cells that are
+    on no chain of the chip's -- a compressed block's own chains, behind its
+    decompressor."""
     netlist = Netlist(module, cell_map)
     held = dict(known or {})
+    bridged = dict(bridges or {})
+    off_chain = set(exempt)
 
     def passes(instance: str, entry: Mapping[str, Any], net: int) -> bool:
         """Whether gate `instance` passes `net` on, uninverted, the `held` values
@@ -86,6 +94,9 @@ def trace_chains(
         frontier = [net]
         while frontier:
             current = frontier.pop()
+            if current in bridged and bridged[current] not in seen:
+                seen.add(bridged[current])
+                frontier.append(bridged[current])
             for instance, _pin in readers.get(current, []):
                 entry = netlist.entry(instance) or {}
                 if entry.get("gate_type") != "BUF" and not passes(
@@ -167,7 +178,7 @@ def trace_chains(
     unplaced = sorted(
         name
         for name, cell in netlist.cells.items()
-        if _is_scan_cell(cell) and name not in placed
+        if _is_scan_cell(cell) and name not in placed and name not in off_chain
     )
     if unplaced:
         raise ProjectError(f"scan cells on no chain from a chip input: {unplaced}")
@@ -233,6 +244,8 @@ def chip_manifest(
     original_types: Mapping[str, str] | None = None,
     known: Mapping[int, int] | None = None,
     holds: Mapping[str, int] | None = None,
+    bridges: Mapping[int, int] | None = None,
+    exempt: Iterable[str] = (),
 ) -> dict[str, Any]:
     """The scan manifest of the composed chip `module` (written at `generic_json`),
     its chains traced (trace_chains): the shape ``ff.py scan`` writes. The one
@@ -240,7 +253,7 @@ def chip_manifest(
     pass it on (trace_chains). Each scan cell's clock is traced to the chip input
     pulsing it (clock_path), through what `holds` ([scan] hold) keeps passing it on.
     `original_types`: each scan cell's type before scan, by its name in the chip."""
-    chains = trace_chains(module, cell_map, known)
+    chains = trace_chains(module, cell_map, known, bridges, exempt)
     if not chains:
         raise ProjectError("the chip has no scan chain")
     cells = module["cells"]
