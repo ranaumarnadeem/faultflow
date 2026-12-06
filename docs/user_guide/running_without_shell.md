@@ -242,6 +242,16 @@ inputs through each block's plain head port while the EXTEST pin holds its mux o
 the blocks' own chains are checked in their own flows. Blocks a WSP controls aren't
 supported with compression yet.
 
+`project retarget` of a compressed block keeps its INTEST patterns channel data: the
+words the tester drives on the block's channel bits -- the SoC pins the glue brought
+them to, which the SoC manifest's `compressed_blocks` record -- and the unload it
+compares on the block's compactor pins (`access: block:<instance>`; every other SoC pin
+idles at 0). Every pattern is replayed on the SoC chip itself first, alone and each
+load unloading the one before, and the command stops if one output differs. Without
+compaction every chain the pattern compares must end at a SoC output pin; a wrapper
+chain that ends at the next block's plain head port doesn't, and the patterns are not
+retargeted: compact the block, or bring the chain to a pin.
+
 The run:
 1. **Compose.** The glue is synthesized with each block as a blackbox, and each
    block's cells are spliced in. The SoC's chains are traced on its cells; per mode,

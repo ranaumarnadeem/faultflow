@@ -21,7 +21,7 @@ import dataclasses
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Mapping
 
 from faultflow.config import FaultflowConfig
 from faultflow.control_trace import Netlist, port_bits
@@ -170,37 +170,108 @@ def _soc_test_mode(
     return next(iter(found), None)
 
 
+def _pins(
+    ports: Mapping[str, Any],
+    names: Iterable[str],
+    remap: Mapping[int, int | str],
+    soc_pins: Mapping[int, str],
+    trace: Netlist,
+    *,
+    drives: bool,
+) -> list[str]:
+    """The SoC pin of each bit of the block ports `names` (a bus's bits in order, one
+    port after another), through buffers: an input pin driving it (`drives`), or an
+    output pin it drives; "" for a bit no pin is. Pins by their bit names."""
+    found: list[str] = []
+    for name in names:
+        for bit in ports[name]["bits"]:
+            net = remap.get(bit) if isinstance(bit, int) else None
+            pin = ""
+            if isinstance(net, int):
+                if drives:
+                    through = trace.through(net, {}, {})
+                    if not through.inverted and through.source in soc_pins:
+                        pin = soc_pins[int(through.source)]
+                else:
+                    for out_net, out_name in soc_pins.items():
+                        reached = trace.through(out_net, {}, {})
+                        if not reached.inverted and reached.source == net:
+                            pin = out_name
+                            break
+            found.append(pin)
+    return found
+
+
 def _compressed_records(
     blocks: dict[str, tuple[str, dict[str, Any]]],
     normalised: dict[str, NormalisedBlock],
     remaps: dict[str, dict[int, int | str]],
+    module: dict[str, Any],
+    trace: Netlist,
 ) -> list[dict[str, Any]]:
     """The SoC manifest's record of each compressed block: its instance and name, the
     scan cells of its own chains (the SoC's names), and its EXTEST bridges -- each
-    plain head port's net -> its wrapper chain head's, as the SoC numbers them."""
+    plain head port's net -> its wrapper chain head's, as the SoC numbers them -- and
+    how a tester reaches it, whichever block INTEST pattern it applies: the SoC pin
+    of each channel bit in and out, of the clock, and, without a compactor, of each
+    chain's scan output ("" for none)."""
     records: list[dict[str, Any]] = []
+    in_pins = {net: name for name, net in port_bits(module, "input")}
+    out_pins = {net: name for name, net in port_bits(module, "output")}
     for instance, (name, manifest) in blocks.items():
         if instance not in normalised:
             continue
         remap = remaps[instance]
+        ports = normalised[instance].data["modules"][str(manifest["top"])]["ports"]
         bridges = {
             int(remap[plain]): int(remap[head])
             for plain, head in normalised[instance].bridges.items()
             if isinstance(remap.get(plain), int) and isinstance(remap.get(head), int)
         }
-        records.append(
-            {
-                "instance": instance,
-                "name": name,
-                "core_cells": [
-                    f"{instance}__{cell}"
-                    for chain in manifest["chains"]
-                    if chain.get("kind") == "core"
-                    for cell in chain["cells"]
-                ],
-                "bridges": {str(plain): head for plain, head in bridges.items()},
-            }
-        )
+        compression = manifest.get("compression")
+        compaction = manifest.get("compaction")
+        chains = sorted(manifest["chains"], key=lambda c: int(c["index"]))
+        record: dict[str, Any] = {
+            "instance": instance,
+            "name": name,
+            "core_cells": [
+                f"{instance}__{cell}"
+                for chain in chains
+                if chain.get("kind") == "core"
+                for cell in chain["cells"]
+            ],
+            "bridges": {str(plain): head for plain, head in bridges.items()},
+            "chain_lengths": {str(c["index"]): int(c["length"]) for c in chains},
+            "max_chain_length": int(manifest["max_chain_length"]),
+        }
+        if isinstance(compression, dict) and compression.get("enabled"):
+            channel = str(compression.get("channel_port", "tdi"))
+            clock = str(compression["clock_port"])
+            record.update(
+                {
+                    "warmup": int(compression["warmup"]),
+                    "channel_ins": _pins(
+                        ports, [channel], remap, in_pins, trace, drives=True
+                    ),
+                    "clock_pin": _pins(
+                        ports, [clock], remap, in_pins, trace, drives=True
+                    )[0],
+                }
+            )
+        if isinstance(compaction, dict) and compaction.get("enabled"):
+            channel = str(compaction.get("channel_port", "tdo"))
+            record["channel_outs"] = _pins(
+                ports, [channel], remap, out_pins, trace, drives=False
+            )
+            record["fanout"] = [[int(c) for c in row] for row in compaction["fanout"]]
+        else:
+            record["scan_outs"] = [
+                _pins(
+                    ports, [str(c["scan_out"])], remap, out_pins, trace, drives=False
+                )[0]
+                for c in chains
+            ]
+        records.append(record)
     return records
 
 
@@ -294,7 +365,7 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
         )
     # A compressed block's own chains are behind its decompressor, and its wrapper
     # chains load through plain head ports the EXTEST pin opens (composed_block).
-    compressed = _compressed_records(blocks, normalised, remaps)
+    compressed = _compressed_records(blocks, normalised, remaps, module, trace)
     manifest = chip_manifest(
         module,
         project.soc.top,
@@ -622,6 +693,42 @@ def retarget_block(
         cell_map=_load(resolve_scan_cell_map(soc)),
         holds=holds,
     )
+    if any(
+        record.get("instance") == block.soc_instance
+        for record in soc_manifest.get("compressed_blocks", [])
+    ):
+        _replay_gate(soc, soc_manifest, retargeted, name)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(retargeted, indent=2) + "\n", encoding="utf-8")
     return len(retargeted)
+
+
+def _replay_gate(
+    soc: FaultflowConfig,
+    soc_manifest: dict[str, Any],
+    patterns: list[dict[str, Any]],
+    name: str,
+) -> None:
+    """A compressed block's retargeted patterns must replay on the SoC chip itself --
+    its decompressor, compactor and glue as built, FaultFlow's simulator driving the
+    SoC's pins with the tester program the patterns make (faultflow.scan.
+    chip_replay) -- alone and each load unloading the one before, every compared
+    output what the pattern says. Nothing else checks the channel words and the
+    compacted unload on the SoC: the blocks' own grades are in core coordinates."""
+    from faultflow.scan.chip_replay import replay_patterns
+
+    for overlap in (False, True):
+        problems = replay_patterns(
+            _core(),
+            soc_manifest,
+            patterns,
+            resolve_scan_cell_map(soc),
+            unsupported=soc.simulation.unsupported_cells,
+            overlap=overlap,
+        )
+        if problems:
+            raise ProjectError(
+                f"block {name}'s retargeted patterns don't replay on the SoC "
+                f"({'overlapped' if overlap else 'each alone'}): {problems[0]}"
+                + (f" (and {len(problems) - 1} more)" if len(problems) > 1 else "")
+            )

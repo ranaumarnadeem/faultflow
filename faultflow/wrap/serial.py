@@ -34,7 +34,7 @@ from typing import Any, Mapping, Sequence
 
 from faultflow.control_trace import Netlist, one_net, port_bits
 from faultflow.scan.stitch import SCAN_CELL_TYPES
-from faultflow.scan.tester_program import PLAIN_ACCESS
+from faultflow.scan.tester_program import BLOCK_ACCESS, PLAIN_ACCESS
 from faultflow.wrap.errors import WrapError
 from faultflow.wrap.wsp import WSP_ATTR
 from faultflow.wrap.wsp_model import OPCODES, WIR_BITS
@@ -387,6 +387,19 @@ def plain_extest_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+BLOCK_PREFIX = "block:"  # a retargeted compressed block pattern's access: + instance
+
+
+def block_access_manifest(manifest: Mapping[str, Any], instance: str) -> dict[str, Any]:
+    """The SoC manifest a compressed block's retargeted INTEST patterns are applied
+    with: the SoC's, and beside it the pins its channels reach (:data:`BLOCK_ACCESS`).
+    """
+    for record in manifest.get("compressed_blocks", []):
+        if record.get("instance") == instance:
+            return {**manifest, BLOCK_ACCESS: dict(record)}
+    raise WrapError(f"the SoC records no compressed block {instance}")
+
+
 def for_patterns(
     manifest: Mapping[str, Any],
     patterns: Sequence[Mapping[str, Any]],
@@ -405,6 +418,10 @@ def for_patterns(
         return serial_manifest(manifest, cell_map)
     if accesses == {PLAIN}:
         return plain_extest_manifest(manifest)
+    blocks = {a for a in accesses if a.startswith(BLOCK_PREFIX)}
+    if blocks and blocks == accesses:
+        (access,) = blocks
+        return block_access_manifest(manifest, access[len(BLOCK_PREFIX) :])
     if accesses - {""}:
         raise WrapError(f"no pattern access {sorted(accesses)}")
     return dict(manifest)
