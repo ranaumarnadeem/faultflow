@@ -81,13 +81,16 @@ def compose(
     mutate: Callable[[str], str] | None = None,
     select: str = "",
     heads: dict[str, str] | None = None,
+    bypass_select: str = "",
+    bypass_heads: dict[str, str] | None = None,
 ) -> tuple[Path, ContinuousDecompressor]:
     """The composed chip's JSON and its decompressor. ``built``: synthesize that
     decompressor instead of insert_continuous_compression's own; ``mutate``: edit
     the wrapper RTL first (it must change). Returns the decompressor asked for --
     the one insert_continuous_compression makes for ``channels`` -- whatever was
     built. ``select`` and ``heads``: the EXTEST pin (a port of the core) and the
-    chains' plain head ports, by chain scan-in."""
+    chains' plain head ports, by chain scan-in; ``bypass_select`` and
+    ``bypass_heads``: the bypass pin (a new input of the chip) and every chain's."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     core_json = tmp_path / "core.json"
     core = scanned_core(chain_lengths, select)
@@ -105,6 +108,8 @@ def compose(
         scan_enable_port="scan_en",
         extest_select=select,
         extest_heads=heads,
+        bypass_select=bypass_select,
+        bypass_heads=bypass_heads,
     )
     if built is None and mutate is None:
         return composed, wanted

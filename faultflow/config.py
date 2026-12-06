@@ -257,11 +257,15 @@ def _optional_int(parser: ConfigParser, section: str, key: str) -> int | None:
     return int(value) if value else None
 
 
-def _channel_port(parser: ConfigParser, section: str, default: str) -> str:
-    name = parser.get(section, "channel_port", fallback=default).strip()
+def _port_name(parser: ConfigParser, section: str, key: str, default: str) -> str:
+    name = parser.get(section, key, fallback=default).strip()
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-        raise ConfigError(f"[{section}] channel_port must be a port name: {name!r}")
+        raise ConfigError(f"[{section}] {key} must be a port name: {name!r}")
     return name
+
+
+def _channel_port(parser: ConfigParser, section: str, default: str) -> str:
+    return _port_name(parser, section, "channel_port", default)
 
 
 def _compression_config(parser: ConfigParser) -> "CompressionConfig":
@@ -273,6 +277,8 @@ def _compression_config(parser: ConfigParser) -> "CompressionConfig":
         channel_port=_channel_port(parser, "compression", "tdi"),
         ring_width=_optional_int(parser, "compression", "ring_width"),
         warmup=_optional_int(parser, "compression", "warmup"),
+        bypass=_bool(parser, "compression", "bypass", False),
+        bypass_port=_port_name(parser, "compression", "bypass_port", "comp_bypass"),
     )
     if cfg.enabled:
         if not 1 <= cfg.channels <= 64:
@@ -299,6 +305,7 @@ def _compaction_config(parser: ConfigParser) -> "CompactionConfig":
         enabled=_bool(parser, "compaction", "enabled", False),
         channels=_int(parser, "compaction", "channels", 8),
         channel_port=_channel_port(parser, "compaction", "tdo"),
+        bypass=_bool(parser, "compaction", "bypass", False),
     )
     if cfg.enabled and cfg.channels <= 0:
         raise ConfigError("[compaction] channels must be positive")
@@ -499,6 +506,10 @@ class CompressionConfig:
     channel_port: str = "tdi"
     ring_width: int | None = None
     warmup: int | None = None
+    # A bypass pin ``bypass_port`` (a new input of the composed chip): while 1, every
+    # chain loads from a plain input port of its own, the decompressor out of the way.
+    bypass: bool = False
+    bypass_port: str = "comp_bypass"
 
     @property
     def effective_ring_width(self) -> int:
@@ -528,6 +539,9 @@ class CompactionConfig:
     enabled: bool = False
     channels: int = 8
     channel_port: str = "tdo"
+    # Every chain's end is also a plain output port (the compactor out of the way),
+    # with ``[compression] bypass`` too.
+    bypass: bool = False
 
 
 @dataclass(frozen=True)

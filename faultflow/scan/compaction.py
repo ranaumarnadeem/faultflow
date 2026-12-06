@@ -86,6 +86,7 @@ def compactor_wrapper_verilog(
     instance_name: str = "core_inst",
     decompressor: ContinuousDecompressor | None = None,
     extest_tails: Mapping[str, str] | None = None,
+    bypass_tails: Mapping[str, str] | None = None,
 ) -> str:
     """Emit compactor wrapper RTL: instantiate ``core_module`` by name (a
     real instantiation -- blackboxing happens later, in assemble.py's
@@ -102,6 +103,8 @@ def compactor_wrapper_verilog(
     ``extest_tails``: scan-out port -> the name of an output port of the chip that
     shows that chain's end alongside the compactor's (a wrapped block's wrapper
     chains, which EXTEST reads one by one: an XOR with a core chain is unknown).
+    ``bypass_tails``: the same for the compression bypass, every chain's; a chain that
+    is also an EXTEST tail has the one port.
 
     ``scan_out_ports`` is the ordered list of the design's actual scan-chain
     output port names (one per chain), and ``fanout[o]`` indexes INTO
@@ -155,6 +158,13 @@ def compactor_wrapper_verilog(
         plain_heads = decompressor.extra_ports
         in_lines = [*decompressor.verilog(), ""]
     tails = dict(extest_tails or {})
+    for tail_chain, plain in (bypass_tails or {}).items():
+        if tails.get(tail_chain, plain) != plain:
+            raise ValueError(
+                f"chain {tail_chain} has two plain tail ports: the EXTEST tail "
+                f"{tails[tail_chain]} and the bypass tail {plain}; it has one, for both"
+            )
+        tails[tail_chain] = plain
     for tail_chain, plain in tails.items():
         taken = {*passthrough_names, channel_port, *in_channels, *plain_heads}
         if tail_chain not in scan_out_ports:
@@ -229,6 +239,8 @@ class CompactionMap:
     # Scan-out port -> the chip's plain output port that shows the chain's end
     # (a pin-wrapped block's wrapper chains, for EXTEST); empty without any.
     extest_tails: dict[str, str] = field(default_factory=dict)
+    # The same for the compression bypass: every chain's end (empty without one).
+    bypass_tails: dict[str, str] = field(default_factory=dict)
 
 
 def insert_compaction(
@@ -243,6 +255,7 @@ def insert_compaction(
     channel_port: str = "tdo",
     decompressor: ContinuousDecompressor | None = None,
     extest_tails: Mapping[str, str] | None = None,
+    bypass_tails: Mapping[str, str] | None = None,
 ) -> tuple[Path, CompactionMap]:
     """Insert a static XOR-tree space compactor around a frozen, already
     scan-stitched core netlist, producing one flat composed netlist at
@@ -276,6 +289,7 @@ def insert_compaction(
         instance_name=instance_name,
         decompressor=decompressor,
         extest_tails=extest_tails,
+        bypass_tails=bypass_tails,
     )
 
     workdir.mkdir(parents=True, exist_ok=True)
@@ -291,4 +305,6 @@ def insert_compaction(
         output_json=output_json,
         workdir=workdir,
     )
-    return output_json, CompactionMap(num_outputs, fanout, dict(extest_tails or {}))
+    return output_json, CompactionMap(
+        num_outputs, fanout, dict(extest_tails or {}), dict(bypass_tails or {})
+    )

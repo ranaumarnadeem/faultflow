@@ -192,18 +192,19 @@ def _check_ports(
             f"{core_module!r} too; name the channels something else "
             "([compression] channel_port)"
         )
-    if decompressor.extest_heads:
-        if decompressor.extest_select not in passthrough_names:
+    if decompressor.extest_heads and (
+        decompressor.extest_select not in passthrough_names
+    ):
+        raise ValueError(
+            f"the EXTEST select port {decompressor.extest_select!r} is not a "
+            f"port of {core_module!r}"
+        )
+    for plain in decompressor.extra_ports:
+        if plain in passthrough_names or plain == decompressor.channel_port:
             raise ValueError(
-                f"the EXTEST select port {decompressor.extest_select!r} is not a "
-                f"port of {core_module!r}"
+                f"the plain head or bypass port {plain!r} is a port of "
+                f"{core_module!r} or the channels' too"
             )
-        for plain in decompressor.extra_ports:
-            if plain in passthrough_names or plain == decompressor.channel_port:
-                raise ValueError(
-                    f"the EXTEST head port {plain!r} is a port of {core_module!r} "
-                    "or the channels' too"
-                )
 
 
 @dataclass(frozen=True)
@@ -230,6 +231,14 @@ class ContinuousDecompressor:
     # from that port, not from the phase shifter. Empty: every chain is the ring's.
     extest_select: str = ""
     extest_heads: dict[str, str] = field(default_factory=dict)
+    # The compression bypass: while ``bypass_select`` -- a new input pin of the chip,
+    # not a port of the core -- is 1, each chain in ``bypass_heads`` (scan-in port ->
+    # a plain input port of the chip) loads from that port, not from the phase
+    # shifter: with every chain, the chip shifts the core's own plain patterns
+    # through pins of its own. A chain that is also an EXTEST head has the one plain
+    # port, and loads from it while either pin is 1.
+    bypass_select: str = ""
+    bypass_heads: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _check_rows(self.phase_shifter_taps, self.scan_in_ports)
@@ -245,6 +254,7 @@ class ContinuousDecompressor:
                 raise ValueError(f"the EXTEST head port {name} is used twice")
             if name in self.scan_in_ports:
                 raise ValueError(f"the EXTEST head port {name} is a scan-in wire too")
+        self._check_bypass()
         if self.warmup < 1:
             raise ValueError(
                 f"warmup is {self.warmup}; the clearing shift loads 0, so at least 1"
@@ -253,9 +263,76 @@ class ContinuousDecompressor:
         if any(not 0 <= t < width for row in self.phase_shifter_taps for t in row):
             raise ValueError(f"a phase-shifter tap is outside the {width}-stage ring")
 
+    def _check_bypass(self) -> None:
+        if not (self.bypass_select or self.bypass_heads):
+            return
+        if not self.bypass_select:
+            raise ValueError("the bypass heads need the bypass pin they follow")
+        if not self.bypass_heads:
+            raise ValueError(
+                f"the bypass pin {self.bypass_select!r} needs bypass heads: a plain "
+                "port for each chain"
+            )
+        stray = sorted(set(self.bypass_heads) - set(self.scan_in_ports))
+        if stray:
+            raise ValueError(f"bypass heads on {stray}: not scan_in_ports")
+        owner: dict[str, str] = {}
+        for chain in self.scan_in_ports:
+            ext, byp = self.extest_heads.get(chain), self.bypass_heads.get(chain)
+            if ext is not None and byp is not None and ext != byp:
+                raise ValueError(
+                    f"chain {chain} has two plain ports: the EXTEST head {ext} and "
+                    f"the bypass head {byp}; it has one, for both"
+                )
+            plain = byp if byp is not None else ext
+            if plain is None:
+                continue
+            if plain in owner:
+                raise ValueError(
+                    f"the plain head port {plain} is used twice (chains "
+                    f"{owner[plain]} and {chain})"
+                )
+            if plain in self.scan_in_ports or plain == self.bypass_select:
+                raise ValueError(
+                    f"the plain head port {plain} is a scan-in wire or the bypass pin"
+                )
+            owner[plain] = chain
+        if self.bypass_select in owner or self.bypass_select in self.scan_in_ports:
+            raise ValueError(
+                f"the bypass pin {self.bypass_select!r} is a plain head port or a "
+                "scan-in wire too"
+            )
+
     @property
     def injectors(self) -> list[int]:
         return injector_stages(self.polynomial.width, self.num_channels)
+
+    def plain_head(self, chain: str) -> str | None:
+        """The plain input port chain ``chain`` loads from while its EXTEST or bypass
+        pin is 1, if it has one."""
+        port = self.bypass_heads.get(chain)
+        return port if port is not None else self.extest_heads.get(chain)
+
+    def head_select(self, chain: str) -> str:
+        """The Verilog expression of the pin(s) that make ``chain`` load its plain
+        port: the EXTEST pin, the bypass pin, or either; "" for a chain with none."""
+        pins = []
+        if chain in self.extest_heads:
+            pins.append(self.extest_select)
+        if chain in self.bypass_heads:
+            pins.append(self.bypass_select)
+        if len(pins) > 1:
+            return f"({' | '.join(pins)})"
+        return pins[0] if pins else ""
+
+    @property
+    def plain_ports(self) -> list[str]:
+        """Each chain's plain input port, once, in scan-in order."""
+        return [
+            port
+            for name in self.scan_in_ports
+            if (port := self.plain_head(name)) is not None
+        ]
 
     @property
     def channel_width(self) -> int:
@@ -265,11 +342,11 @@ class ContinuousDecompressor:
     @property
     def extra_ports(self) -> list[str]:
         """The input ports the chip has beside its core's and the channels': each
-        EXTEST head's plain one, in scan-in order."""
+        chain's plain one (an EXTEST or a bypass head), in scan-in order, then the
+        bypass pin."""
         return [
-            self.extest_heads[name]
-            for name in self.scan_in_ports
-            if name in self.extest_heads
+            *self.plain_ports,
+            *([self.bypass_select] if self.bypass_heads else []),
         ]
 
     def manifest_entry(self) -> dict[str, Any]:
@@ -300,6 +377,11 @@ class ContinuousDecompressor:
                 "select": self.extest_select,
                 "heads": dict(self.extest_heads),
             }
+        if self.bypass_heads:
+            entry["bypass"] = {
+                "select": self.bypass_select,
+                "heads": dict(self.bypass_heads),
+            }
         return entry
 
     @classmethod
@@ -325,6 +407,7 @@ class ContinuousDecompressor:
                 raise ScanError(f"the manifest's compression entry has no {key}")
         polynomial = compression["polynomial"]
         extest = compression.get("extest") or {}
+        bypass = compression.get("bypass") or {}
         decompressor = cls(
             [str(p) for p in compression["scan_in_ports"]],
             LfsrPolynomial(
@@ -338,6 +421,8 @@ class ContinuousDecompressor:
             clock_port=str(compression["clock_port"]),
             extest_select=str(extest.get("select", "")),
             extest_heads={str(k): str(v) for k, v in extest.get("heads", {}).items()},
+            bypass_select=str(bypass.get("select", "")),
+            bypass_heads={str(k): str(v) for k, v in bypass.get("heads", {}).items()},
         )
         stated = compression.get("injectors")
         if stated is not None and [int(s) for s in stated] != decompressor.injectors:
@@ -377,11 +462,11 @@ def continuous_decompressor_verilog(decompressor: ContinuousDecompressor) -> lis
     assigns = []
     for name, taps in zip(decompressor.scan_in_ports, decompressor.phase_shifter_taps):
         terms = " ^ ".join(f"effective_state[{t}]" for t in taps)
-        plain = decompressor.extest_heads.get(name)
+        plain = decompressor.plain_head(name)
         if plain is None:
             assigns.append(f"  assign {name} = {terms};")
         else:
-            select = decompressor.extest_select
+            select = decompressor.head_select(name)
             assigns.append(f"  assign {name} = {select} ? {plain} : ({terms});")
     mask = tap_mask_verilog_literal(decompressor.polynomial)
     return [
@@ -454,6 +539,8 @@ def build_continuous_decompressor(
     clock_port: str = "clk",
     extest_select: str = "",
     extest_heads: Mapping[str, str] | None = None,
+    bypass_select: str = "",
+    bypass_heads: Mapping[str, str] | None = None,
 ) -> ContinuousDecompressor:
     """The continuous decompressor for these scan inputs and channels: a ring of
     ``ring_width`` stages (a curated width, at least ``num_channels``; default
@@ -475,6 +562,8 @@ def build_continuous_decompressor(
         clock_port=clock_port,
         extest_select=extest_select,
         extest_heads=dict(extest_heads or {}),
+        bypass_select=bypass_select,
+        bypass_heads=dict(bypass_heads or {}),
     )
 
 
@@ -494,6 +583,8 @@ def insert_continuous_compression(
     channel_port: str = "tdi",
     extest_select: str = "",
     extest_heads: Mapping[str, str] | None = None,
+    bypass_select: str = "",
+    bypass_heads: Mapping[str, str] | None = None,
 ) -> tuple[Path, ContinuousDecompressor]:
     """Insert a continuous-flow decompressor around a frozen, already scan-stitched
     core netlist, composing one flat netlist at ``output_json``: the core is the
@@ -516,6 +607,8 @@ def insert_continuous_compression(
         clock_port=clock_port,
         extest_select=extest_select,
         extest_heads=extest_heads,
+        bypass_select=bypass_select,
+        bypass_heads=bypass_heads,
     )
     core_json = json.loads(core_json_path.read_text(encoding="utf-8"))
     wrapper_top = f"{core_top}_compressed"

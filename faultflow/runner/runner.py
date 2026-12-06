@@ -1169,6 +1169,16 @@ class Runner:
         # A pin-wrapped block's wrapper chains also load from plain ports, while
         # the wrapper's EXTEST pin is 1 (EXTEST can't use the decompressor).
         extest_select, extest_heads, _ = plain_extest_ports(manifest)
+        # With [compression] bypass, every chain loads from a plain port while the
+        # bypass pin is 1: the wrapper chains' (already EXTEST's), or its own.
+        bypass_select = (
+            self.cfg.compression.bypass_port if (self.cfg.compression.bypass) else ""
+        )
+        bypass_heads = (
+            {name: extest_heads.get(name, f"{name}_byp") for name in scan_in_ports}
+            if bypass_select
+            else {}
+        )
         try:
             _, decompressor = insert_continuous_compression(
                 generic_json,
@@ -1185,6 +1195,8 @@ class Runner:
                 channel_port=self.cfg.compression.channel_port,
                 extest_select=extest_select,
                 extest_heads=extest_heads,
+                bypass_select=bypass_select,
+                bypass_heads=bypass_heads,
             )
         except (ScanError, ValueError) as exc:
             raise RunnerError(str(exc)) from exc
@@ -1331,6 +1343,14 @@ class Runner:
         # A pin-wrapped block's wrapper chains' ends are also plain output ports
         # (EXTEST reads them one by one, not XORed with the core's chains).
         _, _, extest_tails = plain_extest_ports(manifest)
+        # With the bypass (the decompressor's pin, or [compaction] bypass alone),
+        # every chain's end is a plain output too.
+        bypass_tails = (
+            {name: extest_tails.get(name, f"{name}_byp") for name in scan_out_ports}
+            if self.cfg.compaction.bypass
+            or (decompressor is not None and decompressor.bypass_heads)
+            else {}
+        )
         try:
             _, compaction_map = insert_compaction(
                 generic_json,
@@ -1343,6 +1363,7 @@ class Runner:
                 channel_port=channel_port,
                 decompressor=decompressor,
                 extest_tails=extest_tails,
+                bypass_tails=bypass_tails,
             )
         except (ScanError, ValueError) as exc:
             raise RunnerError(str(exc)) from exc
@@ -1367,6 +1388,8 @@ class Runner:
         }
         if compaction_map.extest_tails:
             compaction_entry["extest_tails"] = dict(compaction_map.extest_tails)
+        if compaction_map.bypass_tails:
+            compaction_entry["bypass_tails"] = dict(compaction_map.bypass_tails)
         manifest["compaction"] = compaction_entry
         structural = check_compaction_structure(manifest, Path(self.cfg.cell_lib))
         errors = list(structural.errors)
