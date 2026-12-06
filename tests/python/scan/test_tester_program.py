@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from faultflow.scan.errors import ScanError
+from faultflow.scan.setup import setup_from_list
 from faultflow.scan.tester_program import chip_of, cycles
 
 CORE_PORTS = {
@@ -310,3 +311,95 @@ def test_a_chip_compacted_before_compression_is_refused(tmp_path: Path) -> None:
     manifest["compaction"] = {"enabled": True, "with_decompressor": False}
     with pytest.raises(ScanError, match="run scan-compact again"):
         chip_of(manifest)
+
+
+def _compressed_chip(tmp_path: Path, *, compacted: bool = False) -> Any:
+    """The two-chain core behind a 4-channel decompressor (warm-up 1) on `clk`, and
+    with `compacted` a two-channel compactor too."""
+    manifest = _manifest(tmp_path)
+    ports = {n: p for n, p in CORE_PORTS.items() if "scan_in" not in n}
+    ports["tdi"] = {"direction": "input", "bits": list(range(20, 24))}
+    manifest["compression"] = {
+        **_composed(tmp_path, "core_compressed", ports),
+        "architecture": "continuous",
+        "num_channels": 4,
+        "channel_port": "tdi",
+        "warmup": 1,
+        "clock_port": "clk",
+    }
+    if compacted:
+        out = {n: p for n, p in ports.items() if "scan_out" not in n}
+        out["tdo"] = {"direction": "output", "bits": [30, 31]}
+        manifest["compaction"] = {
+            **_composed(tmp_path, "core_both", {**out, "tdi": ports["tdi"]}),
+            "with_decompressor": True,
+            "channel_port": "tdo",
+            "scan_out_ports": ["scan_out_0", "scan_out_1"],
+            "fanout": [[0], [1]],
+        }
+    return chip_of(manifest)
+
+
+WORDS = {str(k): [bool(t % 2 == k % 2) for t in range(3)] for k in range(4)}
+
+
+def _setup_pattern(*cycles_of_setup: dict[str, Any]) -> dict[str, Any]:
+    return {**PATTERN, "channel_seqs": WORDS, "setup": list(cycles_of_setup)}
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_a_setup_program_on_a_compressed_chip_drives_the_channels_low(
+    tmp_path: Path, compacted: bool
+) -> None:
+    """The program's cycles are the chip's own cycles, first: its inputs as it
+    names them, the scan enable and every channel at 0, its pulse the clocks it
+    names; the decompressor takes no word until the load."""
+    chip = _compressed_chip(tmp_path, compacted=compacted)
+    program = {"inputs": {"d": 1, "rst": 1}, "pulse": ["clk"]}
+    pattern = _setup_pattern(program)
+    for overlap in (False, True):
+        got = cycles(chip, [pattern, pattern], overlap=overlap)
+        setups = [c for c in got if c.phase == "setup"]
+        assert len(setups) == (1 if overlap else 2), overlap
+        assert got[0].phase == "setup"
+        first = setups[0]
+        assert (first.inputs["d"], first.inputs["rst"], first.inputs["scan_en"]) == (
+            1,
+            1,
+            0,
+        )
+        assert [first.inputs[f"tdi[{k}]"] for k in range(4)] == [0] * 4
+        assert first.pulse and first.clocks is None
+        assert not first.expect
+
+
+def test_a_setup_that_shifts_the_chains_is_refused_with_a_decompressor(
+    tmp_path: Path,
+) -> None:
+    """With the scan enable at 1 a pulse shifts the chains, which the decompressor
+    would drive with its ring and the grade of the core with 0s."""
+    from faultflow.scan.tester_program import check_chip_setup
+
+    shifting = {"inputs": {"scan_en": 1}, "pulse": ["clk"]}
+    plain = chip_of(_manifest(tmp_path))
+    check_chip_setup(plain, setup_from_list([shifting]), "test setup")
+    chip = _compressed_chip(tmp_path)
+    with pytest.raises(ScanError, match=r"scan_en at 1.*decompressor"):
+        check_chip_setup(chip, setup_from_list([shifting]), "test setup")
+    with pytest.raises(ScanError, match="decompressor"):
+        cycles(chip, [_setup_pattern(shifting)])
+    # Held up with no pulse, nothing shifts; at 0 it pulses freely.
+    check_chip_setup(
+        chip,
+        setup_from_list([{"inputs": {"scan_en": 1}}, {"pulse": ["clk"]}]),
+        "test setup",
+    )
+
+
+def test_a_setup_naming_a_pin_the_compressed_chip_lacks_is_refused(
+    tmp_path: Path,
+) -> None:
+    """The core's scan-in ports are the decompressor's outputs on this chip."""
+    chip = _compressed_chip(tmp_path)
+    with pytest.raises(ScanError, match="scan_in_0.*not an input of the chip"):
+        cycles(chip, [_setup_pattern({"inputs": {"scan_in_0": 1}})])

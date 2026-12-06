@@ -100,7 +100,7 @@ from faultflow.scan.nonscan import (
 )
 from faultflow.scan.setup import SetupCycle, check_setup, load_setup, setup_hash
 from faultflow.scan.stil import write_stil
-from faultflow.scan.tester_program import chip_of, cycles
+from faultflow.scan.tester_program import check_chip_setup, chip_of, cycles
 from faultflow.scan.shift_controls import (
     shift_control_message,
     shift_control_violations,
@@ -3285,23 +3285,22 @@ class Runner:
     def _checked_test_setup(
         self, manifest: Mapping[str, Any], generic_json: Path
     ) -> tuple[SetupCycle, ...]:
-        """The test setup program, checked against the scanned netlist: it names
-        its inputs and pulses its scan clocks only. v1 refuses it with scan
-        compression or compaction, whose chip is a composed netlist."""
+        """The test setup program, checked against the scanned netlist and, with scan
+        compression or compaction, against the composed chip a tester connects to
+        (scan.tester_program.check_chip_setup): it names their inputs and pulses
+        its scan clocks only."""
         setup = self._test_setup(manifest)
         if not setup:
             return ()
-        if self.cfg.compression.enabled or self.cfg.compaction.enabled:
-            raise RunnerError(
-                "a test setup program ([scan] test_setup, or a WSP wrapper's) with "
-                "scan compression or compaction isn't supported: the setup program "
-                "drives the scanned design's inputs, and the chip is the composed "
-                "netlist"
-            )
         _, module = _json_top_module(generic_json, self.cfg.top)
         inputs = [name for name, _ in port_bits(module, "input")]
         try:
             check_setup(setup, inputs, list(scan_clock_off(module, manifest)))
+            if any(
+                isinstance(manifest.get(key), dict) and manifest[key].get("enabled")
+                for key in ("compression", "compaction")
+            ):
+                check_chip_setup(chip_of(manifest), setup, "the test setup program")
         except ScanError as exc:
             raise RunnerError(str(exc)) from exc
         return setup
