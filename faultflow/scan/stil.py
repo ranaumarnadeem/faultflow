@@ -82,8 +82,8 @@ class _Groups:
 
 
 def _groups(chip: Chip) -> _Groups:
-    si = list(chip.scan_ins or chip.channel_ins)
-    so = list(chip.scan_outs or chip.channel_bits)
+    si = [pin for pin in chip.scan_ins if pin] or list(chip.channel_ins)
+    so = [pin for pin in chip.scan_outs if pin] or list(chip.channel_bits)
     clk = list(chip.clocks)
     taken = set(si) | set(clk) | {chip.scan_enable}
     return _Groups(
@@ -260,6 +260,8 @@ def _scan_structures(chip: Chip, chains: Sequence[Mapping[str, Any]]) -> list[st
     lines = ["ScanStructures {"]
     for chain in sorted(chains, key=lambda c: int(c["index"])):
         index = int(chain["index"])
+        if not (chip.scan_ins[index] and chip.scan_outs[index]):
+            continue  # a chain the tester has no pin for (EXTEST's core chains)
         cells = " ".join(_quoted(str(cell)) for cell in chain.get("cells", []))
         lines += [
             f"    ScanChain {_quoted(f'chain_{index}')} {{",

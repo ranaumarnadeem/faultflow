@@ -36,6 +36,12 @@ PHASES = ("setup", "preamble", "load", "launch", "capture", "unload")
 # insert_compaction): its cells are named "core_inst__<cell>" there.
 CORE_INSTANCE = "core_inst"
 
+# A manifest's key for a view of the chip a tester reaches through plain pins, not
+# the decompressor's channels and the compactor's: {"scan_inputs": [...],
+# "scan_outputs": [...]}, each chain's pin by chain index, "" for a chain without
+# one (faultflow.wrap.serial).
+PLAIN_ACCESS = "plain_access"
+
 
 def port_bits(ports: Mapping[str, Any], direction: str) -> list[str]:
     """Each bit of the ports in `direction`, by the name a pattern gives it: the
@@ -145,6 +151,30 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
         module, prefix = data["modules"][top], f"{CORE_INSTANCE}__"
         verilog = composed.get("sky130_verilog")
     scan_outputs = [str(p) for p in manifest["scan_outputs"]]
+    plain = manifest.get(PLAIN_ACCESS)
+    if composed is not None and isinstance(plain, dict):
+        # The tester reaches the chains by plain pins alone (EXTEST's wrapper chains,
+        # WS_EXTEST's serial chain): the composed chip's, its channels at 0, and the
+        # chains it has no pin for (""), the core's, neither loaded nor compared.
+        return Chip(
+            top=top,
+            module=module,
+            netlist=Path(str(verilog)) if verilog else None,
+            instance_prefix=prefix,
+            clocks=clocks,
+            scan_enable=str(manifest["scan_enable"]),
+            scan_ins=tuple(str(p) for p in plain["scan_inputs"]),
+            scan_outs=tuple(str(p) for p in plain["scan_outputs"]),
+            channel_ins=(),
+            channel_bits=(),
+            fanout=(),
+            chain_lengths={
+                int(c["index"]): int(c["length"]) for c in manifest["chains"]
+            },
+            max_chain_length=int(manifest["max_chain_length"]),
+            clock_off=clock_off,
+            json_path=json_path,
+        )
     fanout: tuple[tuple[int, ...], ...] = ()
     channel_bits: tuple[str, ...] = ()
     if compaction:
@@ -299,7 +329,7 @@ def _preamble_cycle(chip: Chip, first: list[Cycle]) -> Cycle:
     load = next(cycle for cycle in first if cycle.phase == "load")
     values = dict(load.inputs)
     values[chip.scan_enable] = 0
-    values.update(dict.fromkeys(chip.scan_ins, 0))
+    values.update(dict.fromkeys(filter(None, chip.scan_ins), 0))
     return Cycle(load.pattern, "preamble", values, {})
 
 
@@ -318,7 +348,7 @@ def _pattern_cycles(
         {n: int(v) for n, v in pattern.get("shift_pi_values", {}).items() if n in shift}
     )
     for values in (capture, shift):
-        values.update(dict.fromkeys(chip.scan_ins, 0))
+        values.update(dict.fromkeys(filter(None, chip.scan_ins), 0))
         values[chip.scan_enable] = 0
     own: list[Cycle] = _setup_cycles(
         chip,
@@ -484,6 +514,8 @@ def _shifting(
     shifted = dict(values)
     shifted[chip.scan_enable] = 1
     for chain, pin in enumerate(chip.scan_ins):
+        if not pin:
+            continue  # a chain the tester has no pin for
         chain_bits = bits.get(str(chain), [])
         shifted[pin] = int(chain_bits[t]) if t < len(chain_bits) else 0
     return shifted
@@ -504,7 +536,7 @@ def _unloaded(chip: Chip, pattern: Mapping[str, Any], t: int) -> dict[str, int |
         return int(bits[t]) if t < len(bits) else None
 
     if not chip.channel_bits:
-        return {pin: known(chain) for chain, pin in enumerate(chip.scan_outs)}
+        return {pin: known(chain) for chain, pin in enumerate(chip.scan_outs) if pin}
     expect: dict[str, int | None] = {}
     for pin, row in zip(chip.channel_bits, chip.fanout):
         read = [known(chain) for chain in row]

@@ -159,6 +159,39 @@ def _linear_cone(
     raise ScanError(f"net {net_id} has no driver and is not a declared leaf")
 
 
+def _tail_errors(
+    chain_port: str,
+    plain: str,
+    ports: dict[str, Any],
+    scan_out_ports: list[str],
+    cone: tuple[Any, dict[int, int], dict[int, tuple[int, bool]], _LinearCells],
+) -> list[str]:
+    """What is wrong with an EXTEST tail: the chip's output port `plain` must be
+    chain `chain_port`'s own scan-out, through nothing but buffers."""
+    net_index, leaf_index, cache, linear = cone
+    port = ports.get(plain)
+    if not isinstance(port, dict) or port.get("direction") != "output":
+        return [f"{plain}: the EXTEST tail of {chain_port} isn't an output port"]
+    bits = port.get("bits", [])
+    if not isinstance(bits, list) or len(bits) != 1 or not isinstance(bits[0], int):
+        return [f"{plain}: the EXTEST tail of {chain_port} isn't one bit"]
+    if chain_port not in scan_out_ports:
+        return [f"{plain}: {chain_port} isn't a scan-out port"]
+    try:
+        mask, inverted = _linear_cone(
+            int(bits[0]), net_index, leaf_index, cache, linear
+        )
+    except ScanError as exc:
+        return [f"{plain}: {exc}"]
+    if inverted or mask != 1 << scan_out_ports.index(chain_port):
+        return [
+            f"{plain}: the EXTEST tail of {chain_port} is "
+            f"{'an inverted ' if inverted else ''}"
+            f"{bitmask_to_index_list(mask)} of the chains' ends, not {chain_port}'s own"
+        ]
+    return []
+
+
 def check_compaction_structure(
     manifest: dict[str, Any],
     cell_map_json: Path | None = None,
@@ -246,6 +279,15 @@ def check_compaction_structure(
                     f"{bitmask_to_index_list(mask)} does not match "
                     f"manifest-declared fanout {sorted(int(c) for c in expected_row)}"
                 )
+        ports = module.get("ports", {})
+        for chain_port, plain in (compaction.get("extest_tails") or {}).items():
+            errors += _tail_errors(
+                str(chain_port),
+                str(plain),
+                ports,
+                scan_out_ports,
+                (net_index, leaf_index, cache, linear),
+            )
     except (KeyError, ScanError, OSError) as exc:
         errors.append(str(exc))
     return CompactionStructuralCheckResult(warnings=warnings, errors=errors)

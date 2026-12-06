@@ -118,13 +118,27 @@ class _Checker:
             for index, bit in enumerate(port.get("bits", [])):
                 if isinstance(bit, int):
                     self.port_net[bit] = (str(name), index)
+        extest_ports = (
+            [decompressor.extest_select, *decompressor.extra_ports]
+            if decompressor.extest_heads
+            else []
+        )
         for required in (
             decompressor.channel_port,
             decompressor.scan_enable_port,
             decompressor.clock_port,
+            *extest_ports,
         ):
             if required not in ports:
                 raise _Fail(f"the chip has no input port {required!r}")
+        self.extest_ports = set(extest_ports)
+        # The EXTEST pin's net, and each head's plain port's net, head by head.
+        self.select_net: int | None = None
+        self.plain_nets: list[int] = []
+        by_name = {name: net for net, (name, _) in self.port_net.items()}
+        if decompressor.extest_heads:
+            self.select_net = by_name[decompressor.extest_select]
+            self.plain_nets = [by_name[name] for name in decompressor.extra_ports]
         netnames = module.get("netnames", {})
         self.scan_ins: list[int] = []
         for name in decompressor.scan_in_ports:
@@ -154,9 +168,13 @@ class _Checker:
                 name = self.port_net[net][0]
                 if name == self.decompressor.clock_port:
                     raise _Fail(f"the decompressor reads the clock {name!r} as data")
-                if name not in (
-                    self.decompressor.channel_port,
-                    self.decompressor.scan_enable_port,
+                if (
+                    name
+                    not in (
+                        self.decompressor.channel_port,
+                        self.decompressor.scan_enable_port,
+                    )
+                    and name not in self.extest_ports
                 ):
                     raise _Fail(f"the decompressor reads the input port {name!r}")
                 continue
@@ -276,9 +294,11 @@ class _Checker:
         folded = value.affine()
         return Value.of(folded) if folded is not None else value
 
-    def run(self, shifts: int) -> list[list[Form]]:
+    def run(self, shifts: int, select: int = 0) -> list[list[Form]]:
         """The scan-ins at shifts 0..shifts-1 after one preamble clock, as affine
-        forms; the flops start from power-up variables."""
+        forms; the flops start from power-up variables. With EXTEST heads the EXTEST
+        pin holds `select` throughout and each head's plain port is a variable of its
+        own at every shift (after the power-up ones: :meth:`plain_variable`)."""
         channels = self.decompressor.num_channels
         base = shifts * channels
         state = {
@@ -306,6 +326,14 @@ class _Checker:
                     if shift >= 0
                     else Value((), 0)
                 )
+            if self.select_net is not None:
+                values[self.select_net] = Value((), select)
+                for h, net in enumerate(self.plain_nets):
+                    values[net] = (
+                        Value.of((1 << self.plain_variable(shifts, shift, h), 0))
+                        if shift >= 0
+                        else Value((), 0)
+                    )
             for name in self.flops:
                 entry = self.netlist.entry(name) or {}
                 q = one_net(
@@ -324,6 +352,12 @@ class _Checker:
                 rows.append(row)
             state = {name: self._next(name, state[name], values) for name in self.flops}
         return rows
+
+    def plain_variable(self, shifts: int, shift: int, head: int) -> int:
+        """The variable of head `head`'s plain port at shift `shift`, in a run of
+        `shifts`: after the channels' and the flops' power-up ones."""
+        first = shifts * self.decompressor.num_channels + len(self.flops)
+        return first + max(shift, 0) * len(self.plain_nets) + head
 
     def _next(self, name: str, current: Value, values: dict[int, Value]) -> Value:
         entry = self.netlist.entry(name) or {}
@@ -356,7 +390,10 @@ def check_continuous_decompressor(
     warm-up and longest chain, and one more for a launch on shift."""
     try:
         checker = _Checker(module, cell_map, decompressor, core_prefix)
-        rows = checker.run(shifts)
+        # With EXTEST heads, both values of the EXTEST pin: 0, the model's loads; 1,
+        # each head's chain loading its plain port, the others still the model's.
+        selects = (0, 1) if decompressor.extest_heads else (0,)
+        runs = {select: checker.run(shifts, select) for select in selects}
     except _Fail as failure:
         return DecompressorCheckResult([str(failure)])
     expected = continuous_scan_in_rows(
@@ -366,21 +403,47 @@ def check_continuous_decompressor(
         shifts,
     )
     power_up = shifts * decompressor.num_channels
+    head_of = {
+        name: h
+        for h, name in enumerate(
+            n for n in decompressor.scan_in_ports if n in decompressor.extest_heads
+        )
+    }
     errors: list[str] = []
-    for chain, port in enumerate(decompressor.scan_in_ports):
-        for t in range(shifts):
-            mask, const = rows[t][chain]
-            if mask >> power_up:
-                errors.append(f"{port} at shift {t} depends on a flop's power-up value")
-            elif const or mask != expected[t][chain]:
-                errors.append(
-                    f"{port} at shift {t} isn't the model's: the cells shift in "
-                    f"{_describe(mask, const, decompressor.num_channels)}, the model "
-                    f"{_describe(expected[t][chain], 0, decompressor.num_channels)}"
-                )
-            else:
-                continue
-            break
+    for select, rows in runs.items():
+        where = f" (EXTEST pin {select})" if decompressor.extest_heads else ""
+        for chain, port in enumerate(decompressor.scan_in_ports):
+            for t in range(shifts):
+                mask, const = rows[t][chain]
+                if select and port in head_of:
+                    want = 1 << checker.plain_variable(shifts, t, head_of[port])
+                    if const or mask != want:
+                        errors.append(
+                            f"{port} at shift {t}{where} isn't its plain port "
+                            f"{decompressor.extest_heads[port]}"
+                        )
+                        break
+                    continue
+                if mask >> power_up:
+                    errors.append(
+                        f"{port} at shift {t}{where} depends on a flop's power-up "
+                        "value"
+                        + (
+                            " or a plain EXTEST port"
+                            if decompressor.extest_heads
+                            else ""
+                        )
+                    )
+                elif const or mask != expected[t][chain]:
+                    errors.append(
+                        f"{port} at shift {t}{where} isn't the model's: the cells "
+                        f"shift in {_describe(mask, const, decompressor.num_channels)}"
+                        f", the model "
+                        f"{_describe(expected[t][chain], 0, decompressor.num_channels)}"
+                    )
+                else:
+                    continue
+                break
     return DecompressorCheckResult(errors)
 
 

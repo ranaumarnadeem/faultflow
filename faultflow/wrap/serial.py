@@ -34,6 +34,7 @@ from typing import Any, Mapping, Sequence
 
 from faultflow.control_trace import Netlist, one_net, port_bits
 from faultflow.scan.stitch import SCAN_CELL_TYPES
+from faultflow.scan.tester_program import PLAIN_ACCESS
 from faultflow.wrap.errors import WrapError
 from faultflow.wrap.wsp import WSP_ATTR
 from faultflow.wrap.wsp_model import OPCODES, WIR_BITS
@@ -41,6 +42,9 @@ from faultflow.wrap.wsp_setup import HELD, access_of
 
 INSTRUCTION = "WS_EXTEST"
 SERIAL = "serial"  # the serial manifest's record of its access
+# The access a pin-wrapped, compressed or compacted block's EXTEST patterns name
+# (faultflow.wrap.graybox.chip_patterns): its wrapper chains through plain ports.
+PLAIN = "extest_plain"
 WIR_UPDATE = "__wsp_wir_u{k}"  # a WSP's WIR update flops (faultflow.wrap.wsp)
 
 
@@ -261,8 +265,24 @@ def serial_manifest(
         "cells": list(cells),
         "cell_records": rows,
     }
+    composed = any(
+        isinstance(manifest.get(key), dict) and manifest[key].get("enabled")
+        for key in ("compression", "compaction")
+    )
     return {
         **manifest,
+        # With the chip composed around scan compression or compaction, WSI and WSO
+        # are its plain pins still: the channels stay at 0.
+        **(
+            {
+                PLAIN_ACCESS: {
+                    "scan_inputs": [ports["wsi"]],
+                    "scan_outputs": [ports["wso"]],
+                }
+            }
+            if composed
+            else {}
+        ),
         "chain_count": 1,
         "cell_count": len(rows),
         "clock_nets": sorted({int(r["clock_net"]) for r in rows}),
@@ -297,13 +317,85 @@ def serial_manifest(
     }
 
 
+PLAIN_SUFFIX = "_ext"  # a wrapper chain's plain port: its scan port's name + this
+
+
+def plain_extest_ports(
+    manifest: Mapping[str, Any],
+) -> tuple[str, dict[str, str], dict[str, str]]:
+    """What scan-compress and scan-compact give a pin-wrapped block's wrapper chains
+    for EXTEST: the wrapper's EXTEST pin (the decompressor's heads follow it), each
+    wrapper chain's scan-in port -> its plain head port, and its scan-out port -> its
+    plain tail port. Nothing ("", {}, {}) without a wrapper, with a SoC's or a WSP's
+    -- whose WS_EXTEST shifts its serial chain (:func:`serial_manifest`)."""
+    wrapper = manifest.get("wrapper")
+    if (
+        not isinstance(wrapper, dict)
+        or "blocks" in wrapper
+        or wrapper.get("control") == "wsp"
+    ):
+        return "", {}, {}
+    chains = [c for c in manifest.get("chains", []) if c.get("kind") == "wrapper"]
+    return (
+        str(wrapper["extest"]["port"]),
+        {str(c["scan_in"]): f"{c['scan_in']}{PLAIN_SUFFIX}" for c in chains},
+        {str(c["scan_out"]): f"{c['scan_out']}{PLAIN_SUFFIX}" for c in chains},
+    )
+
+
+def plain_extest_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """The manifest a tester applies a pin-wrapped, compressed or compacted block's
+    EXTEST patterns with: the chip's, and beside it each chain's plain pins
+    (:data:`PLAIN_ACCESS`) -- the wrapper chains' own, the heads
+    ``scan-compress`` gave the decompressor and the tails ``scan-compact`` gave the
+    compactor (``extest`` in their entries) -- none for the core's chains, which an
+    EXTEST pattern neither loads nor compares. The chains' numbers stay the chip's."""
+    entries = {
+        key: manifest[key]
+        for key in ("compression", "compaction")
+        if isinstance(manifest.get(key), dict) and manifest[key].get("enabled")
+    }
+    if not entries:
+        return dict(manifest)
+    compression = entries.get("compression", {})
+    compaction = entries.get("compaction", {})
+    heads = (compression.get("extest") or {}).get("heads", {})
+    tails = compaction.get("extest_tails") or {}
+    scan_inputs: list[str] = []
+    scan_outputs: list[str] = []
+    for chain in sorted(manifest["chains"], key=lambda c: int(c["index"])):
+        if chain.get("kind") != "wrapper":
+            scan_inputs.append("")
+            scan_outputs.append("")
+            continue
+        head, tail = str(chain["scan_in"]), str(chain["scan_out"])
+        if compression and head not in heads:
+            raise WrapError(
+                f"the decompressor has no plain port for wrapper chain {head}: "
+                "run scan-compress again (EXTEST of a compressed block needs it)"
+            )
+        if compaction and tail not in tails:
+            raise WrapError(
+                f"the compactor has no plain port for wrapper chain {tail}: "
+                "run scan-compact again (EXTEST of a compacted block needs it)"
+            )
+        scan_inputs.append(str(heads.get(head, head)))
+        scan_outputs.append(str(tails.get(tail, tail)))
+    return {
+        **manifest,
+        PLAIN_ACCESS: {"scan_inputs": scan_inputs, "scan_outputs": scan_outputs},
+    }
+
+
 def for_patterns(
     manifest: Mapping[str, Any],
     patterns: Sequence[Mapping[str, Any]],
     cell_map: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """The manifest exported `patterns` are applied with: the chip's, or its
-    serial one when they are WS_EXTEST's (``access``). Every pattern must agree."""
+    """The manifest exported `patterns` are applied with: the chip's, its serial
+    one when they are WS_EXTEST's (``access``), or its plain-pin one when they are
+    the EXTEST of a compressed or compacted block (:data:`PLAIN`). Every pattern
+    must agree."""
     accesses = {str(pattern.get("access", "")) for pattern in patterns}
     if len(accesses) > 1:
         raise WrapError(
@@ -311,6 +403,8 @@ def for_patterns(
         )
     if accesses == {INSTRUCTION}:
         return serial_manifest(manifest, cell_map)
+    if accesses == {PLAIN}:
+        return plain_extest_manifest(manifest)
     if accesses - {""}:
         raise WrapError(f"no pattern access {sorted(accesses)}")
     return dict(manifest)
