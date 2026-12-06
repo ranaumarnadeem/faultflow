@@ -449,6 +449,8 @@ inserted, and `scan-compress` run afterwards builds it again around its new one.
 | `warmup` | enough for a channel bit to reach every ring stage: `ceil(ring_width / channels)`, at least 1 | `[compression]` only: the shifts a load takes beyond the longest chain's. The first only fill the ring; their scan-in bits fall off the chains' far ends |
 | `scan_enable`, `clock` | the design's | `[compression]` only: the scan enable and clock the decompressor uses |
 | `channel_port` | `tdi` / `tdo` | The name of the channel bus. It can't be a port the design already has, and `ff.py jtag` refuses a TAP pin's name. The `.ofs` `mbist-insert -c` writes for a chip with a TAP sets `comp_si` and `comp_so` unless yours sets them |
+| `bypass` | `false` | A bypass for plain scan patterns, see below. `[compression]`: the decompressor's pin and every chain's plain head; `[compaction]`: every chain's plain tail |
+| `bypass_port` | `comp_bypass` | `[compression]` only: the name of the bypass pin, a new input of the chip |
 
 The decompressor takes a word of `channels` bits on every shift of a load, so a load
 is `channels` x (`warmup` + the longest chain's length) free bits and a compressed design
@@ -465,6 +467,23 @@ undetected, in the denominator, never redundant. More channels, a longer chain o
 length, and so the space. A `scan-compress` from before (a one-shot decompressor, which
 took one seed per pattern) is refused: run it again. A campaign graded before this can't
 be resumed: re-run with `--clean`.
+
+### Bypass
+
+With `[compression] bypass = true`, the composed chip gains an input `comp_bypass` (name
+it with `bypass_port`) and, for each chain, a plain input `<scan_in>_byp` and a mux at the
+chain's head: while `comp_bypass` is 1 the chain loads from its plain port, not from the
+phase shifter. With `[compaction] bypass = true` (or the compression's bypass, which
+implies it for a chip with a compactor), each chain's end is also a plain output
+`<scan_out>_byp` beside the compactor's channels. With both pins in play, the chip is the
+plain scanned design: a tester can shift the core's own, uncompressed patterns through
+these ports, as a flow without compression would. A wrapper chain of a pin-wrapped block
+has one plain port, the `_ext` one, for EXTEST and the bypass alike (it loads from it
+while either pin is 1). `scan-compress` and `scan-compact` check the synthesized cells
+for every value of both pins, and the manifest records the heads, the pin and the tails
+(`compression.bypass`, `compaction.bypass_tails`). Tester programs, STIL and the chip
+replay do not drive the bypass yet: a compressed or compacted pattern holds the pin and
+every plain port at 0.
 
 ### EXTEST of a compressed or compacted block
 

@@ -280,14 +280,15 @@ def check_compaction_structure(
                     f"manifest-declared fanout {sorted(int(c) for c in expected_row)}"
                 )
         ports = module.get("ports", {})
-        for chain_port, plain in (compaction.get("extest_tails") or {}).items():
-            errors += _tail_errors(
-                str(chain_port),
-                str(plain),
-                ports,
-                scan_out_ports,
-                (net_index, leaf_index, cache, linear),
-            )
+        for key in ("extest_tails", "bypass_tails"):
+            for chain_port, plain in (compaction.get(key) or {}).items():
+                errors += _tail_errors(
+                    str(chain_port),
+                    str(plain),
+                    ports,
+                    scan_out_ports,
+                    (net_index, leaf_index, cache, linear),
+                )
     except (KeyError, ScanError, OSError) as exc:
         errors.append(str(exc))
     return CompactionStructuralCheckResult(warnings=warnings, errors=errors)
