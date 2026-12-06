@@ -214,7 +214,8 @@ The manifest (paths resolve against its directory):
 - Each block: its `name`, its `top` module, `soc_instance` (its instance in the
   glue), and what `ff.py scan` wrote for it (`generic_json`, `scan_manifest`).
 - `soc`: the glue's `top` and `rtl`; `hold` (optional), SoC inputs the SoC's tests
-  hold, beside `[scan] hold`.
+  hold, beside `[scan] hold`; `dft` (optional), `{"channels_in": N, "channels_out": M}`:
+  the pin budget for the channels of blocks with scan compression (below).
 
 What the glue must do:
 - bring every block's chains to SoC pins, directly or through other blocks' chains;
@@ -241,6 +242,28 @@ chip number. The SoC's chains are the wrapper chains alone, traced from the SoC'
 inputs through each block's plain head port while the EXTEST pin holds its mux open;
 the blocks' own chains are checked in their own flows. Blocks a WSP controls aren't
 supported with compression yet.
+
+With `soc.dft` the glue leaves every compressed block's channel ports (`tdi`, `tdo`)
+unconnected and FaultFlow generates the network to the SoC's pins from the budget
+(`faultflow.project.channel_network`): the chip a tester connects to is `<soc>_dft`, the
+SoC wrapped in it -- `dft_ci[N]` fans out to every block's channel inputs (a block of
+fewer channels reads the low bits), `dft_co[M]` carries the compacted channels of the
+block the select bus `dft_sel` names (its low bits, the rest 0), and `dft_sel`'s width is
+the blocks' count in bits. A block wider than the budget is refused. The generated cells
+are checked against the budget for every value of `dft_sel` before anything runs. The
+graded SoC (the EXTEST scope, the fault identities) is the one without the network;
+the network is part of the shell.
+
+The base config's `[compression]` and `[compaction]` are the SoC's own: the project runs
+`scan-compress` (and `scan-compact`) on the SoC's scope after its scan-check, and its
+EXTEST loads the SoC's chains -- the wrapper chains, every one of them -- by channel
+words through that decompressor, with no plain ports (the SoC has no core to bypass).
+The patterns are the composed SoC's (`<soc>_compressed`); they replay on its cells and
+every credit is reproduced in the full protocol and on the composed chip. Blocks run
+INTEST with the decompressor and compactor their own manifests record, not the base
+config's. A SoC whose chains include core chains (blocks scanned without compression,
+their chains brought to pins) can't have its own decompressor yet, and `soc.dft` and the
+SoC's own compression are exclusive for now: both want the SoC's channel pins.
 
 `project retarget` of a compressed block keeps its INTEST patterns channel data: the
 words the tester drives on the block's channel bits -- the SoC pins the glue brought
@@ -370,6 +393,25 @@ These are exactly the cycles the test suite replays on the chip's sky130 cell mo
 and an independent STIL parser, Semi-ATE-STIL, reads every file it writes. Version
 0.3.2 of that parser crashes on a chip with one data input, at `"_pi" = #`; the tests
 read such a file past that one crash.
+
+## `shell-coverage`
+
+```bash
+python3 ff.py shell-coverage --top <top> -c config.ofs --patterns patterns.json [-o shell.json]
+```
+
+Grade the decompressor's and the compactor's own stuck-at faults -- the *shell*
+`scan-compress` and `scan-compact` added, which no campaign grades: it grades the core --
+by the scan patterns `sim --scan --export-patterns` exported, on the composed chip
+itself. A shell fault sits on a net a shell cell drives, on a pin only shell cells read
+(the channels') or on a branch into a shell cell; none is a site of the core. Each is
+active the whole tester program, the load included, and detected when a compared output
+differs from the fault-free chip's with every flop starting at 0 and at 1. FaultFlow's
+own simulator runs it, the same cycles `write-patterns` writes. The report (`-o`;
+`shell_coverage.json` in the output directory by default) holds the site and fault
+counts, the detected count, the percentage and the undetected faults. The count is its
+own: it adds nothing to a campaign's denominator or verdicts. A chip with neither
+decompressor nor compactor has no shell and is refused.
 
 ## `write-cnf`
 

@@ -53,6 +53,18 @@ SOC_PROJECT_SCHEMA = "faultflow_project_v2"
 
 
 @dataclass(frozen=True)
+class DftSpec:
+    """The SoC's test pins for its compressed blocks (``soc.dft``): FaultFlow
+    generates the network between them and the blocks' channels
+    (faultflow.project.channel_network) -- ``channels_in`` input pins every block's
+    decompressor channels share, ``channels_out`` output pins one block's compacted
+    channels reach, chosen by a select bus."""
+
+    channels_in: int
+    channels_out: int
+
+
+@dataclass(frozen=True)
 class SocSpec:
     """The SoC: its glue's top module and RTL, and the SoC inputs every test holds
     (``hold``, beside the wrapper modes' own)."""
@@ -60,6 +72,7 @@ class SocSpec:
     top: str
     rtl: Path
     hold: tuple[tuple[str, int], ...] = ()
+    dft: DftSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -149,6 +162,15 @@ def load_soc_project(path: str | Path) -> SocProject:
         value in (0, 1) for value in raw_hold.values()
     ):
         raise ProjectError("soc.hold must map SoC inputs to 0 or 1")
+    dft = None
+    raw_dft = raw_soc.get("dft")
+    if raw_dft is not None:
+        if not isinstance(raw_dft, dict):
+            raise ProjectError("project.soc.dft must be an object")
+        dft = DftSpec(
+            channels_in=_positive(raw_dft, "channels_in"),
+            channels_out=_positive(raw_dft, "channels_out"),
+        )
     return SocProject(
         name=str(data.get("name", manifest_path.stem)),
         base_config=_resolve(root, data.get("base_config", "config.ofs"), "project"),
@@ -157,6 +179,14 @@ def load_soc_project(path: str | Path) -> SocProject:
             top=soc_top,
             rtl=_resolve(root, _req(raw_soc, "rtl", "project.soc"), "project.soc"),
             hold=tuple(sorted((str(k), int(v)) for k, v in raw_hold.items())),
+            dft=dft,
         ),
         root=root,
     )
+
+
+def _positive(raw: dict[str, Any], key: str) -> int:
+    value = _req(raw, key, "project.soc.dft")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ProjectError(f"project.soc.dft.{key} must be a positive integer")
+    return int(value)

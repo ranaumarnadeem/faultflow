@@ -293,6 +293,7 @@ def compressed_credit_not_reproduced(
     cfg: Any,
     patterns_path: Path,
     words_of: Callable[[int, dict[str, Any]], dict[int, list[bool]]] | None = None,
+    campaign_type: str = "scan",
 ) -> dict[str, list[Any]]:
     """Every fault the latest (stuck-at) scan campaign credits must be detected
     by its exported patterns on the COMPRESSED chip itself: the composed
@@ -348,7 +349,7 @@ def compressed_credit_not_reproduced(
     blackboxes = [f"{CORE_INSTANCE}__{name}" for name in cfg.blackbox_instances]
     conn = sqlite3.connect(cfg.db_path)
     (campaign,) = conn.execute(
-        "SELECT MAX(id) FROM campaigns WHERE campaign_type = 'scan'"
+        "SELECT MAX(id) FROM campaigns WHERE campaign_type = ?", (campaign_type,)
     ).fetchone()
     credited = conn.execute(
         "SELECT fault_site_key, fault_type FROM faults "
@@ -624,11 +625,19 @@ def soc_compressed_credit_not_reproduced(
     conn.close()
     assert credited, "the block's campaign credits nothing"
     index = build_site_key_index(core, chip.json_path, cell_map, unsupported, [])
+    # A chip that wraps the SoC (its generated network): the SoC's sites there.
+    renumber: dict[int, int] | None = None
+    if chip.instance_prefix:
+        soc_module = json.loads(Path(str(manifest["generic_json"])).read_text("utf-8"))[
+            "modules"
+        ][str(manifest["top"])]
+        renumber = _core_to_composed_nets(soc_module, dict(chip.module))
     specs: list[tuple[Any, Any]] = []
     owners: list[int] = []
     for number, (key, fault_type) in enumerate(credited):
         for site in sorted(soc_sites.get(key, ())):
-            specs.append((index[site], fault_type_to_sa_code(fault_type)))
+            chip_site = _composed_site_key(site, renumber) if renumber else site
+            specs.append((index[chip_site], fault_type_to_sa_code(fault_type)))
             owners.append(number)
     program = cycles(chip, raw)
     rows, _, _, _ = sim_rows(chip, program)

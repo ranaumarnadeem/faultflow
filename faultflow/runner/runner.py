@@ -114,7 +114,12 @@ from faultflow.scan.yosys import json_to_verilog
 from faultflow.verify import IverilogVerifier, VerificationError
 from faultflow.wrap.block import WrapOptions, WrapResult, format_decisions, wrap_block
 from faultflow.wrap.environment import ENVIRONMENT, intest_harness, with_environment
-from faultflow.wrap.graybox import chip_patterns, extest_graybox, with_core
+from faultflow.wrap.graybox import (
+    chip_patterns,
+    extest_graybox,
+    is_soc_wrapper,
+    with_core,
+)
 from faultflow.wrap.sides import EXTEST, FAULT_TYPES, owner, sides_of
 from faultflow.wrap.errors import WrapError
 from faultflow.wrap.record import (
@@ -258,8 +263,18 @@ def _with_unknown_cells(cfg: FaultflowConfig, generic_json: Path) -> FaultflowCo
 
 def _is_composed(manifest: Mapping[str, Any]) -> bool:
     """Whether scan compression or compaction composed the chip a tester connects
-    to (the manifest has an enabled entry)."""
-    return any(
+    to (the manifest has an enabled entry) *around a block*: a SoC's own decompressor
+    and compactor load its wrapper chains in EXTEST as they are (:func:`_soc_composed`),
+    where a block's are bypassed through plain ports."""
+    return not is_soc_wrapper(manifest.get("wrapper")) and any(
+        isinstance(manifest.get(key), dict) and manifest[key].get("enabled")
+        for key in ("compression", "compaction")
+    )
+
+
+def _soc_composed(manifest: Mapping[str, Any]) -> bool:
+    """Whether the manifest is a SoC's with its own scan compression or compaction."""
+    return is_soc_wrapper(manifest.get("wrapper")) and any(
         isinstance(manifest.get(key), dict) and manifest[key].get("enabled")
         for key in ("compression", "compaction")
     )
@@ -1418,6 +1433,47 @@ class Runner:
             prefix="core_inst__",
         )
         return output_json, sdc
+
+    def shell_coverage(self, patterns: Path, output: Path | None = None) -> str:
+        """The stuck-at coverage of the composed chip's shell -- the decompressor and
+        compactor scan-compress and scan-compact added -- by the exported `patterns`
+        (faultflow.scan.shell_grade), written as JSON to `output` (default
+        ``shell_coverage.json`` in the output directory). Beside the campaigns: it
+        adds nothing to their denominators."""
+        from faultflow.scan.shell_grade import grade_shell
+
+        manifest_path = self._scan_manifest_path()
+        if not manifest_path.exists():
+            raise RunnerError(f"scan manifest not found: {manifest_path}")
+        if not patterns.exists():
+            raise RunnerError(f"exported patterns not found: {patterns}")
+        manifest = load_manifest(manifest_path)
+        exported = json.loads(patterns.read_text(encoding="utf-8"))
+        core = _load_core()
+        if core is None:
+            raise RunnerError("C++ extension _faultflow_core is required")
+        cell_map = resolve_scan_cell_map(self.cfg)
+        try:
+            manifest = for_patterns(manifest, exported, _load_json_object(cell_map))
+            chip = chip_of(manifest)
+            result = grade_shell(
+                core,
+                chip,
+                exported,
+                cell_map,
+                unsupported=self.cfg.simulation.unsupported_cells,
+            )
+        except (ScanError, WrapError) as exc:
+            raise RunnerError(str(exc)) from exc
+        target = output or self.cfg.output_dir / "shell_coverage.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(result.to_json(), indent=2) + "\n", "utf-8")
+        percent = result.percent
+        return (
+            f"shell coverage {result.detected}/{result.faults} stuck-at faults "
+            f"({'n/a' if percent is None else f'{percent:.2f}%'}) on {result.sites} "
+            f"sites, by {len(exported)} pattern(s); report {target}"
+        )
 
     def write_patterns(
         self, patterns: Path, output: Path, *, overlap: bool = True
@@ -3562,6 +3618,9 @@ class Runner:
             and export_patterns is not None
             and export_patterns.exists()
             and not is_serial(run_manifest)
+            # A SoC with its own decompressor loads its chains -- all wrapper chains --
+            # by channel words: the patterns are the chip's as they are.
+            and not _soc_composed(manifest)
         ):
             # As the whole block takes them: its chains' numbers, and the wrapper
             # chains' length to shift. (WS_EXTEST's patterns shift the chip's own

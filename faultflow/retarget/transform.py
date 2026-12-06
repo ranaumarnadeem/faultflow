@@ -358,6 +358,12 @@ def retarget_compressed_pattern(
                     f"{where} needs SoC input {port}, which INTEST holds at "
                     f"{int(value)}, at {int(not value)}"
                 )
+    # The chip's network selects the block: its select bus holds the block's value
+    # through the whole pattern (the shift values start from the capture's).
+    select = record.get("select")
+    if isinstance(select, dict):
+        for k, pin in enumerate(select["pins"]):
+            values[str(pin)] = bool((int(select["value"]) >> k) & 1)
     capture_clocks: tuple[str, ...] | None = None
     if pattern.capture_clocks is not None:
         soc_clocks: set[str] = set()

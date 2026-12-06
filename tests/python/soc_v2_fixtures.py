@@ -131,24 +131,29 @@ endmodule
 """
 
 
-def glue_compressed(compact: bool = False) -> str:
+def glue_compressed(compact: bool = False, network: bool = False) -> str:
     """GLUE_RTL for blocks with scan compression (and with `compact`, compaction): each
     block's channel pins of their own on the SoC (``tdi_a``, ``tdi_b``; ``tdo_a``,
     ``tdo_b`` with compaction), the first block's wrapper chain loaded through its plain
     head port, its tail on the second's, whose tail is the SoC's: with compaction the
-    core chains have no scan-out pins, with compression alone they keep theirs."""
+    core chains have no scan-out pins, with compression alone they keep theirs.
+    With `network` the glue leaves the channel ports unconnected: the project's
+    ``soc.dft`` has FaultFlow generate the network to the SoC's pins."""
     if compact:
-        out_a = ".tdo(tdo_a), .wbr_so_ext(w_mid)"
-        out_b = ".tdo(tdo_b), .wbr_so_ext(wso)"
-        ports = "output [1:0] tdo_a, output [1:0] tdo_b,"
+        out_a = ".wbr_so_ext(w_mid)" if network else ".tdo(tdo_a), .wbr_so_ext(w_mid)"
+        out_b = ".wbr_so_ext(wso)" if network else ".tdo(tdo_b), .wbr_so_ext(wso)"
+        ports = "" if network else "output [1:0] tdo_a, output [1:0] tdo_b,"
     else:
         out_a = ".scan_out(so_a), .wbr_so(w_mid)"
         out_b = ".scan_out(so_b), .wbr_so(wso)"
         ports = "output so_a, output so_b,"
+    tdis = "" if network else "input [1:0] tdi_a, input [1:0] tdi_b, "
+    tdi_a = "" if network else ".tdi(tdi_a), "
+    tdi_b = "" if network else ".tdi(tdi_b), "
     return f"""
 module soc_top(input clk, input rst_a, input rst_b, input add_sub, input [3:0] b,
-               input up_down, input en, input scan_en, input [1:0] tdi_a,
-               input [1:0] tdi_b, input wsi, input t_intest, input t_extest,
+               input up_down, input en, input scan_en, {tdis}input wsi,
+               input t_intest, input t_extest,
                {ports} output wso, output chip_out);
   wire [3:0] acc_o; wire carry_o; wire [3:0] count_o; wire done_o; wire w_mid;
   wire [3:0] load_val_n; wire load_n;
@@ -156,13 +161,13 @@ module soc_top(input clk, input rst_a, input rst_b, input add_sub, input [3:0] b
   assign load_n = ~carry_o;
   alu_acc u_a(.clk(clk), .rst(rst_a), .add_sub(add_sub), .b(b),
               .acc(acc_o), .carry(carry_o),
-              .scan_en(scan_en), .tdi(tdi_a), {out_a},
+              .scan_en(scan_en), {tdi_a}{out_a},
               .wbr_si_ext(wsi),
               .wbr_intest(t_intest), .wbr_extest(t_extest));
   ctr_fsm u_b(.clk(clk), .rst(rst_b), .en(en), .up_down(up_down),
               .load_val_n(load_val_n), .load_n(load_n),
               .count(count_o), .done(done_o),
-              .scan_en(scan_en), .tdi(tdi_b), {out_b},
+              .scan_en(scan_en), {tdi_b}{out_b},
               .wbr_si_ext(w_mid),
               .wbr_intest(t_intest), .wbr_extest(t_extest));
   assign chip_out = carry_o ^ done_o;
@@ -247,6 +252,7 @@ def write_soc_v2(
     wires: bool = False,
     compressed: bool = False,
     compact: bool = False,
+    dft: tuple[int, int] | None = None,
 ) -> Path:
     """The two blocks built under `root`, the glue and the base config written
     there (`base`: its sections beyond [design]), and the project manifest naming
@@ -272,7 +278,7 @@ def write_soc_v2(
         b_json, b_manifest = scanned_block(root / "blkB", CTR_RTL, "ctr_fsm", control)
     glue = root / "soc_glue.v"
     rtl = (
-        glue_compressed(compact)
+        glue_compressed(compact, dft is not None)
         if compressed or compact
         else GLUE_WSP_RTL if wsp else GLUE_WIRE_RTL if wires else GLUE_RTL
     )
@@ -299,6 +305,8 @@ def write_soc_v2(
         ],
         "soc": {"top": "soc_top", "rtl": "soc_glue.v", "hold": hold or {}},
     }
+    if dft is not None:
+        project["soc"]["dft"] = {"channels_in": dft[0], "channels_out": dft[1]}
     path = root / "project.json"
     path.write_text(json.dumps(project), encoding="utf-8")
     return path

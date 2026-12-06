@@ -28,6 +28,16 @@ from faultflow.control_trace import Netlist, port_bits
 from faultflow.pdk.synth import SynthLibrary
 from faultflow.project.assemble import assemble_soc
 from faultflow.project.chip import chip_manifest
+from faultflow.project.channel_network import (
+    CI_PORT,
+    CO_PORT,
+    BlockChannels,
+    ChannelNetwork,
+    bit_names,
+    build_dft_chip,
+    check_network,
+    punch_ports,
+)
 from faultflow.project.composed_block import (
     NormalisedBlock,
     check_composed_block,
@@ -129,6 +139,16 @@ def block_scope(base: FaultflowConfig, out: Path, block: BlockSpec) -> Faultflow
                 channels=int(compaction["num_outputs"]),
                 channel_port=str(compaction.get("channel_port", "tdo")),
             ),
+        )
+    # The base config's [compression] and [compaction] are the SoC's (its own
+    # decompressor over its wrapper chains): a block scanned without them runs without.
+    if not on and cfg.compression.enabled:
+        cfg = dataclasses.replace(
+            cfg, compression=dataclasses.replace(cfg.compression, enabled=False)
+        )
+    if not chips and cfg.compaction.enabled:
+        cfg = dataclasses.replace(
+            cfg, compaction=dataclasses.replace(cfg.compaction, enabled=False)
         )
     return dataclasses.replace(cfg, netlist=cfg.scan_json_path)
 
@@ -273,6 +293,123 @@ def _compressed_records(
             ]
         records.append(record)
     return records
+
+
+def _build_dft(
+    project: SocProject,
+    base: FaultflowConfig,
+    cfg: FaultflowConfig,
+    composed: Path,
+    manifest: dict[str, Any],
+    blocks: dict[str, tuple[str, dict[str, Any]]],
+    normalised: dict[str, NormalisedBlock],
+    remaps: dict[str, dict[int, int | str]],
+    techmap: Path,
+) -> dict[str, Any]:
+    """The chip a tester connects to when the project has ``soc.dft``: the SoC wrapped
+    in the network FaultFlow generates from the pin budget
+    (faultflow.project.channel_network). The glue left every compressed block's channel
+    ports unconnected; they are punched to ports of a copy of the SoC (the graded SoC
+    is untouched), which ``<soc>_dft`` wraps. Each compressed block's record in the
+    SoC manifest then names the ``dft_ci``/``dft_co`` pins and the ``dft_sel`` value
+    that reach it. Returns the manifest's ``dft`` entry."""
+    spec = project.soc.dft
+    assert spec is not None
+    records = manifest.get("compressed_blocks", [])
+    if not records:
+        raise ProjectError("soc.dft needs blocks with scan compression")
+    work = cfg.workspace_dir / "dft"
+    work.mkdir(parents=True, exist_ok=True)
+    soc_json = _load(composed)
+    channels: list[BlockChannels] = []
+    punched: dict[str, tuple[str, list[int | str]]] = {}
+    channel_nets: dict[str, list[int]] = {}
+    for record in records:
+        instance = str(record["instance"])
+        block_manifest = blocks[instance][1]
+        remap = remaps[instance]
+        block_ports = normalised[instance].data["modules"][str(block_manifest["top"])][
+            "ports"
+        ]
+        compression = block_manifest["compression"]
+        compaction = block_manifest.get("compaction")
+        pairs: list[tuple[str, str, str]] = [
+            ("in", str(compression.get("channel_port", "tdi")), "input")
+        ]
+        if isinstance(compaction, dict) and compaction.get("enabled"):
+            pairs.append(("out", str(compaction.get("channel_port", "tdo")), "output"))
+        ports: dict[str, tuple[str, int]] = {}
+        for kind, name, direction in pairs:
+            bits = [remap[b] for b in block_ports[name]["bits"]]
+            port = f"{instance}__{name}"
+            punched[port] = (direction, bits)
+            channel_nets[port] = [int(b) for b in bits if isinstance(b, int)]
+            ports[kind] = (port, len(bits))
+        channels.append(
+            BlockChannels(
+                instance,
+                ports["in"][0],
+                ports["in"][1],
+                ports["out"][0] if "out" in ports else None,
+                ports["out"][1] if "out" in ports else 0,
+            )
+        )
+    network = ChannelNetwork(spec.channels_in, spec.channels_out, tuple(channels))
+    soc_with_ports = work / f"{project.soc.top}_ports.json"
+    punch_ports(soc_json, project.soc.top, punched)
+    soc_with_ports.write_text(json.dumps(soc_json, indent=2), encoding="utf-8")
+    dft_json = work / f"{project.soc.top}_dft.json"
+    _, remap_to_dft = build_dft_chip(
+        soc_with_ports,
+        project.soc.top,
+        network,
+        SynthLibrary.from_config(base),
+        dft_json,
+        work / "assemble",
+    )
+    dft_top = f"{project.soc.top}_dft"
+    dft_module = _load(dft_json)["modules"][dft_top]
+    errors = check_network(
+        dft_module,
+        _load(resolve_scan_cell_map(cfg)),
+        network,
+        remap_to_dft,
+        channel_nets,
+    )
+    if errors:
+        raise ProjectError(
+            "the generated channel network is wrong: " + "; ".join(errors)
+        )
+    verilog = run_scan_techmap(
+        generic_json=dft_json,
+        techmap_verilog=techmap,
+        output_verilog=work / f"{dft_top}.v",
+        top=dft_top,
+        log_path=cfg.logs_dir / "yosys_dft.log",
+        script_path=cfg.generated_scripts_dir / "yosys_dft.ys",
+    )
+    # How a tester reaches each block through the network.
+    for record, block in zip(records, channels):
+        record["channel_ins"] = bit_names(CI_PORT, spec.channels_in)[: block.ci_width]
+        if block.co_port:
+            record["channel_outs"] = bit_names(CO_PORT, spec.channels_out)[
+                : block.co_width
+            ]
+        value = network.select_value(block.instance)
+        record["select"] = {
+            "pins": network.select_pins(),
+            "value": value,
+        }
+        record["chip"] = "dft"
+    return {
+        "top": dft_top,
+        "json": str(dft_json),
+        "sky130_verilog": str(verilog),
+        "channels_in": spec.channels_in,
+        "channels_out": spec.channels_out,
+        "select_pins": network.select_pins(),
+        "blocks": [b.instance for b in channels],
+    }
 
 
 def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild:
@@ -421,6 +558,10 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
         log_path=cfg.logs_dir / "yosys_scan.log",
         script_path=cfg.generated_scripts_dir / "yosys_scan.ys",
     )
+    if project.soc.dft is not None:
+        manifest["dft"] = _build_dft(
+            project, base, cfg, composed, manifest, blocks, normalised, remaps, techmap
+        )
     manifest.update(
         {
             "techmap_verilog": str(techmap),
@@ -482,11 +623,17 @@ def run_soc_project(
     target_coverage: float | None = None,
     clean: bool = False,
     soc_patterns: Path | None = None,
+    compress: Callable[[FaultflowConfig], Any] | None = None,
+    compact: Callable[[FaultflowConfig], Any] | None = None,
 ) -> SocScopes:
     """Build the SoC, scan-check it, then run each block's INTEST, each in its own
     workspace under `out`, its patterns exported there (INTEST_PATTERNS) for
     :func:`retarget_block`, and the SoC's EXTEST, its patterns exported to
-    `soc_patterns` when given. `run_atpg` and `check_scan` are the FlowService's."""
+    `soc_patterns` when given. `run_atpg` and `check_scan` are the FlowService's, and
+    `compress` and `compact` -- its scan-compress and scan-compact -- serve the SoC's
+    own decompressor and compactor, which the base config's ``[compression]`` and
+    ``[compaction]`` give the SoC's wrapper chains (the blocks' are their manifests').
+    """
     if base.scan.test_setup is not None:
         raise ProjectError(
             "[scan] test_setup applies to one chip's scan test; a project's blocks "
@@ -494,6 +641,16 @@ def run_soc_project(
         )
     build = build_soc(project, base, out)
     check_scan(build.cfg)
+    if build.cfg.compression.enabled or build.cfg.compaction.enabled:
+        if project.soc.dft is not None:
+            raise ProjectError(
+                "the SoC's own scan compression and soc.dft's generated network "
+                "don't go together yet: both want the SoC's channel pins"
+            )
+        if build.cfg.compression.enabled and compress is not None:
+            compress(build.cfg)
+        if build.cfg.compaction.enabled and compact is not None:
+            compact(build.cfg)
     options: dict[str, Any] = {
         "scan": True,
         "clean": clean,

@@ -137,15 +137,21 @@ def _block_chip(
             "from SoC inputs and bring its compactor's to SoC outputs"
         )
     lengths = {int(k): int(v) for k, v in record["chain_lengths"].items()}
+    top, prefix = str(manifest["top"]), ""
+    netlist = manifest.get("sky130_verilog")
+    json_path = Path(str(manifest["generic_json"]))
+    dft = manifest.get("dft")
+    if record.get("chip") == "dft" and isinstance(dft, dict):
+        # The SoC wrapped in its generated channel network: what a tester connects to.
+        top, prefix = str(dft["top"]), f"{CORE_INSTANCE}__"
+        netlist = dft.get("sky130_verilog")
+        json_path = Path(str(dft["json"]))
+        module = json.loads(json_path.read_text("utf-8"))["modules"][top]
     return Chip(
-        top=str(manifest["top"]),
+        top=top,
         module=module,
-        netlist=(
-            Path(str(manifest["sky130_verilog"]))
-            if manifest.get("sky130_verilog")
-            else None
-        ),
-        instance_prefix="",
+        netlist=Path(str(netlist)) if netlist else None,
+        instance_prefix=prefix,
         clocks=clocks,
         scan_enable=str(manifest["scan_enable"]),
         scan_ins=(),
@@ -158,7 +164,7 @@ def _block_chip(
         warmup=int(record.get("warmup", 0)),
         clock_off=dict(clock_off),
         reseed_clock=str(record.get("clock_pin", "")),
-        json_path=Path(str(manifest["generic_json"])),
+        json_path=json_path,
     )
 
 
