@@ -388,7 +388,11 @@ def load_autombist_manifest(path: str | Path) -> AutombistManifest:
     )
 
     raw_instances = _req(data, "instances", "manifest")
-    if not isinstance(raw_instances, list) or not raw_instances:
+    # A chip with test access and no memory (mbist-insert controls) lists only the
+    # network's instances, under test_access.
+    access = data.get("test_access")
+    network_only = isinstance(access, dict) and access.get("wrapped") is True
+    if not isinstance(raw_instances, list) or not (raw_instances or network_only):
         raise AutombistManifestError("manifest.instances must be a non-empty list")
 
     instances: list[AutombistInstance] = []

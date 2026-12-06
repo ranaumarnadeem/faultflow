@@ -19,6 +19,8 @@ memories:
     tie: {wmask0: 0xF, csb1: 1, addr1: 0}  # verified against the design's drivers
     share_clock: [clk1]                    # on the same net as the memory's clock
     unused_outputs: [dout1]                # read by nothing
+controls:                                  # instead of memories: static test inputs
+  - {port: test_mode, value: 1}            # behind the TAP, written before the test
 ```
 
 Paths are relative to the insertion file. A JSON file needs nothing extra; a YAML
@@ -50,6 +52,7 @@ _TOP_KEYS = (
     "memory_patterns",
     "schedule",
     "memories",
+    "controls",
 )
 _DESIGN_KEYS = ("sources", "libs", "include_dirs", "defines")
 _MEMORY_KEYS = (
@@ -96,6 +99,16 @@ class JtagSpec:
 
 
 @dataclass(frozen=True)
+class ControlSpec:
+    """A static test input of the chip (test mode, a compression bypass...) put
+    behind the TAP: its port becomes a WRITE TDR, and the test setup program
+    writes `value` to it before the scan test."""
+
+    port: str
+    value: int
+
+
+@dataclass(frozen=True)
 class MemorySpec:
     name: str
     instance: str
@@ -118,6 +131,8 @@ class MbistSpec:
     memories: tuple[MemorySpec, ...] = ()
     # Steps run one after another; a step's memories run together.
     schedule: tuple[tuple[str, ...], ...] = ()
+    # Static controls put behind the TAP (no memory): see ControlSpec.
+    controls: tuple[ControlSpec, ...] = ()
 
     def memory_at(self, instance: str) -> MemorySpec | None:
         return next((m for m in self.memories if m.instance == instance), None)
@@ -303,6 +318,35 @@ def _memory(raw: Any, index: int, root: Path) -> MemorySpec:
     )
 
 
+def _controls(raw: Any) -> tuple[ControlSpec, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise MbistSpecError("controls must be a list of {port, value} entries")
+    if not raw:
+        raise MbistSpecError("controls must name at least one port (or be left out)")
+    controls = []
+    for index, entry in enumerate(raw):
+        where = f"controls[{index}]"
+        item = _mapping(entry, where, ("port", "value"))
+        port = item.get("port")
+        if not isinstance(port, str) or not _NAME.match(port):
+            raise MbistSpecError(
+                f"{where}.port must be a port name (an identifier), got {port!r}"
+            )
+        if "value" not in item:
+            raise MbistSpecError(
+                f"{where}: value is required: what the test setup program writes "
+                f"to {port}"
+            )
+        controls.append(ControlSpec(port, _tie_value(item["value"], f"{where}.value")))
+    ports = [c.port for c in controls]
+    twice = sorted({p for p in ports if ports.count(p) > 1})
+    if twice:
+        raise MbistSpecError(f"control port {twice[0]!r} listed twice")
+    return tuple(controls)
+
+
 def _schedule(raw: Any, names: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
     if raw is None:
         return tuple((name,) for name in names)
@@ -346,6 +390,17 @@ def load_mbist_spec(path: str | Path) -> MbistSpec:
     raw_memories = data.get("memories") or []
     if not isinstance(raw_memories, list):
         raise MbistSpecError("memories must be a list")
+    controls = _controls(data.get("controls"))
+    if controls and jtag is None:
+        raise MbistSpecError(
+            "controls need jtag: each control port becomes a TDR behind the TAP "
+            "(jtag: {tck_max_mhz: N})"
+        )
+    if controls and raw_memories:
+        raise MbistSpecError(
+            "controls and memories in one insertion file aren't supported yet: "
+            "insert the memories, or put the controls behind the TAP, not both"
+        )
     memories = tuple(_memory(raw, i, root) for i, raw in enumerate(raw_memories))
     names = tuple(m.name for m in memories)
     for label, values in (
@@ -364,4 +419,5 @@ def load_mbist_spec(path: str | Path) -> MbistSpec:
         memory_patterns=patterns,
         memories=memories,
         schedule=_schedule(data.get("schedule"), names),
+        controls=controls,
     )

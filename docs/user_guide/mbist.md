@@ -35,6 +35,7 @@ jtag: {tck_max_mhz: 20}                    # or false: the test ports become pin
 autombist_cmd: autombist
 memory_patterns: ["*sram*"]                # memory macro types list-memories lists
 schedule: [[core0_ram], [top_ram]]         # steps run in order; default one per step
+# controls: [{port: test_mode, value: 1}]  # no memory: static controls behind the TAP
 memories:
   - name: core0_ram                        # becomes part of port names
     instance: u_core0.u_mem                # as list-memories prints it
@@ -188,6 +189,45 @@ python3 ff.py jtag --top chip_top -c mbist_chip_top/chip_top_mbist.ofs
   `comp_so`, away from the TAP's `tdi` and `tdo`.
 - The coverage report breaks coverage down by category, `mbist_shell` included
   ([Outputs](outputs.md)).
+
+---
+
+## Static controls behind the TAP
+
+A chip with no memory can still have test inputs that stay put during a scan test: a
+test mode, a compression bypass, a mux select. Naming them under `controls` puts each
+behind the TAP, as a WRITE TDR of the IJTAG network, and the chip loses those pins:
+
+```yaml
+design: {sources: [rtl/chip.v]}
+reset: {port: rst_n, active: low}
+jtag: {tck_max_mhz: 20}
+controls:
+  - {port: test_mode, value: 1}     # the value the setup program writes
+  - {port: sel, value: 0b10}        # a bus: one TDR, as wide as the port
+```
+
+`controls` needs `jtag` and the chip reset, takes ports of the top that are inputs
+(not the reset, and no wider than the value needs), and can't be combined with
+`memories` yet. The control's net keeps the port's name, driven by the TDR, which is
+0 until written (it clears on TRST and on the chip reset, as every control TDR does).
+
+Besides the usual files, it writes:
+
+| File | |
+|---|---|
+| `<top>_access_setup.json` | The test setup program (`[scan] test_setup`): TRST and the chip reset asserted, released, then the TCK periods of the IJTAG write of every control, played through `tck`, `tms`, `tdi` and `trst_n`, ending at rest with TCK low |
+| `<top>_access.pdl` | The same writes as IEEE 1687 PDL (`set_controls`) |
+
+With `-c`, the `.ofs` it writes names that program as `[scan] test_setup` and holds `rst_n`
+and `trst_n` at 1 and `tck` at 0. The TAP, the network and every TDR run non-scan:
+the program leaves each TDR at its value from any power-up state (proved by a
+three-valued simulation of the program, [Configuration](configuration.md) `[scan]
+nonscan_cells`) and they keep it with TCK stopped. Scan ties each at its value, so it
+grades the chip's logic as if the controls were pins held at those values; the TDR
+bits' own nets and their branches into the logic are test access, graded by
+`ff.py jtag` with the rest of the network. The logic the chip builds from the controls
+-- a decode, a gate with a constant -- stays scan's.
 
 ---
 

@@ -70,6 +70,52 @@ def test_with_the_tap_non_scan_trst_n_must_be_held_at_0(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
+def test_with_controls_the_tap_is_held_inactive_not_in_reset(tmp_path: Path) -> None:
+    """The control TDRs keep what the setup program wrote only with TRST inactive
+    (at 1) and TCK stopped: trst_n at 0 is refused, and the holds say 1."""
+    assert scan_holds(RESET, tap_nonscan=True, programmed=True) == (
+        ("rst_n", 1),
+        ("trst_n", 1),
+        ("tck", 0),
+    )
+    held_in_reset = _base(tmp_path, "[scan]\nhold = rst_n:1, trst_n:0\n")
+    with pytest.raises(InsertError, match="holds trst_n at 0 in scan; it must be 1"):
+        check_base(held_in_reset, RESET, tap_nonscan=True, programmed=True)
+    check_base(held_in_reset, RESET, tap_nonscan=True)
+    ok = _base(tmp_path, "[scan]\nhold = rst_n:1, trst_n:1\n")
+    check_base(ok, RESET, tap_nonscan=True, programmed=True)
+
+
+@pytest.mark.unit
+def test_the_controls_program_is_the_scan_test_setup(tmp_path: Path) -> None:
+    program = tmp_path / "setup.json"
+    program.write_text("{}", encoding="utf-8")
+    kwargs: dict[str, Any] = {
+        "netlist": tmp_path / "n.json",
+        "output_root": tmp_path / "out",
+        "blackboxes": [],
+        "renamed": [],
+        "clock_ports": ["clk"],
+        "chains": 1,
+        "nonscan_cells": [],
+        "holds": [("rst_n", 1)],
+        "manifest": tmp_path / "manifest.json",
+    }
+    out = tmp_path / "chip_mbist.ofs"
+    write_inserted_ofs(
+        out, _base(tmp_path, "[scan]\nchains = 2\n"), test_setup=program, **kwargs
+    )
+    written = read_base(out)
+    assert written.get("scan", "test_setup") == str(program.resolve())
+    # Without controls the key isn't written; a program of the user's is refused.
+    write_inserted_ofs(out, _base(tmp_path, "[scan]\nchains = 2\n"), **kwargs)
+    assert not read_base(out).has_option("scan", "test_setup")
+    mine = _base(tmp_path, f"[scan]\ntest_setup = {program}\n")
+    with pytest.raises(InsertError, match="the controls' program is the chip's test"):
+        write_inserted_ofs(out, mine, test_setup=program, **kwargs)
+
+
+@pytest.mark.unit
 def test_a_shell_in_a_generate_block_gets_a_literal_glob() -> None:
     (glob,) = nonscan_globs(["g_bank[0].u_mem"])
     flop = "g_bank[0].u_mem__u_rst_sync__$auto$ff.cc:337:slice$759"

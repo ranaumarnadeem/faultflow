@@ -17,7 +17,11 @@ whole test. Each must be one of:
   holds keep its clear and preset inactive, and its clock is held, or its D traces
   back to that value -- its own output through a mux a held input selects, say --
   or its enable is held off; each of these with the other programmed flops at their
-  values. The view ties it there, like a forced flop.
+  values. The view ties it there, like a forced flop. A clear or preset that isn't a
+  held input -- a TDR's, driven through a flop the program fills (``trst_n &
+  sync_q``) -- waits for this proof when there is a setup program, and holds only if
+  the program leaves its drivers at values that keep it inactive; otherwise the flop
+  is refused as before: its clear isn't held.
 - *frozen*: its clock is held or constant and no free input can clear or preset it.
   Its value is unknown, so its output is an X source, masked like an unknown blackbox
   output.
@@ -211,6 +215,11 @@ def analyze_nonscan(
     release: set[tuple[str, str]] = set()
     rest: list[tuple[str, Pins, Pins]] = []  # neither forced
     forced_values: dict[int, int] = {}
+    # With a setup program, a clear or preset that isn't a held input -- a TDR's,
+    # driven through a flop the program fills -- waits for the programmed proof,
+    # which finds it inactive from the values the program leaves (or the flop is
+    # refused below, with this message).
+    deferred: dict[str, str] = {}
     for instance in sorted(wanted):
         flop = flops[instance]
         entry = netlist.entry(instance) or {}
@@ -218,16 +227,22 @@ def analyze_nonscan(
         for control in flop.controls:
             found = netlist.forced(instance, control.pin, held)
             if found is None:
-                raise ScanError(
+                message = (
                     f"non-scan flop {instance}: its {control.kind} isn't held, so a "
                     "scan pattern could change it; hold the input that drives it"
                 )
+                if not setup:
+                    raise ScanError(message)
+                deferred[instance] = message
+                continue
             if found.value == control.active:
                 forcing.append((control, found))
         if len(forcing) > 1:
             raise ScanError(
                 f"non-scan flop {instance}: clear and preset both held active"
             )
+        if forcing and instance in deferred:
+            raise ScanError(deferred[instance])
         cell = netlist.cells[instance]
         directions = {
             pin: netlist.direction(instance, pin, entry) for pin in cell["connections"]
@@ -267,6 +282,12 @@ def analyze_nonscan(
     unsettled: list[tuple[str, Pins, Pins]] = []
     for instance, inputs, tied in rest:
         flop = flops[instance]
+        if instance in deferred and instance not in programmed:
+            raise ScanError(
+                deferred[instance]
+                + ", and the test setup program ([scan] test_setup) doesn't leave it "
+                "at a value its clear and preset keep inactive"
+            )
         if instance in programmed:
             value = programmed[instance]
             result.append(
@@ -683,6 +704,14 @@ def settled_sites(
     return sites
 
 
+def _bit_net(bit: Any) -> int | None:
+    """The net a connection bit is: a Yosys net id, or the sentinel of a constant
+    (a literal "0"/"1", which the core ties to its constant nets)."""
+    if isinstance(bit, int):
+        return bit
+    return PARSED_CONST_NETS.get(bit) if isinstance(bit, str) else None
+
+
 def jtag_sites(
     generic_rows: Sequence[Mapping[str, Any]],
     module: Mapping[str, Any],
@@ -722,8 +751,9 @@ def jtag_sites(
             if netlist.direction(instance, pin, entry) == "output":
                 continue
             for bit in bits:
-                if isinstance(bit, int):
-                    readers.setdefault(bit, []).append(instance)
+                net = _bit_net(bit)
+                if net is not None:
+                    readers.setdefault(net, []).append(instance)
 
     def passes_through(instance: str) -> bool:
         """Combinational: its inputs reach whatever its outputs do."""
@@ -770,9 +800,10 @@ def jtag_sites(
                 if netlist.direction(driver[0], pin, entry) == "output":
                     continue
                 for bit in bits:
-                    if isinstance(bit, int) and bit not in reached:
-                        reached.add(bit)
-                        work.append(bit)
+                    upstream = _bit_net(bit)
+                    if upstream is not None and upstream not in reached:
+                        reached.add(upstream)
+                        work.append(upstream)
         return reached
 
     seen = closure(observed)
@@ -790,12 +821,18 @@ def jtag_sites(
         ]
 
     owned_flops = {name for name in nonscan_flops if setup.owns(name)}
+    # A JTAG flop a setup program loads is a test-mode control (a TDR bit behind the
+    # TAP): its own net and its branches are test access, but the logic the chip
+    # builds from it -- a decode, a gate with constants -- is the chip's, graded by
+    # scan at the value the program loaded.
+    controls = any(setup.owns(f.instance) for f in setup.programmed)
     driven = _jtag_driven_nets(
         netlist,
         module,
         owned_flops,
         tap_inputs if owned_flops else (),
         passes_through,
+        through_gates=not controls,
     )
 
     # Logic that reaches nothing at all -- an unread net -- stays scan's, whoever
@@ -846,12 +883,14 @@ def _jtag_driven_nets(
     owned_flops: Collection[str],
     tap_inputs: Sequence[str],
     passes_through: Callable[[str], bool],
+    through_gates: bool = True,
 ) -> set[int]:
     """The nets only the JTAG logic drives: the outputs of the ``owned_flops``, the
     ``tap_inputs`` (port names), and what combinational logic makes of them and of
     constants -- every source in a net's fan-in is one of those, and at least one is
     not a constant. A gate with any other input, a core signal, a scan flop's output
-    or a blackbox's, drives a net that isn't."""
+    or a blackbox's, drives a net that isn't. Without ``through_gates`` no gate
+    carries it on: only the flops' outputs and the TAP's inputs."""
     if not owned_flops:
         return set()
     tap_nets = {net for name, net in port_bits(module, "input") if name in tap_inputs}
@@ -876,7 +915,7 @@ def _jtag_driven_nets(
                 state[net] = _JTAG
                 stack.pop()
                 continue
-            if not passes_through(instance):
+            if not through_gates or not passes_through(instance):
                 state[net] = _OTHER
                 stack.pop()
                 continue

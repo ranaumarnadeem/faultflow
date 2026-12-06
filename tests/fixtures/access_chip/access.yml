@@ -1,0 +1,8 @@
+# Insertion file for the access chip: its two static controls behind a TAP.
+design:
+  sources: [rtl/access_core.v, rtl/access_top.v]
+reset: {port: rst_n, active: low}
+jtag: {tck_max_mhz: 10}
+controls:
+  - {port: test_mode, value: 1}
+  - {port: sel, value: 2}
