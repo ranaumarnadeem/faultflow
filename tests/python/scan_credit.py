@@ -384,11 +384,21 @@ def compressed_credit_not_reproduced(
         cycles: list[list[bool]] = []
         active: list[bool] = []
 
-        def pulse(values: dict[str, bool], fault_active: bool) -> int:
-            """One clock period, its low half (where outputs are sampled)
-            first; returns that cycle's index."""
+        def pulse(
+            values: dict[str, bool],
+            fault_active: bool,
+            clocks: Collection[str] | None = None,
+        ) -> int:
+            """One clock period of `clocks` (all of them by default), its low
+            half (where outputs are sampled) first; returns that cycle's index."""
             for level in (False, True):
-                cycle = {**values, **{clock: level for clock in clock_ports}}
+                cycle = {
+                    **values,
+                    **{
+                        clock: level and (clocks is None or clock in clocks)
+                        for clock in clock_ports
+                    },
+                }
                 cycles.append([bool(cycle.get(name, False)) for name in input_order])
                 active.append(fault_active)
             return len(cycles) - 2
@@ -397,6 +407,15 @@ def compressed_credit_not_reproduced(
             **base,
             **{k: v for k, v in pattern.shift_pi_values.items() if k in inputs},
         }
+        # The test setup program first: each cycle's named inputs (any other at 0),
+        # then the clocks it pulses alone.
+        for step in pattern.setup:
+            given = {name: bool(value) for name, value in step.inputs}
+            for level in (False, True, False) if step.pulse else (False,):
+                on = set(step.pulse) if level else set()
+                row = {**given, **{clock: clock in on for clock in clock_ports}}
+                cycles.append([bool(row.get(name, False)) for name in input_order])
+                active.append(False)
         for _ in range(pattern.preamble_cycles):
             pulse({**shift, scan_enable: False}, False)
         for t in range(warmup + max_chain_length):
@@ -405,7 +424,8 @@ def compressed_credit_not_reproduced(
                 for k in range(width)
             }
             pulse({**shift, scan_enable: True, **word}, False)
-        capture = pulse({**base, scan_enable: False}, True)
+        # The capture pulses its pattern's capture set alone (all clocks without one).
+        capture = pulse({**base, scan_enable: False}, True, pattern.capture_clocks)
         unloads = [
             pulse({**shift, scan_enable: True}, True) for _ in range(max_chain_length)
         ]

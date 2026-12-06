@@ -357,31 +357,50 @@ def _pattern_cycles(
     return own
 
 
+def check_chip_setup(chip: Chip, setup: Sequence[SetupCycle], where: str) -> None:
+    """Refuse a test setup program the chip a tester connects to can't take: it sets
+    only that chip's input bits (not a scan clock), pulses scan clocks only, and,
+    with a decompressor, never pulses with the scan enable at 1.
+
+    The program is the core's: its cycles name the core's inputs, and the grade of the
+    core runs them with every other input at 0. On the composed chip the core's
+    scan-in ports are the decompressor's outputs, not pins, and a pulse with the scan
+    enable up would shift the chains with the ring's bits, not the 0s the grade
+    shifts. A program that doesn't shift leaves the decompressor out of it: the
+    channels and the scan enable stay at 0, and it reseeds from the first load's
+    rise of the scan enable."""
+    names = {name for name in chip.inputs if name not in chip.clocks}
+    for number, cycle in enumerate(setup):
+        for name, _ in cycle.inputs:
+            if name not in names:
+                raise ScanError(
+                    f"{where} sets {name}, which is not an input of the chip or is "
+                    "a scan clock"
+                )
+        unknown = sorted(set(cycle.pulse) - set(chip.clocks))
+        if unknown:
+            raise ScanError(f"{where} pulses {unknown}, not scan clocks")
+        if chip.channel_ins and cycle.pulse and cycle.value(chip.scan_enable):
+            raise ScanError(
+                f"{where}, cycle {number}, pulses with {chip.scan_enable} at 1: "
+                "that shifts the scan chains, which the chip's decompressor would "
+                "load with its ring's bits and the grade of the core with 0s -- "
+                "set the scan enable only in cycles that pulse no clock"
+            )
+
+
 def _setup_cycles(
     chip: Chip, inputs: list[str], index: int, setup: Sequence[SetupCycle]
 ) -> list[Cycle]:
     """Pattern `index`'s test setup program: in each cycle every input at the
-    value the program gives it, 0 if none, and the clocks it pulses."""
-    if setup and (chip.channel_ins or chip.channel_bits):
-        raise ScanError(
-            f"pattern {index} has a test setup program, which a chip with scan "
-            "compression or compaction can't take"
-        )
+    value the program gives it, 0 if none -- the scan enable and, with scan
+    compression, every channel among them -- and the clocks it pulses."""
+    check_chip_setup(chip, setup, f"pattern {index}'s test setup")
     found: list[Cycle] = []
     for cycle in setup:
         values = dict.fromkeys(inputs, 0)
         for name, value in cycle.inputs:
-            if name not in values:
-                raise ScanError(
-                    f"pattern {index}'s test setup sets {name}, which is not an "
-                    "input of the chip or is a scan clock"
-                )
             values[name] = int(value)
-        unknown = sorted(set(cycle.pulse) - set(chip.clocks))
-        if unknown:
-            raise ScanError(
-                f"pattern {index}'s test setup pulses {unknown}, not scan clocks"
-            )
         pulsed = tuple(sorted(cycle.pulse))
         found.append(
             Cycle(
