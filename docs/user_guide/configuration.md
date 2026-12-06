@@ -466,6 +466,25 @@ length, and so the space. A `scan-compress` from before (a one-shot decompressor
 took one seed per pattern) is refused: run it again. A campaign graded before this can't
 be resumed: re-run with `--clean`.
 
+### EXTEST of a compressed or compacted block
+
+EXTEST loads the IEEE 1500 wrapper chains alone and reads each one's own end, which the
+decompressor's ring and the compactor's XOR tree with the core's chains would leave
+unknown. A block wrapped with mode pins gets plain ports for it: `scan-compress` adds an
+input `<scan_in>_ext` for each wrapper chain, a mux at the chain's head taking it while
+the wrapper's EXTEST pin is 1 (the ring drives the chain otherwise, in INTEST and in the
+functional scan test), and `scan-compact` adds an output `<scan_out>_ext` showing each
+wrapper chain's end beside the compactor's channels. `ff.py extest` grades the wrapper
+chains exactly as without compression, so every fault gets the same verdict; its
+patterns carry `access: extest_plain`, no channel words, and the tester loads and reads
+the wrapper chains through those pins with every channel at 0 (`write-patterns` writes
+that as STIL too). `scan-compress` records the heads under `extest` in the manifest's
+`compression` entry and `scan-compact` the tails as `extest_tails`; their structural
+checks cover both values of the EXTEST pin and each tail. A block a WSP controls
+(`control = wsp`) has no such ports: its EXTEST is WS_EXTEST, whose serial path
+(`wsi` to `wso`) never touches the decompressor or the compactor, and `ff.py extest`
+refuses the other instruction on a compressed block.
+
 ## `[jtag]`
 
 Used by `ff.py jtag` / `run_jtag` (see [Running without the shell](running_without_shell.md)).

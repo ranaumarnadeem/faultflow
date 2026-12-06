@@ -121,8 +121,10 @@ from faultflow.wrap.record import (
     wrapper_record,
 )
 from faultflow.wrap.serial import (
+    PLAIN,
     for_patterns,
     is_serial,
+    plain_extest_ports,
     serial_extest,
     serial_manifest,
 )
@@ -247,6 +249,26 @@ def _with_unknown_cells(cfg: FaultflowConfig, generic_json: Path) -> FaultflowCo
     return dataclasses.replace(
         cfg,
         unknown_cells=_unknown_cells(cfg, generic_json, resolve_scan_cell_map(cfg)),
+    )
+
+
+def _is_composed(manifest: Mapping[str, Any]) -> bool:
+    """Whether scan compression or compaction composed the chip a tester connects
+    to (the manifest has an enabled entry)."""
+    return any(
+        isinstance(manifest.get(key), dict) and manifest[key].get("enabled")
+        for key in ("compression", "compaction")
+    )
+
+
+def _without_composed_chip(cfg: FaultflowConfig) -> FaultflowConfig:
+    """``cfg`` for the EXTEST of a compressed or compacted block: its wrapper chains
+    are loaded and read one by one through plain ports (faultflow.wrap.serial), so
+    the run grades them without the decompressor and the compactor."""
+    return dataclasses.replace(
+        cfg,
+        compression=dataclasses.replace(cfg.compression, enabled=False),
+        compaction=dataclasses.replace(cfg.compaction, enabled=False),
     )
 
 
@@ -1144,6 +1166,9 @@ class Runner:
             core_top,
             self.cfg.compression.channels,
         )
+        # A pin-wrapped block's wrapper chains also load from plain ports, while
+        # the wrapper's EXTEST pin is 1 (EXTEST can't use the decompressor).
+        extest_select, extest_heads, _ = plain_extest_ports(manifest)
         try:
             _, decompressor = insert_continuous_compression(
                 generic_json,
@@ -1158,6 +1183,8 @@ class Runner:
                 clock_port=clock_port,
                 scan_enable_port=scan_enable_port,
                 channel_port=self.cfg.compression.channel_port,
+                extest_select=extest_select,
+                extest_heads=extest_heads,
             )
         except (ScanError, ValueError) as exc:
             raise RunnerError(str(exc)) from exc
@@ -1301,6 +1328,9 @@ class Runner:
             channels,
             ", with the decompressor" if decompressor is not None else "",
         )
+        # A pin-wrapped block's wrapper chains' ends are also plain output ports
+        # (EXTEST reads them one by one, not XORed with the core's chains).
+        _, _, extest_tails = plain_extest_ports(manifest)
         try:
             _, compaction_map = insert_compaction(
                 generic_json,
@@ -1312,6 +1342,7 @@ class Runner:
                 workdir=workdir,
                 channel_port=channel_port,
                 decompressor=decompressor,
+                extest_tails=extest_tails,
             )
         except (ScanError, ValueError) as exc:
             raise RunnerError(str(exc)) from exc
@@ -1334,6 +1365,8 @@ class Runner:
             "composed_json_hash": _hash_file(output_json),
             "with_decompressor": decompressor is not None,
         }
+        if compaction_map.extest_tails:
+            compaction_entry["extest_tails"] = dict(compaction_map.extest_tails)
         manifest["compaction"] = compaction_entry
         structural = check_compaction_structure(manifest, Path(self.cfg.cell_lib))
         errors = list(structural.errors)
@@ -1653,6 +1686,17 @@ class Runner:
             )
         chains = box.chains
         shifted = box.manifest
+        if (
+            wrapper.get("control") == "wsp"
+            and _is_composed(manifest)
+            and not serial_extest(self.cfg)
+        ):
+            raise RunnerError(
+                "EXTEST of a compressed or compacted block a WSP controls runs in "
+                "WS_EXTEST ([wrap] extest_instruction = WS_EXTEST): the other "
+                "instructions load the wrapper chains through their own scan ports, "
+                "which the decompressor drives"
+            )
         if serial_extest(self.cfg):
             # WS_EXTEST: the boundary register from WSI to WSO, traced on the
             # chip's own cells; the chip takes the patterns as they are.
@@ -3378,6 +3422,8 @@ class Runner:
                 manifest, generic_json
             )
             cfg = with_core(self.cfg, blocking)
+            if _is_composed(manifest):
+                cfg = _without_composed_chip(cfg)
             # The core's resets, as the block's own scan test holds them: the
             # core stays quiet, though nothing of it is observed.
             extra_holds = {
@@ -3522,6 +3568,7 @@ class Runner:
                         graybox_patterns,
                         chip_chains,
                         int(run_manifest["max_chain_length"]),
+                        PLAIN if _is_composed(manifest) else "",
                     ),
                     indent=2,
                 )

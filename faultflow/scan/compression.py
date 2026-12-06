@@ -12,9 +12,9 @@ the models used to solve for compressible loads can never drift apart.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from faultflow.pdk.synth import LibraryArg
 from faultflow.project.assemble import assemble_soc
@@ -129,14 +129,16 @@ def decompressor_wrapper_verilog(
     passthrough_names = [name for name in ports if name not in scan_in_set]
     decompressor.check_ports(passthrough_names, core_module)
 
+    plain_heads = decompressor.extra_ports
     port_decls: list[str] = []
-    port_list: list[str] = passthrough_names + [channel_port]
+    port_list: list[str] = passthrough_names + [channel_port] + plain_heads
     for name in passthrough_names:
         port = ports[name]
         direction = port.get("direction", "input")
         port_width = len(port.get("bits", []))
         port_decls.append(_port_decl(name, direction, port_width))
     port_decls.append(_port_decl(channel_port, "input", decompressor.channel_width))
+    port_decls += [_port_decl(name, "input", 1) for name in plain_heads]
 
     wire_decls = [f"  wire {name};" for name in scan_in_ports]
     inst_conns = [f"    .{name}({name})" for name in passthrough_names + scan_in_ports]
@@ -190,6 +192,18 @@ def _check_ports(
             f"{core_module!r} too; name the channels something else "
             "([compression] channel_port)"
         )
+    if decompressor.extest_heads:
+        if decompressor.extest_select not in passthrough_names:
+            raise ValueError(
+                f"the EXTEST select port {decompressor.extest_select!r} is not a "
+                f"port of {core_module!r}"
+            )
+        for plain in decompressor.extra_ports:
+            if plain in passthrough_names or plain == decompressor.channel_port:
+                raise ValueError(
+                    f"the EXTEST head port {plain!r} is a port of {core_module!r} "
+                    "or the channels' too"
+                )
 
 
 @dataclass(frozen=True)
@@ -210,10 +224,27 @@ class ContinuousDecompressor:
     channel_port: str = "tdi"
     scan_enable_port: str = "scan_en"
     clock_port: str = "clk"
+    # EXTEST's access to the wrapper chains of a pin-wrapped block: while the
+    # ``extest_select`` pin (a port of the core, the wrapper's EXTEST pin) is 1, each
+    # chain in ``extest_heads`` (scan-in port -> a plain input port of the chip) loads
+    # from that port, not from the phase shifter. Empty: every chain is the ring's.
+    extest_select: str = ""
+    extest_heads: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _check_rows(self.phase_shifter_taps, self.scan_in_ports)
         injector_stages(self.polynomial.width, self.num_channels)
+        if self.extest_heads and not self.extest_select:
+            raise ValueError("EXTEST heads need the EXTEST select port they follow")
+        stray = sorted(set(self.extest_heads) - set(self.scan_in_ports))
+        if stray:
+            raise ValueError(f"EXTEST heads on {stray}: not scan_in_ports")
+        plain = list(self.extest_heads.values())
+        for name in plain:
+            if plain.count(name) > 1:
+                raise ValueError(f"the EXTEST head port {name} is used twice")
+            if name in self.scan_in_ports:
+                raise ValueError(f"the EXTEST head port {name} is a scan-in wire too")
         if self.warmup < 1:
             raise ValueError(
                 f"warmup is {self.warmup}; the clearing shift loads 0, so at least 1"
@@ -231,13 +262,23 @@ class ContinuousDecompressor:
         """The channel bus's bits: one word of them applied every shift."""
         return self.num_channels
 
+    @property
+    def extra_ports(self) -> list[str]:
+        """The input ports the chip has beside its core's and the channels': each
+        EXTEST head's plain one, in scan-in order."""
+        return [
+            self.extest_heads[name]
+            for name in self.scan_in_ports
+            if name in self.extest_heads
+        ]
+
     def manifest_entry(self) -> dict[str, Any]:
         """What the scan manifest's ``compression`` entry records of this decompressor:
         all a later step needs to rebuild it (:meth:`from_manifest`) -- scan-compact
         composing the whole chip, the ATPG's cross-check, warptap retargeting a
         pattern. ``injectors`` is redundant with the ring and the channels, and
         checked against them."""
-        return {
+        entry: dict[str, Any] = {
             "architecture": "continuous",
             "num_channels": self.num_channels,
             "ring_width": self.polynomial.width,
@@ -254,6 +295,12 @@ class ContinuousDecompressor:
             "scan_enable_port": self.scan_enable_port,
             "clock_port": self.clock_port,
         }
+        if self.extest_heads:
+            entry["extest"] = {
+                "select": self.extest_select,
+                "heads": dict(self.extest_heads),
+            }
+        return entry
 
     @classmethod
     def from_manifest(cls, compression: dict[str, Any]) -> "ContinuousDecompressor":
@@ -277,6 +324,7 @@ class ContinuousDecompressor:
             if key not in compression:
                 raise ScanError(f"the manifest's compression entry has no {key}")
         polynomial = compression["polynomial"]
+        extest = compression.get("extest") or {}
         decompressor = cls(
             [str(p) for p in compression["scan_in_ports"]],
             LfsrPolynomial(
@@ -288,6 +336,8 @@ class ContinuousDecompressor:
             channel_port=str(compression.get("channel_port", "tdi")),
             scan_enable_port=str(compression["scan_enable_port"]),
             clock_port=str(compression["clock_port"]),
+            extest_select=str(extest.get("select", "")),
+            extest_heads={str(k): str(v) for k, v in extest.get("heads", {}).items()},
         )
         stated = compression.get("injectors")
         if stated is not None and [int(s) for s in stated] != decompressor.injectors:
@@ -327,7 +377,12 @@ def continuous_decompressor_verilog(decompressor: ContinuousDecompressor) -> lis
     assigns = []
     for name, taps in zip(decompressor.scan_in_ports, decompressor.phase_shifter_taps):
         terms = " ^ ".join(f"effective_state[{t}]" for t in taps)
-        assigns.append(f"  assign {name} = {terms};")
+        plain = decompressor.extest_heads.get(name)
+        if plain is None:
+            assigns.append(f"  assign {name} = {terms};")
+        else:
+            select = decompressor.extest_select
+            assigns.append(f"  assign {name} = {select} ? {plain} : ({terms});")
     mask = tap_mask_verilog_literal(decompressor.polynomial)
     return [
         f"  localparam {reg_width}TAP_MASK = {mask};",
@@ -397,13 +452,17 @@ def build_continuous_decompressor(
     channel_port: str = "tdi",
     scan_enable_port: str = "scan_en",
     clock_port: str = "clk",
+    extest_select: str = "",
+    extest_heads: Mapping[str, str] | None = None,
 ) -> ContinuousDecompressor:
     """The continuous decompressor for these scan inputs and channels: a ring of
     ``ring_width`` stages (a curated width, at least ``num_channels``; default
     ring_generator.default_ring_width), a load ``warmup`` shifts longer than the
     longest chain (default ring_generator.default_warmup), and the phase shifter
     build_phase_shifter's for that ring and these chains -- the same for the same
-    inputs, so scan-compress and the ATPG each build it and agree."""
+    inputs, so scan-compress and the ATPG each build it and agree. The ring and
+    the phase shifter don't depend on ``extest_select`` and ``extest_heads`` (see
+    :class:`ContinuousDecompressor`): the model of every load is the same."""
     width = ring_width if ring_width is not None else default_ring_width(num_channels)
     return ContinuousDecompressor(
         list(scan_in_ports),
@@ -414,6 +473,8 @@ def build_continuous_decompressor(
         channel_port=channel_port,
         scan_enable_port=scan_enable_port,
         clock_port=clock_port,
+        extest_select=extest_select,
+        extest_heads=dict(extest_heads or {}),
     )
 
 
@@ -431,6 +492,8 @@ def insert_continuous_compression(
     clock_port: str = "clk",
     scan_enable_port: str = "scan_en",
     channel_port: str = "tdi",
+    extest_select: str = "",
+    extest_heads: Mapping[str, str] | None = None,
 ) -> tuple[Path, ContinuousDecompressor]:
     """Insert a continuous-flow decompressor around a frozen, already scan-stitched
     core netlist, composing one flat netlist at ``output_json``: the core is the
@@ -451,6 +514,8 @@ def insert_continuous_compression(
         channel_port=channel_port,
         scan_enable_port=scan_enable_port,
         clock_port=clock_port,
+        extest_select=extest_select,
+        extest_heads=extest_heads,
     )
     core_json = json.loads(core_json_path.read_text(encoding="utf-8"))
     wrapper_top = f"{core_top}_compressed"

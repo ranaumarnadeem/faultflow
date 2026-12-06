@@ -41,9 +41,10 @@ def _scan_ff(clk: int, d: int, sdi: int, se: int, q: int) -> dict[str, Any]:
     }
 
 
-def scanned_core(chain_lengths: list[int]) -> dict[str, Any]:
+def scanned_core(chain_lengths: list[int], select: str = "") -> dict[str, Any]:
     """A scanned core: chain k is scan_in_k -> cell 0 -> ... -> scan_out_k (cell 0
-    the head), its cells' functional D one shared input."""
+    the head), its cells' functional D one shared input. ``select``: one more input
+    port of that name (a wrapper's EXTEST pin), read by nothing."""
     ports: dict[str, Any] = {
         "CLK": {"direction": "input", "bits": [2]},
         "D": {"direction": "input", "bits": [3]},
@@ -60,6 +61,8 @@ def scanned_core(chain_lengths: list[int]) -> dict[str, Any]:
             previous = net
             net += 1
         ports[f"scan_out_{chain}"] = {"direction": "output", "bits": [previous]}
+    if select:
+        ports[select] = {"direction": "input", "bits": [net]}
     return {
         "modules": {TOP: {"attributes": {"top": 1}, "ports": ports, "cells": cells}}
     }
@@ -76,15 +79,18 @@ def compose(
     *,
     built: ContinuousDecompressor | None = None,
     mutate: Callable[[str], str] | None = None,
+    select: str = "",
+    heads: dict[str, str] | None = None,
 ) -> tuple[Path, ContinuousDecompressor]:
     """The composed chip's JSON and its decompressor. ``built``: synthesize that
     decompressor instead of insert_continuous_compression's own; ``mutate``: edit
     the wrapper RTL first (it must change). Returns the decompressor asked for --
     the one insert_continuous_compression makes for ``channels`` -- whatever was
-    built."""
+    built. ``select`` and ``heads``: the EXTEST pin (a port of the core) and the
+    chains' plain head ports, by chain scan-in."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     core_json = tmp_path / "core.json"
-    core = scanned_core(chain_lengths)
+    core = scanned_core(chain_lengths, select)
     core_json.write_text(json.dumps(core), encoding="utf-8")
     output = tmp_path / "compressed.json"
     composed, wanted = insert_continuous_compression(
@@ -97,6 +103,8 @@ def compose(
         workdir=tmp_path / "work",
         clock_port="CLK",
         scan_enable_port="scan_en",
+        extest_select=select,
+        extest_heads=heads,
     )
     if built is None and mutate is None:
         return composed, wanted
