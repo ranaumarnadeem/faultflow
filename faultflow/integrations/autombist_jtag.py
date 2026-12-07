@@ -4,11 +4,12 @@ JTAG or to build its integrity program."""
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 from collections.abc import Sequence
 from typing import Any, Protocol
 
-from faultflow.integrations.autombist import AutombistTestAccess
+from faultflow.integrations.autombist import AutombistBoundary, AutombistTestAccess
 
 
 class AutombistJtagError(RuntimeError):
@@ -85,6 +86,34 @@ def instrument_specs(instruments: Sequence[PortInstrument]) -> list[Any]:
             )
         )
     return specs
+
+
+def boundary_plan(boundary: AutombistBoundary) -> Any:
+    """warptap's two-state BsrPlan of the manifest's boundary register."""
+    _require_warptap("rebuilding the boundary register")
+    # Loaded by name: the plan's types differ between warptap versions.
+    bsr = importlib.import_module("warptap.bsr_plan")
+    if "OUTPUT2" not in bsr.BsrFunction.__members__:
+        raise AutombistJtagError(
+            "the installed warptap predates two-state boundary registers"
+        )
+    cells = [
+        bsr.BsrCell(
+            c.cell_number,
+            c.cell_type,
+            c.port,
+            bsr.BsrFunction(c.function),
+            0,
+            None,
+            c.bit,
+        )
+        for c in boundary.cells
+    ]
+    ports = tuple(
+        bsr.BsrPort(p.name, p.direction, p.width, p.offset, p.upto)
+        for p in boundary.ports
+    )
+    return bsr.BsrPlan(cells, list(boundary.skipped_ports), ports, "two_state")
 
 
 def rebuild_network(access: AutombistTestAccess) -> tuple[Any, Any]:

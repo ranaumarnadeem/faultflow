@@ -111,8 +111,9 @@ instead; the chip gains those five pins and nothing else. A chip that already ha
 of them is refused.
 
 - A dedicated **IJTAG_ACCESS** instruction (opcode `1100`) selects the network, so a
-  board-level EXTEST can't start a BIST. There is no boundary register: EXTEST, SAMPLE
-  and PRELOAD select BYPASS, and the BSDL says so in its `DESIGN_WARNING`.
+  board-level EXTEST can't start a BIST. Without [boundary scan](#boundary-scan) there
+  is no boundary register: EXTEST, SAMPLE and PRELOAD select BYPASS, and the BSDL says
+  so in its `DESIGN_WARNING`.
 - Each control port is a WRITE TDR that also clears on the chip reset, through a
   two-flop TCK synchronizer: `test_mode` can't come up 1 without TRST. If TCK is
   parked after a chip reset, the TDRs stay cleared, by design.
@@ -231,13 +232,61 @@ bits' own nets and their branches into the logic are test access, graded by
 
 ---
 
+## Boundary scan
+
+`boundary_scan` puts an IEEE 1149.1 boundary-scan register on the chip's pins, on the
+TAP that `jtag` adds (with `controls`, on the same TAP as their IJTAG network):
+
+```yaml
+design: {sources: [rtl/chip.v]}
+reset: {port: rst_n, active: low}
+jtag: {tck_max_mhz: 20}
+boundary_scan: {clocks: [clk]}       # or true; also {exclude: [some_port]}
+```
+
+Every bit of every input and output gets a cell, except the chip reset, the control
+ports, the clocks you list and the ports you `exclude` -- an inout is refused, so
+exclude it. A port that clocks flops after synthesis but has a cell is refused too:
+list it under `clocks`. It can't be combined with `memories` yet, and needs warptap
+with two-state boundary registers (warptap's `dev` after 0.0.7).
+
+The register is warptap's two-state one: no tri-state buffer (the two-valued engine
+holds none), so TDO is driven low outside the shift states, which the BSDL states. Each
+output's **mode mux** is a cell of its own: the chip drives the pin, except under
+EXTEST. `EXTEST`, `SAMPLE` and `PRELOAD` select the register, `IJTAG_ACCESS` the
+network of the controls.
+
+The BSDL (`<top>_mbist.bsd`) describes the chip: every port, the register cell by cell
+and the instructions. It describes the chip as inserted: the scan ports `ff.py scan`
+adds later aren't in it.
+
+In the flow:
+
+- The cells, the decode and the TAP are **test instruments**: non-scan, left to
+  `ff.py jtag` (exclusion `jtag`), never graded by scan ATPG. Scan holds TRST active
+  (or, with controls, inactive after the setup program) and TCK at 0.
+- The **mode muxes stay scan's**: the chip's outputs go through them, so scan tests
+  their functional input and the pin. What the TAP drives into them (the mode and the
+  update stage) is test access, `ff.py jtag`'s.
+- `ff.py jtag` builds warptap's **version 2** integrity program: besides TMS, TDI,
+  TRST_N and TDO, it drives the chip's input pins and says what each output pin must
+  read while EXTEST drives it. The golden gate and `--verify` check the pins too, and
+  a fault is detected at TDO or at a checked pin.
+
+Grading a boundary register needs the chip's outputs to be known during the program,
+since the register captures them: every flop an output comes from must be reset by the
+chip reset (which the program pulses) or held. Otherwise `ff.py jtag` refuses, naming
+an output an unknown value can reach.
+
+---
+
 ## Limits
 
 - The RTL is written by Yosys: hierarchy is kept, but comments, generate blocks and
   parameters are baked in.
 - Collars are dedicated (one memory each) and single-port.
-- One TAP; a chip that already has one is refused. The BSDL is TAP-only and
-  non-conformant until a boundary register exists.
+- One TAP; a chip that already has one is refused. Without `boundary_scan` the BSDL
+  is TAP-only and non-conformant.
 - A chip reset during a JTAG session clears the MBIST controls, by design.
 - Timing sign-off of the inserted synchronizers is yours; the SDCs say what was
   inserted, they are not a CDC analysis.

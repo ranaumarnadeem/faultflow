@@ -9,8 +9,8 @@ one of them is refused here:
 - clocked from the TAP's TCK (``[jtag] tck``): found by structure, whatever it is
   named;
 - an instance of a JTAG category of the autoMBIST manifest (``jtag_tap``,
-  ``ijtag_sib``, ``ijtag_tdr``, ``ijtag_scan_mux``), as
-  ``autombist.access_nonscan_settings`` names them;
+  ``ijtag_sib``, ``ijtag_tdr``, ``ijtag_scan_mux``, and a boundary register's
+  ``bscan_cell``), as ``autombist.access_nonscan_settings`` names them;
 - a cell warptap inserted (``warptap_*``, which survives synthesis of the cells it
   names).
 

@@ -119,14 +119,51 @@ class AutombistTestAccessInstrument:
 
 
 @dataclass(frozen=True)
+class AutombistBoundaryCell:
+    """One cell of a boundary-scan register, in chain order (cell 0 nearest TDI).
+    `bit` is the HDL bit number of a vector port, None for a 1-bit port."""
+
+    cell_number: int
+    cell_type: str
+    port: str
+    bit: int | None
+    function: str  # "input" | "output2"
+    instance: str
+
+
+@dataclass(frozen=True)
+class AutombistBoundaryPort:
+    """A top-level port as it was when the register was planned."""
+
+    name: str
+    direction: str
+    width: int
+    offset: int = 0
+    upto: bool = False
+
+
+@dataclass(frozen=True)
+class AutombistBoundary:
+    """The manifest's `test_access.boundary_register`: a two-state boundary-scan
+    register on the same TAP (mbist-insert's `boundary_scan`). `skipped_ports` have
+    no cell."""
+
+    cells: tuple[AutombistBoundaryCell, ...]
+    ports: tuple[AutombistBoundaryPort, ...]
+    skipped_ports: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class AutombistTestAccess:
     """The manifest's `test_access` block for a design wrapped with a JTAG TAP
     and an IJTAG network (`autombist wrap-test-access`, or mbist-insert).
 
     `network_instruction`/`network_opcode` are the instruction that selects the
     network: EXTEST (0) unless the block says otherwise, as every block written
-    before the field existed means. `chip_reset` names the chip reset the
-    control TDRs also clear on (None: they clear on TRST only)."""
+    before the field existed means; "none" for a TAP with a boundary register and
+    no network. `chip_reset` names the chip reset the control TDRs also clear on
+    (None: they clear on TRST only). `boundary` is the boundary-scan register on
+    the TAP, if any."""
 
     top_module: str
     output_verilog: Path
@@ -140,6 +177,7 @@ class AutombistTestAccess:
     chip_reset: str | None = None
     chip_reset_active_low: bool = True
     idcode_value: int | None = None
+    boundary: AutombistBoundary | None = None
 
 
 @dataclass(frozen=True)
@@ -306,6 +344,7 @@ def _load_test_access(
     if idcode is not None and (isinstance(idcode, bool) or not isinstance(idcode, int)):
         raise AutombistManifestError(f"{where}.idcode_value must be an integer")
     reset_port, reset_active_low = _chip_reset(raw.get("chip_reset"), where)
+    boundary = _boundary(raw.get("boundary_register"), seen, where)
     return AutombistTestAccess(
         top_module=top_module,
         output_verilog=output_verilog,
@@ -321,7 +360,56 @@ def _load_test_access(
         chip_reset=reset_port,
         chip_reset_active_low=reset_active_low,
         idcode_value=idcode,
+        boundary=boundary,
     )
+
+
+def _boundary(raw: Any, instances: set[str], where: str) -> AutombistBoundary | None:
+    """`test_access.boundary_register`, or None without one."""
+    if raw is None:
+        return None
+    at = f"{where}.boundary_register"
+    if not isinstance(raw, dict) or raw.get("output_style") != "two_state":
+        raise AutombistManifestError(f"{at} must be a two_state register's object")
+    try:
+        cells = tuple(
+            AutombistBoundaryCell(
+                cell_number=int(c["cell_number"]),
+                cell_type=str(c["cell_type"]),
+                port=str(c["port"]),
+                bit=None if c["bit"] is None else int(c["bit"]),
+                function=str(c["function"]),
+                instance=str(c["instance"]),
+            )
+            for c in raw["cells"]
+        )
+        ports = tuple(
+            AutombistBoundaryPort(
+                name=str(p["name"]),
+                direction=str(p["direction"]),
+                width=int(p["width"]),
+                offset=int(p["offset"]),
+                upto=bool(p["upto"]),
+            )
+            for p in raw["ports"]
+        )
+        skipped = tuple(str(p) for p in raw["skipped_ports"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AutombistManifestError(f"{at} is malformed: {exc!r}") from exc
+    names = {p.name for p in ports}
+    for number, cell in enumerate(cells):
+        if cell.cell_number != number:
+            raise AutombistManifestError(f"{at}.cells must be numbered in chain order")
+        if cell.function not in ("input", "output2") or cell.port not in names:
+            raise AutombistManifestError(f"{at}.cells[{number}] names no port or role")
+        if cell.instance not in instances:
+            raise AutombistManifestError(
+                f"{at}.cells[{number}] names an instance not in {where}.instances: "
+                f"{cell.instance}"
+            )
+    if not cells:
+        raise AutombistManifestError(f"{at}.cells is empty")
+    return AutombistBoundary(cells=cells, ports=ports, skipped_ports=skipped)
 
 
 def _chip_reset(raw: Any, where: str) -> tuple[str | None, bool]:

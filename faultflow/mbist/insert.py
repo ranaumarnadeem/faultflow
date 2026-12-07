@@ -467,12 +467,14 @@ def mbist_insert(
     mbist-insert creates may be named after; `cells` are the Liberty files of
     the libraries whose cells the design instantiates."""
     spec = load_mbist_spec(spec_path)
-    if spec.controls:
+    if spec.controls or spec.boundary_scan is not None:
         from faultflow.mbist.access import access_insert
 
         return access_insert(spec, top, out=out, taken=taken, cells=cells)
     if not spec.memories:
-        raise InsertError("the insertion file configures no memory and no control")
+        raise InsertError(
+            "the insertion file configures no memory, no control and no boundary_scan"
+        )
     if spec.reset is None:
         raise InsertError("mbist-insert needs the chip reset: reset: {port, active}")
     out.mkdir(parents=True, exist_ok=True)
@@ -807,6 +809,11 @@ def insert_command(
             "scan_tap makes the TAP scan flops; the controls' TDRs are loaded by a "
             "test setup program and run non-scan, so the two don't combine"
         )
+    if scan_tap and loaded.boundary_scan is not None:
+        raise InsertError(
+            "scan_tap makes the TAP scan flops; a boundary-scan register is a test "
+            "instrument ff.py jtag tests, so the two don't combine"
+        )
     tap_nonscan = loaded.jtag is not None and not scan_tap
     taken: frozenset[str] = frozenset()
     cells: tuple[Path, ...] = ()
@@ -825,11 +832,13 @@ def insert_command(
         cells = library.cell_files
         taken = frozenset().union(*(liberty_cells(p) for p in cells))
     result = mbist_insert(spec, top, out=out, taken=taken, cells=cells)
-    what = (
-        f"{len(result.controls)} controls behind a TAP"
-        if result.controls
-        else f"{len(result.memories)} memories"
-    )
+    boundary = None if result.jtag is None else result.jtag.boundary
+    parts = []
+    if result.controls:
+        parts.append(f"{len(result.controls)} controls behind a TAP")
+    if boundary is not None:
+        parts.append(f"a boundary-scan register of {len(boundary.cells)} cells")
+    what = " and ".join(parts) or f"{len(result.memories)} memories"
     lines = [
         f"inserted {what} into {top}: {result.rtl}",
         f"manifest: {result.manifest}",
@@ -845,17 +854,25 @@ def insert_command(
     for control in result.controls:
         lines.append(f"  control {control.port}: a TDR, written {control.value:#x}")
     if result.jtag is not None:
-        lines.append(
-            f"JTAG: a TAP on {', '.join(TAP_PORTS)}; IJTAG_ACCESS "
-            f"({result.jtag.opcode:04b}) selects the network; ICL {result.icl}, "
-            f"BSDL {result.bsdl}"
-        )
+        if result.jtag.has_network:
+            lines.append(
+                f"JTAG: a TAP on {', '.join(TAP_PORTS)}; IJTAG_ACCESS "
+                f"({result.jtag.opcode:04b}) selects the network; ICL {result.icl}, "
+                f"BSDL {result.bsdl}"
+            )
+        else:
+            lines.append(f"JTAG: a TAP on {', '.join(TAP_PORTS)}; BSDL {result.bsdl}")
+        if boundary is not None:
+            lines.append(
+                "boundary register: EXTEST, SAMPLE and PRELOAD; no cell on "
+                f"{', '.join(boundary.skipped_ports)}"
+            )
         if result.controls:
             lines.append(
                 f"control program: {result.pdl}; test setup (TCK periods): "
                 f"{result.setup}"
             )
-        else:
+        elif result.memories:
             lines.append(f"BIST program: {result.pdl} (vectors {result.vectors})")
     if result.copies:
         lines.append(
@@ -914,6 +931,14 @@ def _synthesize_for_flow(
         )
     cells = nonscan_globs([m.instance for m in result.memories], jtag_globs)
     clock_ports, domains = _clock_domains(chip.composed_json, chip.top, cell_lib, cells)
+    if result.jtag is not None and result.jtag.boundary is not None:
+        scanned = {cell.port_name for cell in result.jtag.boundary.cells}
+        clocked = sorted(scanned & set(clock_ports))
+        if clocked:
+            raise InsertError(
+                f"the boundary register has a cell on {', '.join(clocked)}, which "
+                "clock(s) flops: list them in boundary_scan.clocks"
+            )
     return write_inserted_ofs(
         out / f"{result.top}_mbist.ofs",
         base,

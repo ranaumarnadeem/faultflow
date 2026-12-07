@@ -11,6 +11,12 @@ every care bit, and be the same from all-0 and all-1 initial flop states. Faults
 then graded on every shifted bit, don't-care or not, against the netlist's own
 fault-free TDO -- as a scan unload is -- from both initial states, which must agree
 fault for fault.
+
+A version 2 program (a boundary-scan register) drives the chip's input pins too, and
+checks output pins: each in the periods it cares about, sampled like TDO before the
+rising edge. The golden gate holds the netlist to the expected pins there, and a fault
+that differs from the fault-free machine on a checked pin is detected there as well --
+only where the program checks the pin, as a tester would.
 """
 
 from __future__ import annotations
@@ -48,15 +54,30 @@ def trst_lead_in(program: TckProgram) -> int:
     return len(program.trst_n) - len(program.trst_n.lstrip("0"))
 
 
+def pin_bits(setup: JtagSetup, direction: str) -> dict[str, str]:
+    """The program's pin name -> netlist port bit, of its pins of ``direction``."""
+    return dict(setup.drive if direction == "input" else setup.observe)
+
+
 def driven_columns(program: TckProgram, setup: JtagSetup) -> dict[str, str]:
     """Each input the program drives, by port bit, with its value in every TCK period
-    (``0``/``1``): TMS, TDI, TRST_N, and the chip reset if the setup pulses it."""
+    (``0``/``1``): TMS, TDI, TRST_N, the program's input pins, and the chip reset if
+    the setup pulses it."""
     ports = setup.ports
     columns = {
         ports.tms: program.tms,
         ports.tdi: program.tdi,
         ports.trst_n: program.trst_n,
     }
+    bits = pin_bits(setup, "input")
+    for pin in program.pins:
+        if pin.direction != "input":
+            continue
+        if pin.name not in bits:
+            raise JtagGradeError(
+                f"the TCK program drives pin {pin.name}, which the setup doesn't map"
+            )
+        columns[bits[pin.name]] = pin.value
     pulse = setup.pulse
     if pulse is not None:
         lead = trst_lead_in(program)
@@ -71,9 +92,11 @@ def driven_columns(program: TckProgram, setup: JtagSetup) -> dict[str, str]:
 
 
 def sim_cycles(
-    program: TckProgram, setup: JtagSetup
+    program: TckProgram, setup: JtagSetup, strobe: str | None = None
 ) -> tuple[list[list[bool]], list[bool]]:
-    """The simulator's input rows (``setup.input_order``) and sample flags."""
+    """The simulator's input rows (``setup.input_order``) and sample flags: in each
+    period ``strobe`` marks (default: the program's shift periods), before the edge."""
+    strobe = program.shift if strobe is None else strobe
     index = {name: i for i, name in enumerate(setup.input_order)}
     base = [False] * len(setup.input_order)
     for name, value in setup.holds.items():
@@ -91,8 +114,26 @@ def sim_cycles(
         high = list(row)
         high[tck] = True
         cycles += [row, high]
-        sample += [program.shift[period] == "1", False]
+        sample += [strobe[period] == "1", False]
     return cycles, sample
+
+
+def pin_groups(
+    program: TckProgram, setup: JtagSetup
+) -> list[tuple[str, list[str], list[str]]]:
+    """The checked output pins, grouped by the periods the program cares about:
+    (care column, the pins' names, their netlist port bits)."""
+    bits = pin_bits(setup, "output")
+    groups: dict[str, list[str]] = {}
+    for pin in program.pins:
+        if pin.direction != "output" or "1" not in pin.care:
+            continue
+        if pin.name not in bits:
+            raise JtagGradeError(
+                f"the TCK program checks pin {pin.name}, which the setup doesn't map"
+            )
+        groups.setdefault(pin.care, []).append(pin.name)
+    return [(care, names, [bits[n] for n in names]) for care, names in groups.items()]
 
 
 def _simulate(
@@ -107,15 +148,19 @@ def _simulate(
     sim_threads: int,
     reference: bool,
     initial: bool,
+    strobe: str | None = None,
+    outputs: Sequence[str] = (),
 ) -> dict[str, Any]:
-    cycles, sample = sim_cycles(program, setup)
+    """One run, comparing ``outputs`` (default TDO) in the periods ``strobe`` marks
+    (default: the shift periods)."""
+    cycles, sample = sim_cycles(program, setup, strobe)
     result: dict[str, Any] = core.simulate_sequence_faults(
         str(netlist),
         str(cell_map),
         list(setup.input_order),
         cycles,
         sample,
-        [setup.ports.tdo],
+        list(outputs) or [setup.ports.tdo],
         faults,
         unsupported,
         list(blackbox),
@@ -137,7 +182,41 @@ def golden_gate(
     blackbox: Sequence[str] = (),
 ) -> list[int]:
     """The netlist's fault-free TDO at each shift. Raises :class:`JtagGradeError` if it
-    depends on the initial flop state or disagrees with the program on a care bit."""
+    depends on the initial flop state or disagrees with the program on a care bit, or
+    if a checked output pin does."""
+    for care, names, bits in pin_groups(program, setup):
+        runs = [
+            _simulate(
+                core,
+                netlist,
+                cell_map,
+                program,
+                setup,
+                [],
+                unsupported,
+                blackbox,
+                1,
+                False,
+                init,
+                care,
+                bits,
+            )["golden"]
+            for init in (False, True)
+        ]
+        periods = [p for p, c in enumerate(care) if c == "1"]
+        expected = {p.name: p.value for p in program.pins}
+        for sample, period in enumerate(periods):
+            for column, name in enumerate(names):
+                seen = int(runs[0][sample][column])
+                where = f"pin {name} at TCK period {period} (test "
+                where += f"{program.test_of(period)})"
+                if seen != int(runs[1][sample][column]):
+                    raise JtagGradeError(f"{where} depends on the flops' initial state")
+                if seen != int(expected[name][period]):
+                    raise JtagGradeError(
+                        f"the netlist's {where} is {seen}; the TCK program expects "
+                        f"{expected[name][period]}"
+                    )
     runs = [
         _simulate(
             core,
@@ -187,9 +266,9 @@ def grade_faults(
     sim_threads: int = 1,
     reference: bool = False,
 ) -> JtagGrade:
-    """Grade ``faults`` (after :func:`golden_gate` passed): the first TDO sample at
-    which each differs from the fault-free machine. ``reference`` grades each with the
-    scalar simulator instead (slow; for checking)."""
+    """Grade ``faults`` (after :func:`golden_gate` passed): the first TDO sample, or
+    checked pin, at which each differs from the fault-free machine. ``reference``
+    grades each with the scalar simulator instead (slow; for checking)."""
     graded = [
         f for f in faults if (f.site_key, f.fault_type) not in setup.reset_path_faults
     ]
@@ -197,36 +276,52 @@ def grade_faults(
         f.id for f in faults if (f.site_key, f.fault_type) in setup.reset_path_faults
     )
     specs = [(f.compiled_net_index, 0 if f.fault_type == "sa0" else 1) for f in graded]
-    runs = [
-        _simulate(
-            core,
-            netlist,
-            cell_map,
-            program,
-            setup,
-            specs,
-            unsupported,
-            blackbox,
-            sim_threads,
-            reference,
-            init,
-        )
-        for init in (False, True)
-    ]
-    if runs[0]["first_sample"] != runs[1]["first_sample"]:
-        diverging = next(
-            f.site_key
-            for f, a, b in zip(graded, runs[0]["first_sample"], runs[1]["first_sample"])
-            if a != b
-        )
-        raise JtagGradeError(
-            f"fault {diverging}'s detection depends on the flops' initial state, which "
-            "the X-isolation proof rules out"
-        )
-    periods = program.shift_periods()
-    detected: dict[int, tuple[str, int]] = {}
-    for fault, first in zip(graded, runs[0]["first_sample"]):
-        if first >= 0:
+    # TDO at the shifts, then each group of checked pins where the program cares.
+    observations: list[tuple[str | None, list[str]]] = [(None, [])]
+    observations += [(care, bits) for care, _, bits in pin_groups(program, setup)]
+    first_period: list[int] = [-1] * len(graded)
+    for strobe, outputs in observations:
+        runs = [
+            _simulate(
+                core,
+                netlist,
+                cell_map,
+                program,
+                setup,
+                specs,
+                unsupported,
+                blackbox,
+                sim_threads,
+                reference,
+                init,
+                strobe,
+                outputs,
+            )
+            for init in (False, True)
+        ]
+        if runs[0]["first_sample"] != runs[1]["first_sample"]:
+            diverging = next(
+                f.site_key
+                for f, a, b in zip(
+                    graded, runs[0]["first_sample"], runs[1]["first_sample"]
+                )
+                if a != b
+            )
+            raise JtagGradeError(
+                f"fault {diverging}'s detection depends on the flops' initial state, "
+                "which the X-isolation proof rules out"
+            )
+        column = program.shift if strobe is None else strobe
+        periods = [p for p, bit in enumerate(column) if bit == "1"]
+        for index, first in enumerate(runs[0]["first_sample"]):
+            if first < 0:
+                continue
             period = periods[first]
-            detected[fault.id] = (program.test_of(period), period)
+            if first_period[index] < 0 or period < first_period[index]:
+                first_period[index] = period
+    detected: dict[int, tuple[str, int]] = {
+        fault.id: (program.test_of(period), period)
+        for fault, period in zip(graded, first_period)
+        if period >= 0
+    }
     return JtagGrade(graded=len(graded), detected=detected, reset_path=skipped)

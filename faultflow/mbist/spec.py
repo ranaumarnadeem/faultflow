@@ -21,6 +21,8 @@ memories:
     unused_outputs: [dout1]                # read by nothing
 controls:                                  # instead of memories: static test inputs
   - {port: test_mode, value: 1}            # behind the TAP, written before the test
+boundary_scan: {clocks: [clk]}             # instead of memories: an IEEE 1149.1
+                                           # register on the chip's pins (or true)
 ```
 
 Paths are relative to the insertion file. A JSON file needs nothing extra; a YAML
@@ -53,6 +55,7 @@ _TOP_KEYS = (
     "schedule",
     "memories",
     "controls",
+    "boundary_scan",
 )
 _DESIGN_KEYS = ("sources", "libs", "include_dirs", "defines")
 _MEMORY_KEYS = (
@@ -109,6 +112,16 @@ class ControlSpec:
 
 
 @dataclass(frozen=True)
+class BoundarySpec:
+    """An IEEE 1149.1 boundary-scan register on the chip's pins. Every input and
+    output bit gets a cell except the chip reset, the control ports, the clock inputs
+    (`clocks`) and any port listed in `exclude`."""
+
+    clocks: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class MemorySpec:
     name: str
     instance: str
@@ -133,6 +146,8 @@ class MbistSpec:
     schedule: tuple[tuple[str, ...], ...] = ()
     # Static controls put behind the TAP (no memory): see ControlSpec.
     controls: tuple[ControlSpec, ...] = ()
+    # A boundary-scan register on the same TAP (no memory): see BoundarySpec.
+    boundary_scan: BoundarySpec | None = None
 
     def memory_at(self, instance: str) -> MemorySpec | None:
         return next((m for m in self.memories if m.instance == instance), None)
@@ -347,6 +362,26 @@ def _controls(raw: Any) -> tuple[ControlSpec, ...]:
     return tuple(controls)
 
 
+def _boundary_scan(raw: Any) -> BoundarySpec | None:
+    if raw is None or raw is False:
+        return None
+    if raw is True:
+        return BoundarySpec()
+    item = _mapping(raw, "boundary_scan", ("clocks", "exclude"))
+    clocks = _strings(item.get("clocks"), "boundary_scan.clocks")
+    exclude = _strings(item.get("exclude"), "boundary_scan.exclude")
+    for where, names in (("clocks", clocks), ("exclude", exclude)):
+        bad = [n for n in names if not _NAME.match(n)]
+        if bad:
+            raise MbistSpecError(
+                f"boundary_scan.{where} must name ports (identifiers), got {bad[0]!r}"
+            )
+    both = sorted(set(clocks) & set(exclude))
+    if both:
+        raise MbistSpecError(f"boundary_scan lists {both[0]!r} as a clock and excluded")
+    return BoundarySpec(clocks=clocks, exclude=exclude)
+
+
 def _schedule(raw: Any, names: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
     if raw is None:
         return tuple((name,) for name in names)
@@ -401,6 +436,17 @@ def load_mbist_spec(path: str | Path) -> MbistSpec:
             "controls and memories in one insertion file aren't supported yet: "
             "insert the memories, or put the controls behind the TAP, not both"
         )
+    boundary = _boundary_scan(data.get("boundary_scan"))
+    if boundary is not None and jtag is None:
+        raise MbistSpecError(
+            "boundary_scan needs jtag: the register is on a JTAG TAP "
+            "(jtag: {tck_max_mhz: N})"
+        )
+    if boundary is not None and raw_memories:
+        raise MbistSpecError(
+            "boundary_scan and memories in one insertion file aren't supported yet: "
+            "insert the memories, or the boundary register, not both"
+        )
     memories = tuple(_memory(raw, i, root) for i, raw in enumerate(raw_memories))
     names = tuple(m.name for m in memories)
     for label, values in (
@@ -420,4 +466,5 @@ def load_mbist_spec(path: str | Path) -> MbistSpec:
         memories=memories,
         schedule=_schedule(data.get("schedule"), names),
         controls=controls,
+        boundary_scan=boundary,
     )

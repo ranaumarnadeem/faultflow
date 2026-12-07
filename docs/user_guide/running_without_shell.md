@@ -574,6 +574,13 @@ reset active (`[jtag] hold` overrides) -- except the chip reset of a manifest wh
 control TDRs also clear on it: holding it active would keep them at 0, so the program
 pulses it during its TRST lead-in, then holds it inactive.
 
+For a chip with a [boundary-scan register](mbist.md#boundary-scan) the program is
+version 2: it also drives the chip's inputs and names what each output pin reads in the
+periods it checks. Those inputs aren't held, the proof covers the checked outputs as
+well as TDO (they come from known state or `jtag` refuses), the golden gate checks
+them, and a fault that differs from the fault-free machine on a checked pin is detected
+there, as at TDO.
+
 The TAP and the network run non-scan by default (`[scan] nonscan_cells`): the faults
 scan left to JTAG (`excluded_jtag`) are graded too, and the `combined` block counts every
 one of them, detected or not.

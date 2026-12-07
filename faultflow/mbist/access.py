@@ -1,5 +1,6 @@
 """Test access without a memory: the chip's static test inputs (``controls`` in the
-insertion file) put behind a JTAG TAP.
+insertion file) put behind a JTAG TAP, and/or an IEEE 1149.1 boundary-scan register
+on its pins (``boundary_scan``), on that TAP.
 
 Each control port becomes a WRITE TDR of the IJTAG network warptap inserts, the port
 leaves the chip and its net keeps the port's name -- driven by the TDR. The TDR
@@ -11,6 +12,10 @@ inactive and TCK at 0 after it, and the TDRs are *programmed* non-scan flops
 (:mod:`faultflow.scan.nonscan`): the program leaves them at their values, from any
 power-up state, and they hold. ``<top>_access.pdl`` is the same write as IEEE 1687
 PDL, beside the ICL and BSDL.
+
+The boundary register's cells and the TAP are test instruments (``ff.py jtag`` tests
+them); its mode muxes on the output path stay scan's. Without controls there is no
+network, no setup program, and scan holds TRST active.
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ from faultflow.mbist.jtag import (
     JtagInsertion,
     TestPort,
     check_names,
+    insert_boundary,
     insert_network,
     write_descriptions,
 )
@@ -154,12 +160,13 @@ def access_insert(
     taken: Iterable[str] = (),
     cells: Sequence[Path] = (),
 ) -> InsertResult:
-    """Put the controls of `spec` behind a TAP in the design under `top`, writing
-    `<top>_mbist.v`, its SDC, manifest, ICL, BSDL, setup program and PDL into `out`."""
+    """Put the controls of `spec` behind a TAP in the design under `top`, and its
+    boundary register on its pins, writing `<top>_mbist.v`, its SDC, manifest, BSDL
+    and, with controls, ICL, setup program and PDL into `out`."""
     if spec.reset is None:
         raise InsertError("mbist-insert needs the chip reset: reset: {port, active}")
     if spec.jtag is None:
-        raise InsertError("controls need jtag")
+        raise InsertError("controls and boundary_scan need jtag")
     out.mkdir(parents=True, exist_ok=True)
     work = out / "work"
     design = elaborate(spec.design, top, workdir=work / "design", cells=cells)
@@ -171,7 +178,19 @@ def access_insert(
     if top not in modules:
         raise InsertError(f"the design has no module {top}")
     ports = control_ports(modules[top], spec.controls, spec.reset.port)
-    jtag = insert_network(design.netlist, top, ports, reset=spec.reset, jtag=spec.jtag)
+    if spec.boundary_scan is None:
+        jtag = insert_network(
+            design.netlist, top, ports, reset=spec.reset, jtag=spec.jtag
+        )
+    else:
+        jtag = insert_boundary(
+            design.netlist,
+            top,
+            ports,
+            reset=spec.reset,
+            jtag=spec.jtag,
+            boundary=spec.boundary_scan,
+        )
 
     merged = work / f"{top}_mbist.json"
     merged.write_text(json.dumps(design.netlist), encoding="utf-8")
@@ -185,7 +204,10 @@ def access_insert(
     _recheck(spec.design, rtl, top, design.problems, {}, work / "recheck", cells)
 
     icl, bsdl = write_descriptions(jtag, spec.jtag, top, out)
-    setup, pdl = write_access_files(jtag, spec, top, out)
+    setup: Path | None = None
+    pdl: Path | None = None
+    if spec.controls:
+        setup, pdl = write_access_files(jtag, spec, top, out)
     sdc = out / f"{top}_mbist.sdc"
     sdc.write_text(rtl_sdc(rtl.name, crossings([], jtag)), encoding="utf-8")
     manifest = out / "manifest.json"
@@ -217,15 +239,27 @@ def access_insert(
                 "controls": [{"port": c.port, "value": c.value} for c in spec.controls],
                 "module_copies": {},
                 "jtag": {
-                    "icl": str(icl),
+                    "icl": None if icl is None else str(icl),
                     "bsdl": str(bsdl),
-                    "access_pdl": str(pdl),
-                    "setup": str(setup),
-                    "network_instruction": "IJTAG_ACCESS",
-                    "network_opcode": jtag.opcode,
+                    "access_pdl": None if pdl is None else str(pdl),
+                    "setup": None if setup is None else str(setup),
+                    "network_instruction": (
+                        "IJTAG_ACCESS" if jtag.has_network else "none"
+                    ),
+                    "network_opcode": jtag.opcode if jtag.has_network else None,
                     "idcode": jtag.idcode,
                     "instruments": [p.name for p in jtag.ports],
                 },
+                **(
+                    {}
+                    if jtag.boundary is None
+                    else {
+                        "boundary_scan": {
+                            "cells": len(jtag.boundary.cells),
+                            "without_cell": list(jtag.boundary.skipped_ports),
+                        }
+                    }
+                ),
             },
             indent=2,
         )
