@@ -197,6 +197,13 @@ def test_the_icl_and_bsdl_name_ijtag_access(inserted: InsertResult) -> None:
     assert "signal is (1.000000e+07, BOTH)" in bsdl  # tck_max_mhz: 10
 
 
+def test_tdo_is_always_driven(inserted: InsertResult) -> None:
+    # The two-valued engine has no Z, so the TAP must not tri-state TDO (warptap's
+    # default from 0.0.7).
+    rtl = inserted.rtl.read_text(encoding="utf-8")
+    assert not re.search(r"\d+'[bh]z\b", rtl)
+
+
 def _pin_path(name: str) -> list[str]:
     """get_pins' hierarchical name: levels split at "/", brackets unescaped."""
     return [part.replace("\\[", "[").replace("\\]", "]") for part in name.split("/")]

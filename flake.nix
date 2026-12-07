@@ -8,11 +8,10 @@
     # tests build and grade, writes the IEEE 1500 wrapper's ICL and builds the
     # integrity program ff.py wsp grades with, and retargets compressed scan
     # patterns through the continuous decompressor. Pinned to the commit they were
-    # written against (v0.0.5, warptap's dev: the 1500 wrapper and the continuous
-    # decompressor);
-    # stdlib-only, so its source on PYTHONPATH is enough.
+    # last run against (v0.0.7 plus warptap dev's two-state boundary register);
+    # stdlib-only for these uses, so its source on PYTHONPATH is enough.
     warptap = {
-      url = "github:ranaumarnadeem/warptap/7853bfe199ea66de1583173c147a8ddf758635bc";
+      url = "github:ranaumarnadeem/warptap/84264ea88942ca2f374f14627a3d1a4ca2f8dcab";
       flake = false;
     };
   };
@@ -228,8 +227,10 @@
 
               cp ${faultflow-core}/lib/_faultflow_core*.so .
               # With FAULTFLOW_REQUIRE_WARPTAP=1 a test that needs warptap fails
-              # instead of skipping when it can't import it.
-              PYTHONPATH=.:${warptap}/src FAULTFLOW_REQUIRE_WARPTAP=1 pytest tests/python -q
+              # instead of skipping when it can't import it, and with
+              # FAULTFLOW_REQUIRE_BOUNDARY=1 so does a boundary-scan test.
+              PYTHONPATH=.:${warptap}/src FAULTFLOW_REQUIRE_WARPTAP=1 \
+                FAULTFLOW_REQUIRE_BOUNDARY=1 pytest tests/python -q
 
               runHook postCheck
             '';
