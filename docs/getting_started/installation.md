@@ -138,6 +138,11 @@ Install it into the same venv from a clone:
 pip install -e /path/to/warptap
 ```
 
+FaultFlow is tested with warptap 0.0.7; boundary scan needs warptap's `dev` branch
+after 0.0.7. `mbist-insert` asks warptap's TAP to keep driving TDO outside the shift
+states (`tdo_drive="low"`) instead of tri-stating it, because FaultFlow's simulator
+has no Z.
+
 The tests that need it skip without it. A run that is meant to have it can say so:
 with `FAULTFLOW_REQUIRE_WARPTAP=1`, those tests fail instead of skipping, so a
 missing or broken install can't pass as a green suite.
