@@ -215,7 +215,9 @@ The manifest (paths resolve against its directory):
   glue), and what `ff.py scan` wrote for it (`generic_json`, `scan_manifest`).
 - `soc`: the glue's `top` and `rtl`; `hold` (optional), SoC inputs the SoC's tests
   hold, beside `[scan] hold`; `dft` (optional), `{"channels_in": N, "channels_out": M}`:
-  the pin budget for the channels of blocks with scan compression (below).
+  the pin budget for the channels of blocks with scan compression (below);
+  `test_access` (optional), SoC inputs put behind a JTAG TAP instead of pins
+  (below).
 
 What the glue must do:
 - bring every block's chains to SoC pins, directly or through other blocks' chains;
@@ -227,6 +229,32 @@ What the glue must do:
   buffers: the SoC's scan test holds that input at 1;
 - share one scan enable, an SoC input;
 - be combinational.
+
+**Static test inputs behind a TAP.** With `soc.test_access` the mode pins (or other
+inputs a test holds) need no SoC pins:
+
+```json
+"test_access": {"controls": ["wbr_intest", "wbr_extest"],
+                "reset": {"port": "rst_n", "active": "low"},
+                "jtag": {"tck_max_mhz": 20}}
+```
+
+`controls` names one-bit glue inputs, each a mode pin or held by `soc.hold` or
+`[scan] hold`; `reset` is a SoC input the SoC's tests hold inactive; `jtag` takes the
+keys of the `mbist-insert` file's (`tck_max_mhz`, `idcode`, `bsdl_entity`). FaultFlow
+puts a TAP and an IJTAG network (warptap) into the composed SoC under
+`faultflow_access__`: the controls leave the chip, the pins `tck`, `tms`, `tdi`,
+`tdo` and `trst_n` join it, and each control becomes a WRITE TDR that clears on TRST
+and the chip reset. Per test mode a setup program loads the mode's values through the
+TAP; the SoC's patterns (EXTEST and retargeted INTEST) start with it, and the tests
+hold `trst_n` at 1, `tck` at 0 and the reset inactive. The ICL and BSDL are written
+in the SoC scope's workspace (`.faultflow/test_access/`).
+
+The TAP's faults are JTAG's (`excluded_jtag`), never graded by scan; where a control
+enters a boundary cell, the fault is the cell's and scan grades it, as with a pin.
+Not yet with a TAP: blocks a WSP controls, `soc.dft`, the SoC's own compression, a
+block's test-mode input behind the TAP, and grading the TAP itself with `ff.py jtag`
+at SoC level.
 
 A block with scan compression or compaction is spliced as `scan-compress` and
 `scan-compact` left it: the glue instantiates it by the ports of its composed chip --

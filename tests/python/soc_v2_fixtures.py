@@ -253,6 +253,7 @@ def write_soc_v2(
     compressed: bool = False,
     compact: bool = False,
     dft: tuple[int, int] | None = None,
+    test_access: dict[str, Any] | None = None,
 ) -> Path:
     """The two blocks built under `root`, the glue and the base config written
     there (`base`: its sections beyond [design]), and the project manifest naming
@@ -307,6 +308,8 @@ def write_soc_v2(
     }
     if dft is not None:
         project["soc"]["dft"] = {"channels_in": dft[0], "channels_out": dft[1]}
+    if test_access is not None:
+        project["soc"]["test_access"] = test_access
     path = root / "project.json"
     path.write_text(json.dumps(project), encoding="utf-8")
     return path

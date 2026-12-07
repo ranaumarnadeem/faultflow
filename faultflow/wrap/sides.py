@@ -32,7 +32,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
-from faultflow.wrap.cell import HD_RECORD_PINS, INPUT
+from faultflow.control_trace import Netlist
+from faultflow.wrap.cell import CELL_ATTR, HD_RECORD_PINS, INPUT
 from faultflow.wrap.graybox import CORE_TYPE
 from faultflow.wrap.record import mode_nets
 
@@ -194,3 +195,45 @@ def decoupled(
         for fault_type in FAULT_TYPES
         if owner(row, fault_type, wrapper, _sides=sides) != mode
     )
+
+
+def tap_boundary_sites(
+    rows: Iterable[Mapping[str, Any]],
+    module: Mapping[str, Any],
+    cell_map: Mapping[str, Any],
+    wrapper: Mapping[str, Any],
+) -> set[str]:
+    """The sites where a control a SoC's TAP drives (``access``,
+    faultflow.project.tap_access) enters a boundary cell: its branch there, or its
+    stem when that cell alone reads it. As with a WSP's decode nets
+    (faultflow.wrap.wsp.wsp_sites), the site is the cell's, not the instrument's:
+    scan grades it at the value the TAP's program loads."""
+    controls = (wrapper.get("access") or {}).get("controls", {})
+    nets = {int(net) for control in controls.values() for net in control["nets"]}
+    if not nets:
+        return set()
+    netlist = Netlist(module, cell_map)
+    boundary = {
+        name
+        for name, cell in netlist.cells.items()
+        if CELL_ATTR in cell.get("attributes", {})
+    }
+    readers: dict[int, set[str]] = {}
+    for instance, cell in netlist.cells.items():
+        entry = netlist.entry(instance)
+        for pin, bits in cell.get("connections", {}).items():
+            if netlist.direction(instance, pin, entry) != "output":
+                for bit in bits:
+                    if bit in nets:
+                        readers.setdefault(int(bit), set()).add(instance)
+    sites: set[str] = set()
+    for row in rows:
+        net = int(row["yosys_net_id"])
+        if net not in nets:
+            continue
+        if str(row["kind"]) == "branch":
+            if str(row.get("consumer_instance", "")) in boundary:
+                sites.add(str(row["site_key"]))
+        elif len(readers.get(net, set())) == 1 and readers[net] <= boundary:
+            sites.add(str(row["site_key"]))
+    return sites
