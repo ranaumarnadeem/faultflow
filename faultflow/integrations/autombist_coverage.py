@@ -2,7 +2,8 @@
 
 The manifest sorts every instance of the design into a category -- memory,
 mbist_controller, self_repair, diagnosis, repair_remap and, for a design
-wrapped for JTAG access, jtag_tap, ijtag_sib, ijtag_tdr, ijtag_scan_mux. Each
+wrapped for JTAG access, jtag_tap, ijtag_sib, ijtag_tdr, ijtag_scan_mux, and a
+boundary register's bscan_cell and bscan_mux. Each
 spliced block's cells carry its instance path as a prefix (`<path>__<cell>`,
 compose_soc), so a fault belongs to the instance of the cell it sits on:
 
@@ -37,7 +38,11 @@ from faultflow.scan.stitch import _load_json, _lookup_cell, _top_module
 GLUE = "glue"
 # Test instruments: tested through TCK by ff.py jtag, not by scan ATPG (their flops
 # run non-scan by default; see category_coverage).
-JTAG_CATEGORIES = frozenset({"jtag_tap", "ijtag_sib", "ijtag_tdr", "ijtag_scan_mux"})
+JTAG_CATEGORIES = frozenset(
+    {"jtag_tap", "ijtag_sib", "ijtag_tdr", "ijtag_scan_mux", "bscan_cell"}
+)
+# A boundary register's mode muxes (bscan_mux) are not among them: the chip's own
+# signals go through them to its pins, which scan tests.
 
 
 def instance_categories(manifest: AutombistManifest) -> dict[str, str]:

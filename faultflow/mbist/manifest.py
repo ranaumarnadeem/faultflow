@@ -11,8 +11,10 @@ mbist_shell -- and each memory as `<shell path>__u_collar.<its instance>`.
 With JTAG, the test_access block describes the TAP and the network: every
 instance above plus warptap's (jtag_tap, ijtag_sib, ijtag_tdr; the control
 TDRs' clear synchronizer counts with the TDRs), the instruments in network
-order, the instruction that selects the network (IJTAG_ACCESS), and the chip
-reset the control TDRs clear on.
+order, the instruction that selects the network (IJTAG_ACCESS, or "none"
+without a network), and the chip reset the control TDRs clear on. A
+boundary-scan register adds its cells (bscan_cell), its mode muxes (bscan_mux)
+and `boundary_register`, the register cell by cell.
 """
 
 from __future__ import annotations
@@ -35,6 +37,8 @@ SHELL_CATEGORY = "mbist_shell"
 
 _JTAG_CATEGORY = {
     "tap_core": "jtag_tap",
+    "tap_core_access": "jtag_tap",
+    "bsr_decode": "jtag_tap",
     "sib_cell": "ijtag_sib",
     "tck_reset_sync": "ijtag_tdr",
 }
@@ -126,7 +130,11 @@ def _network(
             "instance_name": cell,
             "module_type": module,
         }
-        if module == "sib_cell":
+        if "warptap_bsr_cell_number" in attributes:
+            entry["category"] = "bscan_cell"
+        elif "warptap_bsr_mode_mux_of" in attributes:
+            entry["category"] = "bscan_mux"
+        elif module == "sib_cell":
             instrument = str(attributes["warptap_instrument_name"])
             sib_of[instrument] = cell
             entry.update(category="ijtag_sib", sib_name=sib_name, instrument=instrument)
@@ -160,6 +168,35 @@ def _network(
             }
         )
     return entries, instruments
+
+
+def _boundary_register(plan: Any) -> dict[str, Any]:
+    """The manifest's description of a two-state register (warptap's BsrPlan)."""
+    return {
+        "output_style": plan.output_style,
+        "cells": [
+            {
+                "cell_number": cell.cell_number,
+                "cell_type": cell.cell_type,
+                "port": cell.port_name,
+                "bit": cell.bit,
+                "function": cell.function.value,
+                "instance": f"warptap_bsr_{cell.cell_number}",
+            }
+            for cell in plan.cells
+        ],
+        "ports": [
+            {
+                "name": port.name,
+                "direction": port.direction,
+                "width": port.width,
+                "offset": port.offset,
+                "upto": port.upto,
+            }
+            for port in plan.ports
+        ],
+        "skipped_ports": list(plan.skipped_ports),
+    }
 
 
 def chip_manifest(
@@ -198,8 +235,8 @@ def chip_manifest(
             "icl_path": None if icl is None else _relative(icl, root),
             "bsdl_path": None if bsdl is None else _relative(bsdl, root),
             "boundary_ports": list(TAP_PORTS),
-            "network_instruction": "IJTAG_ACCESS",
-            "network_opcode": jtag.opcode,
+            "network_instruction": "IJTAG_ACCESS" if jtag.has_network else "none",
+            "network_opcode": jtag.opcode if jtag.has_network else 0,
             "idcode_value": jtag.idcode,
             "chip_reset": {
                 "port": reset.port,
@@ -208,4 +245,6 @@ def chip_manifest(
             "instances": instances + network,
             "instruments": instruments,
         }
+        if jtag.boundary is not None:
+            data["test_access"]["boundary_register"] = _boundary_register(jtag.boundary)
     return data

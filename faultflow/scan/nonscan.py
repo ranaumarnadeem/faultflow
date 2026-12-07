@@ -737,7 +737,14 @@ def jtag_sites(
        bit, or the buffer or gate that carries it on -- is the test-access path:
        its stem and each of its branches, down to the D pin of the first scan flop
        on the other side. A gate that mixes in any other signal drives a net that
-       is the core's, though the pin the JTAG side enters by is not.
+       is the core's, though the pin the JTAG side enters by is not. Where a setup
+       program loads a JTAG flop, only the instruments' own gates (those a glob
+       matches: a boundary register's instruction decode) carry it on, not the
+       chip's.
+
+    A boundary-scan register's mode muxes are no instrument of these: the chip's
+    outputs go through them, which scan tests -- their functional input and output;
+    what the TAP drives into them is access path (rule 3).
     """
     netlist = Netlist(module, cell_map)
     nonscan_flops = {flop.instance for flop in setup.flops if not flop.settle}
@@ -832,7 +839,7 @@ def jtag_sites(
         owned_flops,
         tap_inputs if owned_flops else (),
         passes_through,
-        through_gates=not controls,
+        carries=(lambda instance: True) if not controls else setup.owns,
     )
 
     # Logic that reaches nothing at all -- an unread net -- stays scan's, whoever
@@ -883,14 +890,14 @@ def _jtag_driven_nets(
     owned_flops: Collection[str],
     tap_inputs: Sequence[str],
     passes_through: Callable[[str], bool],
-    through_gates: bool = True,
+    carries: Callable[[str], bool] = lambda instance: True,
 ) -> set[int]:
     """The nets only the JTAG logic drives: the outputs of the ``owned_flops``, the
     ``tap_inputs`` (port names), and what combinational logic makes of them and of
     constants -- every source in a net's fan-in is one of those, and at least one is
     not a constant. A gate with any other input, a core signal, a scan flop's output
-    or a blackbox's, drives a net that isn't. Without ``through_gates`` no gate
-    carries it on: only the flops' outputs and the TAP's inputs."""
+    or a blackbox's, drives a net that isn't, and so does a gate ``carries`` says
+    no to."""
     if not owned_flops:
         return set()
     tap_nets = {net for name, net in port_bits(module, "input") if name in tap_inputs}
@@ -915,7 +922,7 @@ def _jtag_driven_nets(
                 state[net] = _JTAG
                 stack.pop()
                 continue
-            if not through_gates or not passes_through(instance):
+            if not carries(instance) or not passes_through(instance):
                 state[net] = _OTHER
                 stack.pop()
                 continue

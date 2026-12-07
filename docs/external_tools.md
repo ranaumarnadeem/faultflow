@@ -156,7 +156,8 @@ with it, `ff.py scan` records them in the scan manifest (`test_access_scanned`).
 detected faults, the denominator, `blackbox_unresolved` and `hold_unresolved` down by
 the manifest's instance categories (`autombist_categories` in `coverage_report.json`, a table in
 `coverage.rpt`): memory, mbist_controller, self_repair, diagnosis, repair_remap and, for a
-wrapped design, jtag_tap, ijtag_sib, ijtag_tdr, ijtag_scan_mux. A fault belongs to the
+wrapped design, jtag_tap, ijtag_sib, ijtag_tdr, ijtag_scan_mux (and, with a boundary-scan
+register, bscan_cell and bscan_mux, the output path's mode muxes). A fault belongs to the
 instance of the cell it sits on; what no instance owns — the wrapper's own logic, its
 ports, constant nets — counts as `glue`, so the categories add up to the totals. Each
 category's `graded_by` counts its faults by the test that grades them: scan ATPG, `ff.py

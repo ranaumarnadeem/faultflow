@@ -12,7 +12,9 @@ and ``combined`` blocks. A refusal writes nothing.
 A design built from an autoMBIST manifest with a ``test_access`` block says how its
 TAP reaches the network (EXTEST, or a dedicated IJTAG_ACCESS instruction), its
 IDCODE, and the chip reset its control TDRs also clear on: the program is built for
-that TAP, and that reset is pulsed during the program's TRST lead-in.
+that TAP, and that reset is pulsed during the program's TRST lead-in. A
+``boundary_register`` in it makes the program a version 2 one, which drives the
+chip's inputs and checks its outputs too.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -111,8 +114,11 @@ def _test_access(cfg: FaultflowConfig) -> AutombistTestAccess | None:
 
 def network_access_opcode(access: AutombistTestAccess) -> int | None:
     """The opcode of the IJTAG_ACCESS instruction the manifest's network is behind, or
-    None for EXTEST -- which a manifest without the field means."""
+    None for EXTEST -- which a manifest without the field means -- and for a boundary
+    register without a network ("none")."""
     name = access.network_instruction
+    if name == "none" and access.boundary is not None and not access.instruments:
+        return None
     if name == "EXTEST":
         if access.network_opcode != EXTEST_OPCODE:
             raise JtagError(
@@ -152,9 +158,10 @@ def tap_idcode(jtag: JtagConfig, access: AutombistTestAccess | None) -> int | No
 
 def manifest_program(access: AutombistTestAccess, jtag: JtagConfig) -> TckProgram:
     """warptap's integrity program for the network the manifest describes, reached the
-    way its TAP reaches it."""
+    way its TAP reaches it, and for its boundary register."""
     from faultflow.integrations.autombist_jtag import (
         AutombistJtagError,
+        boundary_plan,
         rebuild_network,
     )
 
@@ -162,6 +169,7 @@ def manifest_program(access: AutombistTestAccess, jtag: JtagConfig) -> TckProgra
     idcode = tap_idcode(jtag, access)
     try:
         graph, root = rebuild_network(access)
+        plan = None if access.boundary is None else boundary_plan(access.boundary)
     except AutombistJtagError as exc:
         raise JtagError(f"{exc}; or pass --program") from exc
     return program_from_warptap(
@@ -173,6 +181,80 @@ def manifest_program(access: AutombistTestAccess, jtag: JtagConfig) -> TckProgra
         margin=jtag.margin,
         exhaustive_opcodes=jtag.exhaustive_opcodes,
         ijtag_access_opcode=opcode,
+        boundary=plan,
+    )
+
+
+def _pin_map(
+    module: Mapping[str, Any],
+    program: TckProgram,
+    access: AutombistTestAccess | None,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """The program's pins as netlist port bits: (drive, observe), each (pin name,
+    port bit). A pin names a bit by its HDL number; the ranges the manifest records
+    (or the netlist's own offset and upto) give its position."""
+    ranges: dict[str, tuple[int, int, bool]] = {}
+    if access is not None and access.boundary is not None:
+        ranges = {p.name: (p.width, p.offset, p.upto) for p in access.boundary.ports}
+    drive: list[tuple[str, str]] = []
+    observe: list[tuple[str, str]] = []
+    ports = module.get("ports", {})
+    for pin in program.pins:
+        port = ports.get(pin.port)
+        if port is None or port.get("direction") != pin.direction:
+            raise JtagError(
+                f"the TCK program's pin {pin.name} is no {pin.direction} of the chip"
+            )
+        width = len(port.get("bits", []))
+        known = ranges.get(pin.port)
+        offset = int(port.get("offset", 0)) if known is None else known[1]
+        upto = bool(port.get("upto", 0)) if known is None else known[2]
+        if pin.bit is None:
+            position = 0 if width == 1 else -1
+        else:
+            position = pin.bit - offset
+            if upto:
+                position = width - 1 - position
+        if not 0 <= position < width:
+            raise JtagError(f"the chip's {pin.port} has no bit for pin {pin.name}")
+        bit = pin.port if width == 1 else f"{pin.port}[{position}]"
+        (drive if pin.direction == "input" else observe).append((pin.name, bit))
+    return drive, observe
+
+
+def _build_setup(
+    core: Any,
+    cfg: FaultflowConfig,
+    netlist: Path,
+    access: AutombistTestAccess | None,
+    program: TckProgram,
+) -> JtagSetup:
+    """The X-isolation proof of ``netlist`` for ``program``: its holds, and for a
+    version 2 program its pins."""
+    from faultflow.scan.cell_map import resolve_scan_cell_map
+
+    manifest = json.loads(cfg.scan_manifest_path.read_text(encoding="utf-8"))
+    top = str(manifest["top"])
+    drive: list[tuple[str, str]] = []
+    observe: list[tuple[str, str]] = []
+    if program.pins:
+        data = json.loads(netlist.read_text(encoding="utf-8"))
+        drive, observe = _pin_map(data["modules"][top], program, access)
+    jcfg = cfg.jtag
+    return analyze(
+        core,
+        netlist,
+        resolve_scan_cell_map(cfg),
+        top,
+        ports=JtagPorts(
+            tck=jcfg.tck, tms=jcfg.tms, tdi=jcfg.tdi, trst_n=jcfg.trst_n, tdo=jcfg.tdo
+        ),
+        holds=dict(jcfg.hold),
+        unsupported=cfg.simulation.unsupported_cells,
+        blackbox_instances=list(cfg.blackbox_instances),
+        chip_reset=chip_reset_of(access),
+        drive=drive,
+        observe=observe,
     )
 
 
@@ -195,6 +277,13 @@ def _program(
                 f"the TCK program {path} reaches the network with "
                 f"{_instruction(program.tap.ijtag_access_opcode, width)}, the "
                 f"manifest's TAP with {_instruction(expected, width)}"
+            )
+        if access is not None and program.tap.has_boundary != (
+            access.boundary is not None
+        ):
+            raise JtagError(
+                f"the TCK program {path} and the manifest's TAP disagree on whether "
+                "it has a boundary-scan register"
             )
         return program
     if cfg.autombist_manifest is None:
@@ -268,20 +357,7 @@ def run_jtag(
         )
 
     start = time.perf_counter()
-    jcfg = cfg.jtag
-    setup: JtagSetup = analyze(
-        core,
-        netlist,
-        cell_map,
-        str(manifest["top"]),
-        ports=JtagPorts(
-            tck=jcfg.tck, tms=jcfg.tms, tdi=jcfg.tdi, trst_n=jcfg.trst_n, tdo=jcfg.tdo
-        ),
-        holds=dict(jcfg.hold),
-        unsupported=unsupported,
-        blackbox_instances=blackbox,
-        chip_reset=chip_reset_of(access),
-    )
+    setup = _build_setup(core, cfg, netlist, access, program)
     golden = golden_gate(
         core,
         netlist,

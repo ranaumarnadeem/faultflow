@@ -1,0 +1,9 @@
+# A boundary-scan register and, on the same TAP, the static controls as IJTAG TDRs.
+design:
+  sources: [rtl/access_core.v, rtl/access_top.v]
+reset: {port: rst_n, active: low}
+jtag: {tck_max_mhz: 10}
+boundary_scan: {clocks: [clk]}
+controls:
+  - {port: test_mode, value: 1}
+  - {port: sel, value: 2}
