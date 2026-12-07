@@ -97,10 +97,12 @@ def block_inputs(
     soc_module: Mapping[str, Any],
     cell_map: Mapping[str, Any],
     instance: str,
+    ports: Mapping[int, str] | None = None,
 ) -> dict[str, Trace]:
     """Each input bit of the block instantiated as `instance` that a cell of it
     reads, and where that cell's pin comes from in the SoC: a SoC input, a
-    constant, or logic (faultflow.control_trace.Trace)."""
+    constant, or logic (faultflow.control_trace.Trace). `ports`: SoC nets taken
+    as inputs under these names -- those a TAP's TDRs drive."""
     block = Netlist(block_module, cell_map)
     readers: dict[int, tuple[str, str, int]] = {}
     for name, cell in block.cells.items():
@@ -112,6 +114,7 @@ def block_inputs(
                 if isinstance(bit, int):
                     readers.setdefault(bit, (name, str(pin), index))
     soc = Netlist(soc_module, cell_map)
+    soc.input_net_names.update(ports or {})
     found: dict[str, Trace] = {}
     for label, net in port_bits(block_module, "input"):
         if net not in readers:
@@ -170,6 +173,20 @@ def _soc_values(
     return values
 
 
+def _drop_statics(
+    given: Sequence[dict[str, bool]], statics: Mapping[str, int], where: str
+) -> None:
+    """Check that no value set for a SoC input behind a TAP differs from what the
+    TAP's program loads there (`statics`), and drop it: it is no pin."""
+    for values in given:
+        for port, value in statics.items():
+            if values.pop(port, bool(value)) != bool(value):
+                raise RetargetError(
+                    f"{where} needs {port}, which the TAP sets to {value} in INTEST, "
+                    f"at {int(not value)}"
+                )
+
+
 def _positions(seq: Sequence[bool], length: int, *, padded_before: bool) -> list[bool]:
     """A chain's values by position from its shift-order sequence, padded to a
     longer chain's length before (a load) or after (an unload) its own bits."""
@@ -197,11 +214,13 @@ def retarget_pattern(
     block_setup: Sequence[SetupCycle] = (),
     setup: Sequence[SetupCycle] = (),
     dropped: frozenset[str] = frozenset(),
+    statics: Mapping[str, int] | None = None,
 ) -> ScanPattern:
     """Block pattern `pattern` (number `number`) as the SoC takes it.
     `block_setup`: the program a block pattern starts with, its WSP's for INTEST;
     `setup`: the SoC's in its place; `dropped`: block ports left out -- those the
-    scan protocol drives, and outputs not compared."""
+    scan protocol drives, and outputs not compared; `statics`: the SoC inputs a
+    TAP drives instead, and the values its program loads."""
     where = f"block pattern {number}"
     if pattern.load_care is not None or pattern.channel_seqs is not None:
         raise RetargetError(f"{where} is a compressed load")
@@ -270,6 +289,7 @@ def retarget_pattern(
                     f"{where} needs SoC input {port}, which INTEST holds at "
                     f"{int(value)}, at {int(not value)}"
                 )
+    _drop_statics((values, shift_values), statics or {}, where)
     # Its capture set (faultflow.scan.capture_sets): the SoC clocks driving the
     # block clocks it pulses, on the same edge.
     capture_clocks: tuple[str, ...] | None = None
@@ -318,6 +338,8 @@ def retarget_compressed_pattern(
     mode_pins: Mapping[str, int],
     holds: Mapping[str, int],
     dropped: frozenset[str],
+    setup: Sequence[SetupCycle] = (),
+    statics: Mapping[str, int] | None = None,
 ) -> ScanPattern:
     """A compressed block's INTEST pattern (`pattern`, number `number`) as the SoC
     takes it. It stays channel data: the words the tester drives on the block's
@@ -358,6 +380,7 @@ def retarget_compressed_pattern(
                     f"{where} needs SoC input {port}, which INTEST holds at "
                     f"{int(value)}, at {int(not value)}"
                 )
+    _drop_statics((values, shift_values), statics or {}, where)
     # The chip's network selects the block: its select bus holds the block's value
     # through the whole pattern (the shift values start from the capture's).
     select = record.get("select")
@@ -380,6 +403,7 @@ def retarget_compressed_pattern(
         pattern,
         capture_pi_values=values,
         shift_pi_values=shift_values if pattern.shift_pi_values else {},
+        setup=tuple(setup),
         capture_clocks=capture_clocks,
     )
 
@@ -403,6 +427,17 @@ def retarget_patterns(
     wrapper = block_manifest.get("wrapper")
     if not isinstance(wrapper, dict):
         raise RetargetError(f"{instance}'s scan manifest records no wrapper")
+    # The SoC inputs a TAP drives (soc.test_access): its INTEST program loads them.
+    tap = (soc_manifest.get("wrapper") or {}).get("access") or {}
+    controls = tap.get("controls", {})
+    statics = {port: int(c["values"]["intest"]) for port, c in controls.items()}
+    behind = {int(net): port for port, c in controls.items() for net in c["nets"]}
+    tap_setup: tuple[SetupCycle, ...] = ()
+    if tap:
+        try:
+            tap_setup = mode_setup(soc_manifest, "intest")
+        except WrapError as exc:
+            raise RetargetError(str(exc)) from exc
     record = next(
         (
             r
@@ -425,7 +460,7 @@ def retarget_patterns(
                 *scan_clock_off(block_module, block_manifest),
             }
         )
-        inputs = block_inputs(block_module, soc_module, cell_map, instance)
+        inputs = block_inputs(block_module, soc_module, cell_map, instance, behind)
         outputs = {label for label, _ in port_bits(block_module, "output")}
         return [
             {
@@ -439,6 +474,8 @@ def retarget_patterns(
                         mode_pins=mode_pins,
                         holds=holds,
                         dropped=scan_pins,
+                        setup=tap_setup,
+                        statics=statics,
                     )
                 ),
                 "access": f"block:{instance}",
@@ -446,7 +483,7 @@ def retarget_patterns(
             for number, raw in enumerate(patterns)
         ]
     block_setup: tuple[SetupCycle, ...] = ()
-    setup: tuple[SetupCycle, ...] = ()
+    setup: tuple[SetupCycle, ...] = tap_setup
     dropped: frozenset[str] = frozenset()
     if wrapper.get("control") == "wsp":
         soc_wrapper = soc_manifest.get("wrapper")
@@ -476,7 +513,7 @@ def retarget_patterns(
         *scan_clock_off(block_module, block_manifest),
     }
     segments = block_segments(soc_manifest, instance, block_manifest)
-    inputs = block_inputs(block_module, soc_module, cell_map, instance)
+    inputs = block_inputs(block_module, soc_module, cell_map, instance, behind)
     outputs = {label for label, _ in port_bits(block_module, "output")}
     block_lengths = {
         int(c["index"]): int(c["length"]) for c in block_manifest["chains"]
@@ -497,6 +534,7 @@ def retarget_patterns(
                 block_setup=block_setup,
                 setup=setup,
                 dropped=dropped,
+                statics=statics,
             )
         )
         for number, raw in enumerate(patterns)

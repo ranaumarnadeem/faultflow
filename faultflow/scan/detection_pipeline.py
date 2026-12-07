@@ -98,7 +98,7 @@ from faultflow.scan.x_mask import (
     x_source_nets,
 )
 from faultflow.testpoint.preflight import PreflightData, run_preflight
-from faultflow.wrap.sides import decoupled
+from faultflow.wrap.sides import decoupled, tap_boundary_sites
 from faultflow.wrap.wsp import wsp_sites
 
 log = logging.getLogger(__name__)
@@ -2042,6 +2042,15 @@ def run_progressive_scan_atpg(
             )
             - wsp_keys
         )
+        if isinstance(manifest_wrapper, dict) and manifest_wrapper.get("access"):
+            # A control a SoC's TAP drives, where it enters a boundary cell, is
+            # the cell's.
+            jtag_keys -= tap_boundary_sites(
+                site_rows,
+                generic_module,
+                json.loads(Path(generic_cell_map).read_text(encoding="utf-8")),
+                manifest_wrapper,
+            )
         reset_keys = settled_sites(site_rows, scan_ctx.nonscan)
         log.info(
             "non-scan: %d fault sites left to JTAG (excluded_jtag), %d of settled "
@@ -2070,6 +2079,11 @@ def run_progressive_scan_atpg(
             scan_ctx.wrapper_scope,
             module=graded_module,
         )
+        if isinstance(manifest_wrapper, dict) and manifest_wrapper.get("access"):
+            # A SoC's TAP is no wrapper mode's: what JTAG owns stays JTAG's.
+            decoupled_faults = frozenset(
+                fault for fault in decoupled_faults if fault[0] not in jtag_keys
+            )
     # Clock paths and settled flops have no test at all, so no other fault may
     # collapse into theirs and go ungraded with them: the collapser must know them.
     # A fault left to another test (JTAG, a WSP, the other wrapper mode) can stand

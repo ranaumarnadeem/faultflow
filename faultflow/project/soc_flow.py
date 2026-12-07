@@ -26,6 +26,7 @@ from typing import Any, Callable, Iterable, Mapping
 from faultflow.config import FaultflowConfig
 from faultflow.control_trace import Netlist, port_bits
 from faultflow.pdk.synth import SynthLibrary
+from faultflow.project import tap_access
 from faultflow.project.assemble import assemble_soc
 from faultflow.project.chip import chip_manifest
 from faultflow.project.channel_network import (
@@ -51,6 +52,7 @@ from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.checks import compressed_block_bridges, compressed_block_cells
 from faultflow.scan.clocks import resolve_declared_clocks
 from faultflow.scan.errors import ScanError
+from faultflow.scan.nonscan import NONSCAN_REASON
 from faultflow.scan.reports import hash_file
 from faultflow.scan.techmap import scan_techmap_config, write_scan_techmap
 from faultflow.scan.yosys import run_scan_techmap
@@ -84,9 +86,9 @@ def project_output(project: SocProject) -> Path:
     return (project.root / "output" / project.name).resolve()
 
 
-def soc_scope(project: SocProject, base: FaultflowConfig, out: Path) -> FaultflowConfig:
-    """The SoC's scope under `out`: its tests hold the inputs ``soc.hold`` names,
-    beside the base config's ``[scan] hold``."""
+def _static_holds(project: SocProject, base: FaultflowConfig) -> dict[str, int]:
+    """The inputs soc.hold and the base config's ``[scan] hold`` hold in every test
+    of the SoC."""
     hold = dict(base.scan.hold)
     for port, value in project.soc.hold:
         if hold.setdefault(port, value) != value:
@@ -94,12 +96,35 @@ def soc_scope(project: SocProject, base: FaultflowConfig, out: Path) -> Faultflo
                 f"soc.hold holds {port} at {value}, the base config's [scan] hold "
                 f"at {hold[port]}"
             )
+    return hold
+
+
+def soc_scope(project: SocProject, base: FaultflowConfig, out: Path) -> FaultflowConfig:
+    """The SoC's scope under `out`: its tests hold the inputs ``soc.hold`` names,
+    beside the base config's ``[scan] hold``. With ``soc.test_access`` the inputs
+    behind the TAP are no longer the chip's, so no hold names them; the TAP's own
+    holds are added, and its cells run non-scan (faultflow.project.tap_access)."""
+    hold = _static_holds(project, base)
+    nonscan = base.scan.nonscan_cells
+    access = project.soc.test_access
+    if access is not None:
+        for port in access.controls:
+            hold.pop(port, None)
+        for port, value in tap_access.scan_holds(access):
+            if hold.setdefault(port, value) != value:
+                raise ProjectError(
+                    f"{port} is held at {hold[port]}; the TAP of soc.test_access "
+                    f"needs it at {value}"
+                )
+        nonscan = (*nonscan, tap_access.NONSCAN_GLOB)
     cfg = dataclasses.replace(
         base,
         top=project.soc.top,
         output_root=out / "soc",
         test_mode="functional",
-        scan=dataclasses.replace(base.scan, hold=tuple(hold.items())),
+        scan=dataclasses.replace(
+            base.scan, hold=tuple(hold.items()), nonscan_cells=nonscan
+        ),
     )
     return dataclasses.replace(cfg, netlist=cfg.scan_json_path)
 
@@ -412,6 +437,56 @@ def _build_dft(
     }
 
 
+def _add_test_access(
+    project: SocProject,
+    base: FaultflowConfig,
+    cfg: FaultflowConfig,
+    data: dict[str, Any],
+    module: dict[str, Any],
+    manifest: dict[str, Any],
+) -> None:
+    """Put soc.test_access's TAP into the composed SoC (`module`, in place) and
+    record in the SoC's wrapper how each mode is set: the controls' values leave
+    the mode holds for the setup program that loads them."""
+    access = project.soc.test_access
+    assert access is not None
+    wrapper = manifest["wrapper"]
+    values = tap_access.control_values(
+        access, wrapper["holds"], _static_holds(project, base)
+    )
+    work = cfg.workspace_dir / "test_access"
+    tap, jtag = tap_access.build_tap(
+        access, project.soc.top, SynthLibrary.from_config(base), work
+    )
+    nets = tap_access.splice_tap(module, tap, access)
+    netlist = Netlist(module, _load(resolve_scan_cell_map(cfg)))
+    for name, cell in module["cells"].items():
+        if name.startswith(f"{tap_access.PREFIX}__"):
+            entry = netlist.entry(name)
+            directions = cell.setdefault("port_directions", {})
+            for pin in cell.get("connections", {}):
+                directions.setdefault(pin, netlist.direction(name, pin, entry))
+    # The TAP's flops stay out of scan, as ff.py scan records a block's non-scan
+    # flops; the setup program fills the TDRs (faultflow.scan.nonscan).
+    manifest["ineligible_ffs"] = list(manifest.get("ineligible_ffs", [])) + [
+        {
+            "instance": name,
+            "cell_type": str(cell["type"]),
+            "reason": NONSCAN_REASON,
+        }
+        for name, cell in module["cells"].items()
+        if name.startswith(f"{tap_access.PREFIX}__")
+        and (netlist.entry(name) or {}).get("node_type") == "FF"
+    ]
+    wrapper["holds"] = {
+        mode: {p: v for p, v in held.items() if p not in access.controls}
+        for mode, held in wrapper["holds"].items()
+    }
+    wrapper["access"] = tap_access.access_record(
+        access, jtag, values, nets, project.soc.top, work
+    )
+
+
 def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild:
     """Compose `project`'s SoC under `out`, and stage its scope's scan workspace:
     the scan manifest (chains, wrappers) and the sky130 Verilog."""
@@ -419,6 +494,18 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
         raise ProjectError("the SoC glue needs [design] liberty to synthesize")
     cfg = soc_scope(project, base, out)
     cfg.ensure_workspace()
+    access = project.soc.test_access
+    if access is not None:
+        if project.soc.dft is not None:
+            raise ProjectError(
+                "soc.test_access with soc.dft isn't supported yet: the network's "
+                "select stays on pins"
+            )
+        if cfg.compression.enabled or cfg.compaction.enabled:
+            raise ProjectError(
+                "soc.test_access with the SoC's own compression or compaction isn't "
+                "supported yet"
+            )
     blocks: dict[str, tuple[str, dict[str, Any]]] = {}
     paths: dict[str, Path] = {}
     modules: dict[str, str] = {}
@@ -469,6 +556,13 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
     data = _load(composed)
     module = data["modules"][project.soc.top]
     cell_map = _load(resolve_scan_cell_map(cfg))
+    if access is not None:
+        if any(str(m["wrapper"].get("control")) == "wsp" for _, m in blocks.values()):
+            raise ProjectError(
+                "soc.test_access with wrappers an IEEE 1500 WSP controls isn't "
+                "supported yet: their modes are set through WSI"
+            )
+        tap_access.check_soc(access, module)
     # Every pin's direction on the cell, as the cell map gives the glue's: what
     # drives what, wherever the composed netlist is read.
     trace = Netlist(module, cell_map)
@@ -494,7 +588,13 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
     # drives them, held at 1 in the SoC's scan test, where the flops they turn
     # capture on the rising edge -- the scan cells' clocks are traced so.
     test_mode = _soc_test_mode(trace, module, blocks, remaps, paths)
-    holds = dict(cfg.scan.hold)
+    if access is not None and test_mode in access.controls:
+        raise ProjectError(
+            f"soc.test_access: {test_mode} drives the blocks' test-mode inputs; it "
+            "stays a pin for now"
+        )
+    # The chains are traced with every static value, those behind the TAP too.
+    holds = {**_static_holds(project, base), **dict(cfg.scan.hold)}
     if test_mode is not None and holds.setdefault(test_mode, 1) != 1:
         raise ProjectError(
             f"[scan] hold holds {test_mode} at 0: it drives the blocks' test-mode "
@@ -546,6 +646,9 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
         raise ProjectError(f"SoC {project.soc.top}: {exc}") from exc
     if cfg.clocks:
         manifest["clock_off_states"] = list(off_states)
+    if access is not None:
+        _add_test_access(project, base, cfg, data, module, manifest)
+        composed.write_text(json.dumps(data, indent=2), encoding="utf-8")
     techmap = write_scan_techmap(
         cfg.generated_scripts_dir / "faultflow_scanff_map.v",
         scan_techmap_config(resolve_scan_cell_map(cfg)),
