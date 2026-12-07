@@ -197,13 +197,17 @@ def flow_tools() -> None:
         pytest.skip("needs iverilog")
 
 
-def _retargeted_on_the_soc(tmp_path: Path, base: str, wsp: bool = False) -> None:
+def _retargeted_on_the_soc(
+    tmp_path: Path, base: str, wsp: bool = False, tap: bool = False
+) -> None:
     """The project run, then each block's INTEST patterns retargeted with ff.py
     project retarget: they replay on the composed SoC's cells, every SoC input
     they leave unset at X, and every credit of the block's INTEST is reproduced on
     the SoC with those inputs at 0 and at 1 -- or the credit is of a block input
     stem the SoC splits into branches, which has no SoC site. `wsp`: the blocks an
-    IEEE 1500 WSP controls, each pattern starting with the SoC's program."""
+    IEEE 1500 WSP controls, each pattern starting with the SoC's program. `tap`:
+    the SoC's mode pins behind a TAP (soc.test_access), the wired glue's one reset
+    the chip's, each pattern starting with the program that loads INTEST."""
     from faultflow.cli import main
     from faultflow.config import load_config
     from faultflow.project.identity import merged_inputs, soc_identities
@@ -226,7 +230,18 @@ def _retargeted_on_the_soc(tmp_path: Path, base: str, wsp: bool = False) -> None
     assert core is not None
     with pytest.MonkeyPatch.context() as patch:
         patch.chdir(tmp_path)
-        path = write_soc_v2(tmp_path, base=base, wsp=wsp)
+        access = {
+            "controls": ["t_intest", "t_extest"],
+            "reset": {"port": "rst", "active": "high"},
+            "jtag": {"tck_max_mhz": 10},
+        }
+        path = write_soc_v2(
+            tmp_path,
+            base=base,
+            wsp=wsp,
+            wires=tap,
+            test_access=access if tap else None,
+        )
         project = load_soc_project(path)
         service = FlowService()
         scopes = run_soc_project(
@@ -255,13 +270,16 @@ def _retargeted_on_the_soc(tmp_path: Path, base: str, wsp: bool = False) -> None
             patterns = json.loads(dest.read_text("utf-8"))
             assert patterns
             program = setup_to_list(mode_setup(manifest, "intest"))
-            assert bool(program) == wsp
+            assert bool(program) == (wsp or tap)
             assert all(pattern.get("setup", []) == program for pattern in patterns)
             stil = tmp_path / f"{name}_on_soc.stil"
             command = ["project", "write-patterns", "-p", str(path)]
             assert main([*command, "--patterns", str(dest), "--out", str(stil)]) == 0
             assert stil.read_text("utf-8").startswith("STIL 1.0")
             fixed = {chip.scan_enable, *chip.scan_ins, *chip.clocks}
+            if tap:
+                # The TAP's pins the setup program drives (TMS and TDI among them).
+                fixed |= {port for cycle in program for port in cycle["inputs"]}
             unset = [
                 bit
                 for bit in chip.inputs
@@ -296,6 +314,14 @@ def test_each_wsp_blocks_intest_patterns_run_on_the_soc_after_its_program(
     tmp_path: Path, flow_tools: None
 ) -> None:
     _retargeted_on_the_soc(tmp_path, "", wsp=True)
+
+
+@pytest.mark.integration
+def test_patterns_run_on_a_soc_with_its_mode_pins_behind_a_tap(
+    tmp_path: Path, flow_tools: None
+) -> None:
+    pytest.importorskip("warptap")
+    _retargeted_on_the_soc(tmp_path, "", tap=True)
 
 
 @pytest.mark.integration

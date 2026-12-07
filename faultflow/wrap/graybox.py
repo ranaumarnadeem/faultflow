@@ -30,6 +30,7 @@ from typing import Any, Mapping
 
 from faultflow.config import FaultflowConfig
 from faultflow.control_trace import Netlist
+from faultflow.scan.nonscan import NONSCAN_REASON
 from faultflow.wrap.cell import ROLES
 from faultflow.wrap.errors import WrapError
 from faultflow.wrap.serial import plain_extest_manifest
@@ -190,7 +191,7 @@ def extest_graybox(
         for name, entry in module.get("netnames", {}).items()
         if set(_nets(entry.get("bits"))) <= used
     }
-    return Graybox(data, *_wrapper_manifest(manifest), tuple(sorted(cores)))
+    return Graybox(data, *_wrapper_manifest(manifest, kept), tuple(sorted(cores)))
 
 
 def chip_patterns(
@@ -228,10 +229,11 @@ def is_soc_wrapper(wrapper: Any) -> bool:
 
 
 def _wrapper_manifest(
-    manifest: Mapping[str, Any],
+    manifest: Mapping[str, Any], kept: set[str]
 ) -> tuple[dict[str, Any], dict[int, int]]:
     """`manifest` with the wrapper chains alone, numbered from 0, and each one's
-    number on the chip. Of the flops scan left out, the WSP's stay.
+    number on the chip. Of the flops scan left out, the WSP's stay, and those left
+    out by policy that the graybox keeps (`kept`, outside every core: a SoC's TAP).
 
     With scan compression or compaction the wrapper chains are graded as they are
     without: loaded and read one by one, through the plain ports the decompressor's
@@ -295,7 +297,14 @@ def _wrapper_manifest(
         "ineligible_ffs": [
             item
             for item in manifest.get("ineligible_ffs", [])
-            if isinstance(item, dict) and item.get("reason") == "wsp"
+            if isinstance(item, dict)
+            and (
+                item.get("reason") == "wsp"
+                or (
+                    item.get("reason") == NONSCAN_REASON
+                    and str(item.get("instance")) in kept
+                )
+            )
         ],
     }
     return graybox, {k: int(c["index"]) for k, c in enumerate(chip_chains)}

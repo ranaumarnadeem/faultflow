@@ -3356,21 +3356,27 @@ class Runner:
             raise RunnerError(str(exc)) from exc
 
     def _test_setup(self, manifest: Mapping[str, Any]) -> tuple[SetupCycle, ...]:
-        """The scan test's setup program: [scan] test_setup's, or that of a
-        wrapper an IEEE 1500 WSP controls, which loads the test mode's
-        instruction (faultflow.wrap.record.mode_setup) -- not both -- or none."""
+        """The scan test's setup program: [scan] test_setup's, or the wrapper's --
+        that of a wrapper an IEEE 1500 WSP controls, which loads the test mode's
+        instruction, or of a SoC's TAP, which loads the mode's values into its TDRs
+        (faultflow.wrap.record.mode_setup) -- not both -- or none."""
         user = self._user_test_setup()
         try:
-            wsp = mode_setup(manifest, str(self.cfg.test_mode))
+            own = mode_setup(manifest, str(self.cfg.test_mode))
         except WrapError as exc:
             raise RunnerError(str(exc)) from exc
-        if wsp and user:
+        if own and user:
+            if (manifest.get("wrapper") or {}).get("access"):
+                raise RunnerError(
+                    "[scan] test_setup with a SoC's TAP (soc.test_access) isn't "
+                    "supported: the program that writes its TDRs is the test setup"
+                )
             raise RunnerError(
                 "[scan] test_setup with a wrapper an IEEE 1500 WSP controls ([wrap] "
                 "control = wsp) isn't supported: the program that loads the test "
                 "mode's instruction into the WSP is the test setup"
             )
-        return wsp or user
+        return own or user
 
     def _nonscan_setup(
         self,
