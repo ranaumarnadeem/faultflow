@@ -103,6 +103,7 @@ from faultflow.scan.nonscan import (
     scan_clock_off,
 )
 from faultflow.scan.setup import SetupCycle, check_setup, load_setup, setup_hash
+from faultflow.scan.sharing import PinSharing, shared_scan_inputs
 from faultflow.scan.stil import write_stil
 from faultflow.scan.tester_program import check_chip_setup, chip_of, cycles
 from faultflow.scan.shift_controls import (
@@ -892,6 +893,11 @@ class Runner:
         so_base = self.cfg.scan.scan_out if scan_out is None else scan_out
         se_name = self.cfg.scan.scan_enable if scan_enable is None else scan_enable
         do_techmap = self.cfg.scan.run_techmap if run_techmap is None else run_techmap
+        sharing = PinSharing(
+            self.cfg.scan.share_scan_in,
+            self.cfg.scan.share_scan_out,
+            self.cfg.scan.share_scan_enable,
+        )
 
         if dry_run:
             # The wrapped netlist only in a scratch file: a dry run writes nothing.
@@ -912,6 +918,7 @@ class Runner:
                         nonscan_cells=self.cfg.scan.nonscan_cells,
                         wrapper_chains=self.cfg.scan.wrapper_chains,
                         holds=dict(self.cfg.scan.hold),
+                        sharing=sharing,
                     )
                 except ScanError as exc:
                     raise RunnerError(str(exc)) from exc
@@ -939,6 +946,7 @@ class Runner:
                 wrapper_chains=self.cfg.scan.wrapper_chains,
                 holds=dict(self.cfg.scan.hold),
                 test_mode_port=self.cfg.scan.test_mode_port,
+                sharing=sharing,
             )
             log.info(
                 "scan   inserted  %d chains  %d scan cells  %.1fs",
@@ -1160,6 +1168,11 @@ class Runner:
         latest = manifest.get("latest_check")
         if not isinstance(latest, dict) or latest.get("status") != "PASS":
             raise RunnerError("run scan-check successfully before scan-compress")
+        if manifest.get("shared"):
+            raise RunnerError(
+                "scan compression doesn't combine with scan on functional pins "
+                "([scan] share_scan_in, share_scan_out, share_scan_enable) yet"
+            )
 
         raw_scan_in_ports = manifest.get("scan_inputs", [])
         scan_in_ports = (
@@ -1337,6 +1350,11 @@ class Runner:
         if liberty is None or not liberty.exists():
             raise RunnerError(f"liberty file not found: {liberty}")
         generic_json = Path(str(manifest["generic_json"]))
+        if manifest.get("shared"):
+            raise RunnerError(
+                "scan compaction doesn't combine with scan on functional pins "
+                "([scan] share_scan_in, share_scan_out, share_scan_enable) yet"
+            )
         raw_scan_out_ports = manifest.get("scan_outputs", [])
         scan_out_ports = (
             [str(p) for p in raw_scan_out_ports]
@@ -2023,8 +2041,18 @@ class Runner:
             if isinstance(raw_scan_inputs, list)
             else []
         )
-        scan_extra = {str(manifest["scan_enable"]): False}
-        scan_extra.update({name: False for name in scan_inputs})
+        # A shared pin (faultflow.scan.sharing) keeps its functional values: the
+        # test mode off must be enough to keep the chains from shifting. Where the
+        # test mode is a net a setup program sets (a TDR), the shared scan enable is
+        # held at 0 instead, since the random vectors may toggle the TAP.
+        shared = manifest.get("shared")
+        enable = shared.get("scan_enable") if isinstance(shared, dict) else None
+        functional = set(shared_scan_inputs(manifest))
+        scan_extra = {name: False for name in scan_inputs if name not in functional}
+        if not enable or not enable["test_mode_is_input"]:
+            scan_extra[str(manifest["scan_enable"])] = False
+        else:
+            scan_extra[str(enable["test_mode"])] = False
         # In function the test-mode input is 0 (stitch._TestModeClocks).
         if manifest.get("test_mode_port"):
             scan_extra[str(manifest["test_mode_port"])] = False
@@ -3485,6 +3513,21 @@ class Runner:
                 f"{mode.upper()} tests the IEEE 1500 wrapper ff.py wrap puts on, and "
                 "the scanned design has none: wrap it ([wrap] enabled, then ff.py "
                 "scan)"
+            )
+        raw_shared = manifest.get("shared")
+        shared: dict[str, Any] = raw_shared if isinstance(raw_shared, dict) else {}
+        if (
+            self.cfg.fault_model.model == "transition"
+            and self.cfg.fault_model.launch == "los"
+            and (shared.get("scan_inputs") or shared.get("scan_enable"))
+        ):
+            # The launch shift drives the shared pins with the launch bits and 1,
+            # not the values they hold in the capture, which the two-frame view
+            # assumes: it would credit launches that never happen.
+            raise RunnerError(
+                "[fault_model] launch = los doesn't combine with a shared scan input "
+                "or scan enable ([scan] share_scan_in, share_scan_enable); use "
+                "launch = loc"
             )
         if wrapper is not None and mode == "intest":
             if "blocks" in wrapper:

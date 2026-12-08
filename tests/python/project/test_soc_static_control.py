@@ -5,6 +5,7 @@ pins -- bar the faults on the TDRs' own nets, which are JTAG's."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import shutil
 import sqlite3
@@ -108,6 +109,18 @@ def test_a_soc_that_cannot_take_the_tap_is_refused(
     base = load_config(project.base_config, project.soc.top)
     with pytest.raises(ProjectError, match=message):
         build_soc(project, base, tmp_path / "out")
+
+
+@pytest.mark.integration
+def test_a_soc_project_refuses_scan_on_functional_pins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flow_tools: None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    project = load_soc_project(write_soc_v2(tmp_path, wires=True))
+    base = load_config(project.base_config, project.soc.top)
+    shared = dataclasses.replace(base.scan, share_scan_enable="se")
+    with pytest.raises(ProjectError, match="pin sharing"):
+        build_soc(project, dataclasses.replace(base, scan=shared), tmp_path / "out")
 
 
 def _faults(db: Path) -> dict[tuple[str, str], tuple[str, str]]:

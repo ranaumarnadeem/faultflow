@@ -24,6 +24,7 @@ from faultflow.scan.manifest import (
     manifest_clock_off_states,
     manifest_clock_ports,
 )
+from faultflow.scan.sharing import pin_location
 from faultflow.scan.stitch import (
     CONST_NETS,
     SCAN_CELL_TYPES,
@@ -880,6 +881,35 @@ def _model_nonscan(module: dict[str, Any], nonscan: NonscanSetup) -> None:
         cells[f"{HOLD_TIE_PREFIX}{port}"] = _tie(value, entry["bits"][0], {})
 
 
+def _tie_shared_enable(module: dict[str, Any], manifest: dict[str, Any]) -> None:
+    """With scan on functional pins (faultflow.scan.sharing) logic reads the scan
+    enable -- the shared pin's own logic, and the muxes on shared scan-out pins --
+    and it is 0 in every capture: the view ties it there as a held input, so ATPG
+    can't assign it. A bus bit's port splits into one port per bit, named as
+    patterns name them."""
+    if not manifest.get("shared"):
+        return
+    pin = str(manifest["scan_enable"])
+    found = pin_location(module, pin)
+    if found is None:
+        return  # read by nothing in the view
+    name, index = found
+    ports = module["ports"]
+    port = ports.pop(name)
+    bits = port["bits"]
+    cells = module.setdefault("cells", {})
+    cells[f"{HOLD_TIE_PREFIX}{pin}"] = _tie(0, bits[index], {})
+    if len(bits) == 1:
+        module.get("netnames", {}).pop(name, None)
+        return
+    for position, bit in enumerate(bits):
+        if position != index:
+            ports[f"{name}[{position}]"] = {
+                "direction": port["direction"],
+                "bits": [bit],
+            }
+
+
 def _clock_read_as_data(module: dict[str, Any], manifest: dict[str, Any]) -> bool:
     """Whether an output port or a cell off the clock paths reads a net on one. The
     view's own cells don't count: they read a gate's output as its enable."""
@@ -1361,6 +1391,7 @@ def build_scan_atpg_view(
     _model_blackboxes_opaque(module, blackbox_instances)
     if nonscan is not None:
         _model_nonscan(module, nonscan)
+    _tie_shared_enable(module, manifest)
     _tie_clocks_read_as_data(module, manifest)
     _branch_flop_outputs(module, pseudo_port_map)
 

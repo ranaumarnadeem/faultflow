@@ -28,6 +28,7 @@ from typing import Any, Mapping, Sequence
 from faultflow.scan.errors import ScanError
 from faultflow.scan.manifest import manifest_clock_net_ids, manifest_clock_off_states
 from faultflow.scan.setup import SetupCycle, setup_from_list
+from faultflow.scan.sharing import shared_scan_inputs
 
 # A pattern's phases, in the order its cycles come.
 PHASES = ("setup", "preamble", "load", "launch", "capture", "unload")
@@ -102,6 +103,9 @@ class Chip:
     # The module's Yosys JSON file, which FaultFlow's own simulator replays the
     # tester program on (scan.chip_replay). None for a chip built by hand.
     json_path: Path | None = None
+    # Scan-in pins that are functional inputs too (faultflow.scan.sharing): a
+    # capture drives the pattern's value on them, not 0.
+    functional_ins: tuple[str, ...] = ()
 
     @property
     def inputs(self) -> list[str]:
@@ -275,6 +279,7 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
         clock_off=clock_off,
         reseed_clock=reseed_clock,
         json_path=json_path,
+        functional_ins=tuple(shared_scan_inputs(manifest)),
     )
 
 
@@ -405,8 +410,12 @@ def _pattern_cycles(
     shift.update(
         {n: int(v) for n, v in pattern.get("shift_pi_values", {}).items() if n in shift}
     )
+    scan_ins = [pin for pin in chip.scan_ins if pin]
+    shift.update(dict.fromkeys(scan_ins, 0))
+    capture.update(
+        dict.fromkeys((p for p in scan_ins if p not in chip.functional_ins), 0)
+    )
     for values in (capture, shift):
-        values.update(dict.fromkeys(filter(None, chip.scan_ins), 0))
         values[chip.scan_enable] = 0
     own: list[Cycle] = _setup_cycles(
         chip,

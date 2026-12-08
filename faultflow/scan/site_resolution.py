@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Collection, Mapping, Sequence
 
 from faultflow.coverage.site_key import SiteProvenance, canonical_site_key
+from faultflow.scan.sharing import pin_bit
 
 
 def build_site_key_index(
@@ -39,6 +41,47 @@ def _compiled_by_stem_yid(rows: list[dict[str, Any]]) -> dict[int, int]:
         for row in rows
         if str(row["kind"]) == "stem"
     }
+
+
+@dataclass(frozen=True)
+class _SharedPath:
+    """The scan path's sites on functional pins (faultflow.scan.sharing)."""
+
+    inputs: frozenset[str] = frozenset()  # shared scan-in pins
+    enable_net: int | None = None  # the core's scan enable, a shared one's gate
+    stems: Mapping[int, str] = field(default_factory=dict)  # net -> exclusion
+    # (consumer, pin) -> exclusion
+    branches: Mapping[tuple[str, str], str] = field(default_factory=dict)
+
+
+def _shared_path(module: Mapping[str, Any], manifest: Mapping[str, Any]) -> _SharedPath:
+    shared = manifest.get("shared")
+    if not isinstance(shared, dict):
+        return _SharedPath()
+    cells = module.get("cells", {})
+    stems: dict[int, str] = {}
+    branches: dict[tuple[str, str], str] = {}
+    inputs = frozenset(str(p) for p in shared.get("scan_inputs", []))
+    for chain in manifest.get("chains", []):
+        if str(chain.get("scan_in")) in inputs:
+            stems[pin_bit(module, str(chain["scan_in"]), "input")] = "scan_chain"
+            branches[(str(chain["cells"][0]), "SDI")] = "scan_chain"
+        mux = shared.get("scan_outputs", {}).get(str(chain.get("scan_out")))
+        for pin, bits in cells.get(mux, {}).get("connections", {}).items():
+            if bits == [chain.get("scan_out_net")]:
+                branches[(str(mux), pin)] = "scan_chain"
+    enable_net = None
+    record = shared.get("scan_enable")
+    if record:
+        stems[pin_bit(module, str(record["pin"]), "input")] = "scan_internal"
+        gate = cells[record["gate"]]
+        directions = gate.get("port_directions", {})
+        for pin, bits in gate.get("connections", {}).items():
+            if directions.get(pin) == "output":
+                enable_net = int(bits[0])
+            else:
+                branches[(str(record["gate"]), pin)] = "scan_internal"
+    return _SharedPath(inputs, enable_net, stems, branches)
 
 
 def build_scan_execution_map(
@@ -122,6 +165,10 @@ def build_scan_execution_map(
     # path still.
     raw_serial = manifest.get("serial")
     serial: dict[str, Any] = raw_serial if isinstance(raw_serial, dict) else {}
+    # Scan on functional pins (faultflow.scan.sharing): a shared pin's own net is
+    # the chain test's, as a scan port's is, but the wires from it into the logic
+    # are graded; only those into the scan path are excluded with it.
+    path = _shared_path(module, manifest)
     scan_chain_yids: set[int] = set()
     for name in [
         str(value)
@@ -129,6 +176,7 @@ def build_scan_execution_map(
             *manifest.get("scan_inputs", []),
             *serial.get("parallel_scan_inputs", []),
         ]
+        if str(value) not in path.inputs
     ]:
         port = module.get("ports", {}).get(name, {})
         scan_chain_yids.update(
@@ -138,6 +186,9 @@ def build_scan_execution_map(
     enables = [str(manifest["scan_enable"])]
     if serial.get("parallel_scan_enable"):
         enables.append(str(serial["parallel_scan_enable"]))
+    if path.enable_net is not None:
+        enables = enables[1:]
+        scan_internal_yids.add(path.enable_net)
     for name in enables:
         port = module.get("ports", {}).get(name, {})
         scan_internal_yids.update(
@@ -151,6 +202,13 @@ def build_scan_execution_map(
         kind = str(row["kind"])
         if yid in clock_yids:
             exclusions[key] = "clock"
+            continue
+        if kind == "stem" and yid in path.stems:
+            exclusions[key] = path.stems[yid]
+            continue
+        consumer = (str(row.get("consumer_instance", "")), str(row.get("input_pin")))
+        if kind == "branch" and consumer in path.branches:
+            exclusions[key] = path.branches[consumer]
             continue
         if yid in scan_chain_yids:
             exclusions[key] = "scan_chain"

@@ -799,8 +799,10 @@ py::dict simulate_scan_pattern_on(
     const std::vector<std::string>& blackbox_instances = {},
     int preamble_cycles = 0,
     const std::map<std::string, bool>& shift_pi_values = {},
-    const std::vector<SetupCyclePy>& setup_cycles = {}) {
+    const std::vector<SetupCyclePy>& setup_cycles = {},
+    const std::vector<std::string>& functional_scan_inputs = {}) {
   scan::ScanPatternRequest request;
+  request.functional_scan_inputs = functional_scan_inputs;
   request.clock_ports = clock_ports;
   request.clock_off_states = clock_off_states;
   request.scan_enable_port = scan_enable_port;
@@ -854,8 +856,10 @@ py::dict simulate_scan_protocol_faults_py(
     const std::map<int, std::vector<bool>>& unload_mask = {},
     int preamble_cycles = 0,
     const std::map<std::string, bool>& shift_pi_values = {},
-    const std::vector<SetupCyclePy>& setup_cycles = {}) {
+    const std::vector<SetupCyclePy>& setup_cycles = {},
+    const std::vector<std::string>& functional_scan_inputs = {}) {
   scan::ScanProtocolFaultRequest request;
+  request.pattern.functional_scan_inputs = functional_scan_inputs;
   request.capture_diffs = capture_diffs;
   request.unload_mask = unload_mask;
   request.pattern.clock_ports = clock_ports;
@@ -1389,7 +1393,8 @@ PYBIND11_MODULE(_faultflow_core, m) {
           py::arg("blackbox_instances") = std::vector<std::string>{},
           py::arg("preamble_cycles") = 0,
           py::arg("shift_pi_values") = std::map<std::string, bool>{},
-          py::arg("setup_cycles") = std::vector<faultflow::SetupCyclePy>{});
+          py::arg("setup_cycles") = std::vector<faultflow::SetupCyclePy>{},
+          py::arg("functional_scan_inputs") = std::vector<std::string>{});
   }
   m.def("simulate_scan_protocol_faults",
         &faultflow::simulate_scan_protocol_faults_py,
@@ -1409,7 +1414,8 @@ PYBIND11_MODULE(_faultflow_core, m) {
         py::arg("unload_mask") = std::map<int, std::vector<bool>>{},
         py::arg("preamble_cycles") = 0,
         py::arg("shift_pi_values") = std::map<std::string, bool>{},
-        py::arg("setup_cycles") = std::vector<faultflow::SetupCyclePy>{});
+        py::arg("setup_cycles") = std::vector<faultflow::SetupCyclePy>{},
+        py::arg("functional_scan_inputs") = std::vector<std::string>{});
   m.def("simulate_sequence_faults", &faultflow::simulate_sequence_faults_py,
         py::arg("json_path"), py::arg("cell_map_path"), py::arg("input_order"),
         py::arg("cycles"), py::arg("sample"), py::arg("observe_outputs"),

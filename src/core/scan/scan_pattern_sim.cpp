@@ -233,7 +233,11 @@ TestVector build_scan_pattern_vector(const ParsedGraph& parsed,
     for (size_t i = 0; i < request.clock_ports.size(); ++i)
       values[request.clock_ports[i]] = clock_off(request, i);
     for (const auto& scan_in : request.scan_input_ports) {
-      values[scan_in] = false;
+      if (std::find(request.functional_scan_inputs.begin(),
+                    request.functional_scan_inputs.end(),
+                    scan_in) == request.functional_scan_inputs.end()) {
+        values[scan_in] = false;
+      }
     }
     if (request.loc_two_capture && request.los_two_capture) {
       throw std::runtime_error(
