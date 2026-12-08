@@ -21,21 +21,42 @@ import dataclasses
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Mapping
 
 from faultflow.config import FaultflowConfig
-from faultflow.control_trace import Netlist
+from faultflow.control_trace import Netlist, port_bits
 from faultflow.pdk.synth import SynthLibrary
+from faultflow.project import tap_access
 from faultflow.project.assemble import assemble_soc
 from faultflow.project.chip import chip_manifest
+from faultflow.project.channel_network import (
+    CI_PORT,
+    CO_PORT,
+    BlockChannels,
+    ChannelNetwork,
+    bit_names,
+    build_dft_chip,
+    check_network,
+    punch_ports,
+)
+from faultflow.project.composed_block import (
+    NormalisedBlock,
+    check_composed_block,
+    is_composed,
+    normalise_block,
+)
 from faultflow.project.manifest import BlockSpec, ProjectError, SocProject
 from faultflow.project.soc_wrapper import soc_wrapper
 from faultflow.retarget import retarget_patterns
 from faultflow.scan.cell_map import resolve_scan_cell_map
+from faultflow.scan.checks import compressed_block_bridges, compressed_block_cells
+from faultflow.scan.clocks import resolve_declared_clocks
+from faultflow.scan.errors import ScanError
+from faultflow.scan.nonscan import NONSCAN_REASON
 from faultflow.scan.reports import hash_file
 from faultflow.scan.techmap import scan_techmap_config, write_scan_techmap
 from faultflow.scan.yosys import run_scan_techmap
-from faultflow.wrap.record import mode_holds, serial_nets
+from faultflow.wrap.record import mode_holds, serial_nets, wrapper_clock
 
 # Where each block's INTEST patterns are exported, in its scope's output directory:
 # what retargeting onto the SoC reads.
@@ -65,9 +86,9 @@ def project_output(project: SocProject) -> Path:
     return (project.root / "output" / project.name).resolve()
 
 
-def soc_scope(project: SocProject, base: FaultflowConfig, out: Path) -> FaultflowConfig:
-    """The SoC's scope under `out`: its tests hold the inputs ``soc.hold`` names,
-    beside the base config's ``[scan] hold``."""
+def _static_holds(project: SocProject, base: FaultflowConfig) -> dict[str, int]:
+    """The inputs soc.hold and the base config's ``[scan] hold`` hold in every test
+    of the SoC."""
     hold = dict(base.scan.hold)
     for port, value in project.soc.hold:
         if hold.setdefault(port, value) != value:
@@ -75,22 +96,395 @@ def soc_scope(project: SocProject, base: FaultflowConfig, out: Path) -> Faultflo
                 f"soc.hold holds {port} at {value}, the base config's [scan] hold "
                 f"at {hold[port]}"
             )
+    return hold
+
+
+def soc_scope(project: SocProject, base: FaultflowConfig, out: Path) -> FaultflowConfig:
+    """The SoC's scope under `out`: its tests hold the inputs ``soc.hold`` names,
+    beside the base config's ``[scan] hold``. With ``soc.test_access`` the inputs
+    behind the TAP are no longer the chip's, so no hold names them; the TAP's own
+    holds are added, and its cells run non-scan (faultflow.project.tap_access)."""
+    hold = _static_holds(project, base)
+    nonscan = base.scan.nonscan_cells
+    access = project.soc.test_access
+    if access is not None:
+        for port in access.controls:
+            hold.pop(port, None)
+        for port, value in tap_access.scan_holds(access):
+            if hold.setdefault(port, value) != value:
+                raise ProjectError(
+                    f"{port} is held at {hold[port]}; the TAP of soc.test_access "
+                    f"needs it at {value}"
+                )
+        nonscan = (*nonscan, tap_access.NONSCAN_GLOB)
     cfg = dataclasses.replace(
         base,
         top=project.soc.top,
         output_root=out / "soc",
         test_mode="functional",
-        scan=dataclasses.replace(base.scan, hold=tuple(hold.items())),
+        scan=dataclasses.replace(
+            base.scan, hold=tuple(hold.items()), nonscan_cells=nonscan
+        ),
     )
     return dataclasses.replace(cfg, netlist=cfg.scan_json_path)
 
 
 def block_scope(base: FaultflowConfig, out: Path, block: BlockSpec) -> FaultflowConfig:
-    """`block`'s INTEST scope under `out`."""
+    """`block`'s INTEST scope under `out`. A block scanned with compression or
+    compaction runs its INTEST with them, as its own flow does: the decompressor and
+    compactor its scan manifest records, not the base config's."""
     cfg = dataclasses.replace(
         base, top=block.top, output_root=out / block.name, test_mode="intest"
     )
+    manifest = _load(block.scan_manifest)
+    compression = manifest.get("compression")
+    compaction = manifest.get("compaction")
+    on = isinstance(compression, dict) and bool(compression.get("enabled"))
+    chips = isinstance(compaction, dict) and bool(compaction.get("enabled"))
+    if on and isinstance(compression, dict):
+        cfg = dataclasses.replace(
+            cfg,
+            compression=dataclasses.replace(
+                cfg.compression,
+                enabled=True,
+                channels=int(compression["num_channels"]),
+                ring_width=int(compression["ring_width"]),
+                warmup=int(compression["warmup"]),
+                clock=str(compression["clock_port"]),
+                scan_enable=str(compression["scan_enable_port"]),
+                channel_port=str(compression.get("channel_port", "tdi")),
+            ),
+        )
+    if chips and isinstance(compaction, dict):
+        cfg = dataclasses.replace(
+            cfg,
+            compaction=dataclasses.replace(
+                cfg.compaction,
+                enabled=True,
+                channels=int(compaction["num_outputs"]),
+                channel_port=str(compaction.get("channel_port", "tdo")),
+            ),
+        )
+    # The base config's [compression] and [compaction] are the SoC's (its own
+    # decompressor over its wrapper chains): a block scanned without them runs without.
+    if not on and cfg.compression.enabled:
+        cfg = dataclasses.replace(
+            cfg, compression=dataclasses.replace(cfg.compression, enabled=False)
+        )
+    if not chips and cfg.compaction.enabled:
+        cfg = dataclasses.replace(
+            cfg, compaction=dataclasses.replace(cfg.compaction, enabled=False)
+        )
     return dataclasses.replace(cfg, netlist=cfg.scan_json_path)
+
+
+def _soc_test_mode(
+    netlist: Netlist,
+    module: dict[str, Any],
+    blocks: dict[str, tuple[str, dict[str, Any]]],
+    remaps: dict[str, dict[int, int | str]],
+    block_jsons: dict[str, Path],
+) -> str | None:
+    """The SoC input driving the test-mode inputs of the blocks that have one
+    (their scan manifests' ``test_mode_port``), through buffers; None when no
+    block has one. ProjectError when a block's isn't driven so, or two SoC
+    inputs drive them."""
+    inputs = {net: name for name, net in port_bits(module, "input")}
+    found: dict[str, str] = {}  # SoC input -> the first block it drives
+    for instance, (name, manifest) in blocks.items():
+        port = manifest.get("test_mode_port")
+        if not port:
+            continue
+        block = _load(block_jsons[instance])["modules"][str(manifest["top"])]
+        bits = block.get("ports", {}).get(str(port), {}).get("bits") or [None]
+        net = remaps.get(instance, {}).get(bits[0], bits[0])
+        through = netlist.through(net, {}, {})
+        if through.inverted or through.source not in inputs:
+            raise ProjectError(
+                f"block {name}'s test-mode input {port} isn't driven from a SoC "
+                "input through buffers: drive it from one, which the SoC's scan "
+                "test holds at 1 (its falling-edge flops capture on the rising "
+                "edge there)"
+            )
+        found.setdefault(inputs[through.source], name)
+    if len(found) > 1:
+        raise ProjectError(
+            "the blocks' test-mode inputs come from SoC inputs "
+            f"{', '.join(sorted(found))}: drive them from one"
+        )
+    return next(iter(found), None)
+
+
+def _pins(
+    ports: Mapping[str, Any],
+    names: Iterable[str],
+    remap: Mapping[int, int | str],
+    soc_pins: Mapping[int, str],
+    trace: Netlist,
+    *,
+    drives: bool,
+) -> list[str]:
+    """The SoC pin of each bit of the block ports `names` (a bus's bits in order, one
+    port after another), through buffers: an input pin driving it (`drives`), or an
+    output pin it drives; "" for a bit no pin is. Pins by their bit names."""
+    found: list[str] = []
+    for name in names:
+        for bit in ports[name]["bits"]:
+            net = remap.get(bit) if isinstance(bit, int) else None
+            pin = ""
+            if isinstance(net, int):
+                if drives:
+                    through = trace.through(net, {}, {})
+                    if not through.inverted and through.source in soc_pins:
+                        pin = soc_pins[int(through.source)]
+                else:
+                    for out_net, out_name in soc_pins.items():
+                        reached = trace.through(out_net, {}, {})
+                        if not reached.inverted and reached.source == net:
+                            pin = out_name
+                            break
+            found.append(pin)
+    return found
+
+
+def _compressed_records(
+    blocks: dict[str, tuple[str, dict[str, Any]]],
+    normalised: dict[str, NormalisedBlock],
+    remaps: dict[str, dict[int, int | str]],
+    module: dict[str, Any],
+    trace: Netlist,
+) -> list[dict[str, Any]]:
+    """The SoC manifest's record of each compressed block: its instance and name, the
+    scan cells of its own chains (the SoC's names), and its EXTEST bridges -- each
+    plain head port's net -> its wrapper chain head's, as the SoC numbers them -- and
+    how a tester reaches it, whichever block INTEST pattern it applies: the SoC pin
+    of each channel bit in and out, of the clock, and, without a compactor, of each
+    chain's scan output ("" for none)."""
+    records: list[dict[str, Any]] = []
+    in_pins = {net: name for name, net in port_bits(module, "input")}
+    out_pins = {net: name for name, net in port_bits(module, "output")}
+    for instance, (name, manifest) in blocks.items():
+        if instance not in normalised:
+            continue
+        remap = remaps[instance]
+        ports = normalised[instance].data["modules"][str(manifest["top"])]["ports"]
+        bridges = {
+            int(remap[plain]): int(remap[head])
+            for plain, head in normalised[instance].bridges.items()
+            if isinstance(remap.get(plain), int) and isinstance(remap.get(head), int)
+        }
+        compression = manifest.get("compression")
+        compaction = manifest.get("compaction")
+        chains = sorted(manifest["chains"], key=lambda c: int(c["index"]))
+        record: dict[str, Any] = {
+            "instance": instance,
+            "name": name,
+            "core_cells": [
+                f"{instance}__{cell}"
+                for chain in chains
+                if chain.get("kind") == "core"
+                for cell in chain["cells"]
+            ],
+            "bridges": {str(plain): head for plain, head in bridges.items()},
+            "chain_lengths": {str(c["index"]): int(c["length"]) for c in chains},
+            "max_chain_length": int(manifest["max_chain_length"]),
+        }
+        if isinstance(compression, dict) and compression.get("enabled"):
+            channel = str(compression.get("channel_port", "tdi"))
+            clock = str(compression["clock_port"])
+            record.update(
+                {
+                    "warmup": int(compression["warmup"]),
+                    "channel_ins": _pins(
+                        ports, [channel], remap, in_pins, trace, drives=True
+                    ),
+                    "clock_pin": _pins(
+                        ports, [clock], remap, in_pins, trace, drives=True
+                    )[0],
+                }
+            )
+        if isinstance(compaction, dict) and compaction.get("enabled"):
+            channel = str(compaction.get("channel_port", "tdo"))
+            record["channel_outs"] = _pins(
+                ports, [channel], remap, out_pins, trace, drives=False
+            )
+            record["fanout"] = [[int(c) for c in row] for row in compaction["fanout"]]
+        else:
+            record["scan_outs"] = [
+                _pins(
+                    ports, [str(c["scan_out"])], remap, out_pins, trace, drives=False
+                )[0]
+                for c in chains
+            ]
+        records.append(record)
+    return records
+
+
+def _build_dft(
+    project: SocProject,
+    base: FaultflowConfig,
+    cfg: FaultflowConfig,
+    composed: Path,
+    manifest: dict[str, Any],
+    blocks: dict[str, tuple[str, dict[str, Any]]],
+    normalised: dict[str, NormalisedBlock],
+    remaps: dict[str, dict[int, int | str]],
+    techmap: Path,
+) -> dict[str, Any]:
+    """The chip a tester connects to when the project has ``soc.dft``: the SoC wrapped
+    in the network FaultFlow generates from the pin budget
+    (faultflow.project.channel_network). The glue left every compressed block's channel
+    ports unconnected; they are punched to ports of a copy of the SoC (the graded SoC
+    is untouched), which ``<soc>_dft`` wraps. Each compressed block's record in the
+    SoC manifest then names the ``dft_ci``/``dft_co`` pins and the ``dft_sel`` value
+    that reach it. Returns the manifest's ``dft`` entry."""
+    spec = project.soc.dft
+    assert spec is not None
+    records = manifest.get("compressed_blocks", [])
+    if not records:
+        raise ProjectError("soc.dft needs blocks with scan compression")
+    work = cfg.workspace_dir / "dft"
+    work.mkdir(parents=True, exist_ok=True)
+    soc_json = _load(composed)
+    channels: list[BlockChannels] = []
+    punched: dict[str, tuple[str, list[int | str]]] = {}
+    channel_nets: dict[str, list[int]] = {}
+    for record in records:
+        instance = str(record["instance"])
+        block_manifest = blocks[instance][1]
+        remap = remaps[instance]
+        block_ports = normalised[instance].data["modules"][str(block_manifest["top"])][
+            "ports"
+        ]
+        compression = block_manifest["compression"]
+        compaction = block_manifest.get("compaction")
+        pairs: list[tuple[str, str, str]] = [
+            ("in", str(compression.get("channel_port", "tdi")), "input")
+        ]
+        if isinstance(compaction, dict) and compaction.get("enabled"):
+            pairs.append(("out", str(compaction.get("channel_port", "tdo")), "output"))
+        ports: dict[str, tuple[str, int]] = {}
+        for kind, name, direction in pairs:
+            bits = [remap[b] for b in block_ports[name]["bits"]]
+            port = f"{instance}__{name}"
+            punched[port] = (direction, bits)
+            channel_nets[port] = [int(b) for b in bits if isinstance(b, int)]
+            ports[kind] = (port, len(bits))
+        channels.append(
+            BlockChannels(
+                instance,
+                ports["in"][0],
+                ports["in"][1],
+                ports["out"][0] if "out" in ports else None,
+                ports["out"][1] if "out" in ports else 0,
+            )
+        )
+    network = ChannelNetwork(spec.channels_in, spec.channels_out, tuple(channels))
+    soc_with_ports = work / f"{project.soc.top}_ports.json"
+    punch_ports(soc_json, project.soc.top, punched)
+    soc_with_ports.write_text(json.dumps(soc_json, indent=2), encoding="utf-8")
+    dft_json = work / f"{project.soc.top}_dft.json"
+    _, remap_to_dft = build_dft_chip(
+        soc_with_ports,
+        project.soc.top,
+        network,
+        SynthLibrary.from_config(base),
+        dft_json,
+        work / "assemble",
+    )
+    dft_top = f"{project.soc.top}_dft"
+    dft_module = _load(dft_json)["modules"][dft_top]
+    errors = check_network(
+        dft_module,
+        _load(resolve_scan_cell_map(cfg)),
+        network,
+        remap_to_dft,
+        channel_nets,
+    )
+    if errors:
+        raise ProjectError(
+            "the generated channel network is wrong: " + "; ".join(errors)
+        )
+    verilog = run_scan_techmap(
+        generic_json=dft_json,
+        techmap_verilog=techmap,
+        output_verilog=work / f"{dft_top}.v",
+        top=dft_top,
+        log_path=cfg.logs_dir / "yosys_dft.log",
+        script_path=cfg.generated_scripts_dir / "yosys_dft.ys",
+    )
+    # How a tester reaches each block through the network.
+    for record, block in zip(records, channels):
+        record["channel_ins"] = bit_names(CI_PORT, spec.channels_in)[: block.ci_width]
+        if block.co_port:
+            record["channel_outs"] = bit_names(CO_PORT, spec.channels_out)[
+                : block.co_width
+            ]
+        value = network.select_value(block.instance)
+        record["select"] = {
+            "pins": network.select_pins(),
+            "value": value,
+        }
+        record["chip"] = "dft"
+    return {
+        "top": dft_top,
+        "json": str(dft_json),
+        "sky130_verilog": str(verilog),
+        "channels_in": spec.channels_in,
+        "channels_out": spec.channels_out,
+        "select_pins": network.select_pins(),
+        "blocks": [b.instance for b in channels],
+    }
+
+
+def _add_test_access(
+    project: SocProject,
+    base: FaultflowConfig,
+    cfg: FaultflowConfig,
+    data: dict[str, Any],
+    module: dict[str, Any],
+    manifest: dict[str, Any],
+) -> None:
+    """Put soc.test_access's TAP into the composed SoC (`module`, in place) and
+    record in the SoC's wrapper how each mode is set: the controls' values leave
+    the mode holds for the setup program that loads them."""
+    access = project.soc.test_access
+    assert access is not None
+    wrapper = manifest["wrapper"]
+    values = tap_access.control_values(
+        access, wrapper["holds"], _static_holds(project, base)
+    )
+    work = cfg.workspace_dir / "test_access"
+    tap, jtag = tap_access.build_tap(
+        access, project.soc.top, SynthLibrary.from_config(base), work
+    )
+    nets = tap_access.splice_tap(module, tap, access)
+    netlist = Netlist(module, _load(resolve_scan_cell_map(cfg)))
+    for name, cell in module["cells"].items():
+        if name.startswith(f"{tap_access.PREFIX}__"):
+            entry = netlist.entry(name)
+            directions = cell.setdefault("port_directions", {})
+            for pin in cell.get("connections", {}):
+                directions.setdefault(pin, netlist.direction(name, pin, entry))
+    # The TAP's flops stay out of scan, as ff.py scan records a block's non-scan
+    # flops; the setup program fills the TDRs (faultflow.scan.nonscan).
+    manifest["ineligible_ffs"] = list(manifest.get("ineligible_ffs", [])) + [
+        {
+            "instance": name,
+            "cell_type": str(cell["type"]),
+            "reason": NONSCAN_REASON,
+        }
+        for name, cell in module["cells"].items()
+        if name.startswith(f"{tap_access.PREFIX}__")
+        and (netlist.entry(name) or {}).get("node_type") == "FF"
+    ]
+    wrapper["holds"] = {
+        mode: {p: v for p, v in held.items() if p not in access.controls}
+        for mode, held in wrapper["holds"].items()
+    }
+    wrapper["access"] = tap_access.access_record(
+        access, jtag, values, nets, project.soc.top, work
+    )
 
 
 def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild:
@@ -98,12 +492,31 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
     the scan manifest (chains, wrappers) and the sky130 Verilog."""
     if base.liberty is None:
         raise ProjectError("the SoC glue needs [design] liberty to synthesize")
+    scan = base.scan
+    if scan.share_scan_in or scan.share_scan_out or scan.share_scan_enable:
+        raise ProjectError(
+            "[scan] pin sharing (share_scan_in, share_scan_out, share_scan_enable) "
+            "isn't supported in a SoC project"
+        )
     cfg = soc_scope(project, base, out)
     cfg.ensure_workspace()
+    access = project.soc.test_access
+    if access is not None:
+        if project.soc.dft is not None:
+            raise ProjectError(
+                "soc.test_access with soc.dft isn't supported yet: the network's "
+                "select stays on pins"
+            )
+        if cfg.compression.enabled or cfg.compaction.enabled:
+            raise ProjectError(
+                "soc.test_access with the SoC's own compression or compaction isn't "
+                "supported yet"
+            )
     blocks: dict[str, tuple[str, dict[str, Any]]] = {}
     paths: dict[str, Path] = {}
     modules: dict[str, str] = {}
     names: dict[str, str] = {}
+    normalised: dict[str, NormalisedBlock] = {}
     for block in project.blocks:
         manifest = _load(block.scan_manifest)
         if not isinstance(manifest.get("wrapper"), dict):
@@ -111,11 +524,25 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
                 f"block {block.name}'s scan manifest records no wrapper: scan it "
                 "with [wrap] enabled"
             )
-        for key in ("compression", "compaction"):
-            if isinstance(manifest.get(key), dict) and manifest[key].get("enabled"):
-                raise ProjectError(f"block {block.name} has scan {key}")
         blocks[block.soc_instance] = (block.name, manifest)
         paths[block.soc_instance] = block.generic_json
+        if is_composed(manifest):
+            # The glue instantiates the block as scan-compress and scan-compact left
+            # it; its composed chip is spliced in the core's own coordinates.
+            check_composed_block(block.name, manifest)
+            try:
+                normalised[block.soc_instance] = normalise_block(manifest, block.top)
+            except KeyError as exc:
+                raise ProjectError(
+                    f"block {block.name}'s composed chip: no {exc}"
+                ) from exc
+            composed_path = cfg.workspace_dir / "composed_blocks" / f"{block.name}.json"
+            composed_path.parent.mkdir(parents=True, exist_ok=True)
+            composed_path.write_text(
+                json.dumps(normalised[block.soc_instance].data, indent=2),
+                encoding="utf-8",
+            )
+            paths[block.soc_instance] = composed_path
         modules[block.soc_instance] = block.top
         names[block.soc_instance] = block.name
     remaps: dict[str, dict[int, int | str]] = {}
@@ -135,6 +562,13 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
     data = _load(composed)
     module = data["modules"][project.soc.top]
     cell_map = _load(resolve_scan_cell_map(cfg))
+    if access is not None:
+        if any(str(m["wrapper"].get("control")) == "wsp" for _, m in blocks.values()):
+            raise ProjectError(
+                "soc.test_access with wrappers an IEEE 1500 WSP controls isn't "
+                "supported yet: their modes are set through WSI"
+            )
+        tap_access.check_soc(access, module)
     # Every pin's direction on the cell, as the cell map gives the glue's: what
     # drives what, wherever the composed netlist is read.
     trace = Netlist(module, cell_map)
@@ -156,6 +590,25 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
         for instance, (_, block_manifest) in blocks.items()
         for net, value in serial_nets(block_manifest["wrapper"]).items()
     }
+    # The blocks' test-mode inputs (scan.stitch._TestModeClocks): one SoC input
+    # drives them, held at 1 in the SoC's scan test, where the flops they turn
+    # capture on the rising edge -- the scan cells' clocks are traced so.
+    test_mode = _soc_test_mode(trace, module, blocks, remaps, paths)
+    if access is not None and test_mode in access.controls:
+        raise ProjectError(
+            f"soc.test_access: {test_mode} drives the blocks' test-mode inputs; it "
+            "stays a pin for now"
+        )
+    # The chains are traced with every static value, those behind the TAP too.
+    holds = {**_static_holds(project, base), **dict(cfg.scan.hold)}
+    if test_mode is not None and holds.setdefault(test_mode, 1) != 1:
+        raise ProjectError(
+            f"[scan] hold holds {test_mode} at 0: it drives the blocks' test-mode "
+            "inputs, which the SoC's scan test holds at 1"
+        )
+    # A compressed block's own chains are behind its decompressor, and its wrapper
+    # chains load through plain head ports the EXTEST pin opens (composed_block).
+    compressed = _compressed_records(blocks, normalised, remaps, module, trace)
     manifest = chip_manifest(
         module,
         project.soc.top,
@@ -163,8 +616,14 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
         composed,
         original_types=original,
         known=known,
-        holds=dict(cfg.scan.hold),
+        holds=holds,
+        bridges=compressed_block_bridges({"compressed_blocks": compressed}),
+        exempt=compressed_block_cells({"compressed_blocks": compressed}),
     )
+    if compressed:
+        manifest["compressed_blocks"] = compressed
+    if test_mode is not None:
+        manifest["test_mode_port"] = test_mode
     manifest["ineligible_ffs"] = [
         {**item, "instance": f"{instance}__{item['instance']}"}
         for instance, (_, block_manifest) in blocks.items()
@@ -178,6 +637,24 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
         remaps,
         manifest["chains"],
     )
+    # [clocks] checked against the SoC's scan clocks (its shared WRCK FaultFlow's
+    # own), and their off levels recorded as ff.py scan records them (runner.scan).
+    wrck = wrapper_clock(manifest)
+    try:
+        off_states = resolve_declared_clocks(
+            [str(port) for port in manifest["clock_ports"]],
+            [name for name, _ in port_bits(module, "input")],
+            cfg.clocks,
+            cfg.clock_groups,
+            implicit=[wrck] if wrck else (),
+        )
+    except ScanError as exc:
+        raise ProjectError(f"SoC {project.soc.top}: {exc}") from exc
+    if cfg.clocks:
+        manifest["clock_off_states"] = list(off_states)
+    if access is not None:
+        _add_test_access(project, base, cfg, data, module, manifest)
+        composed.write_text(json.dumps(data, indent=2), encoding="utf-8")
     techmap = write_scan_techmap(
         cfg.generated_scripts_dir / "faultflow_scanff_map.v",
         scan_techmap_config(resolve_scan_cell_map(cfg)),
@@ -190,6 +667,10 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
         log_path=cfg.logs_dir / "yosys_scan.log",
         script_path=cfg.generated_scripts_dir / "yosys_scan.ys",
     )
+    if project.soc.dft is not None:
+        manifest["dft"] = _build_dft(
+            project, base, cfg, composed, manifest, blocks, normalised, remaps, techmap
+        )
     manifest.update(
         {
             "techmap_verilog": str(techmap),
@@ -251,11 +732,17 @@ def run_soc_project(
     target_coverage: float | None = None,
     clean: bool = False,
     soc_patterns: Path | None = None,
+    compress: Callable[[FaultflowConfig], Any] | None = None,
+    compact: Callable[[FaultflowConfig], Any] | None = None,
 ) -> SocScopes:
     """Build the SoC, scan-check it, then run each block's INTEST, each in its own
     workspace under `out`, its patterns exported there (INTEST_PATTERNS) for
     :func:`retarget_block`, and the SoC's EXTEST, its patterns exported to
-    `soc_patterns` when given. `run_atpg` and `check_scan` are the FlowService's."""
+    `soc_patterns` when given. `run_atpg` and `check_scan` are the FlowService's, and
+    `compress` and `compact` -- its scan-compress and scan-compact -- serve the SoC's
+    own decompressor and compactor, which the base config's ``[compression]`` and
+    ``[compaction]`` give the SoC's wrapper chains (the blocks' are their manifests').
+    """
     if base.scan.test_setup is not None:
         raise ProjectError(
             "[scan] test_setup applies to one chip's scan test; a project's blocks "
@@ -263,6 +750,16 @@ def run_soc_project(
         )
     build = build_soc(project, base, out)
     check_scan(build.cfg)
+    if build.cfg.compression.enabled or build.cfg.compaction.enabled:
+        if project.soc.dft is not None:
+            raise ProjectError(
+                "the SoC's own scan compression and soc.dft's generated network "
+                "don't go together yet: both want the SoC's channel pins"
+            )
+        if build.cfg.compression.enabled and compress is not None:
+            compress(build.cfg)
+        if build.cfg.compaction.enabled and compact is not None:
+            compact(build.cfg)
     options: dict[str, Any] = {
         "scan": True,
         "clean": clean,
@@ -316,16 +813,61 @@ def block_sites(scopes: SocScopes) -> dict[str, Any]:
             for bit in port["bits"]
             if isinstance(bit, int)
         )
-        name = scopes.build.blocks[instance][0]
-        sites[instance] = BlockSites(name, rows, inputs, scopes.build.remaps[instance])
+        name, manifest = scopes.build.blocks[instance]
+        # A compressed block's chains' scan inputs are its decompressor's outputs.
+        compression = manifest.get("compression")
+        driven = (
+            {str(p) for p in compression.get("scan_in_ports", [])}
+            if isinstance(compression, dict) and compression.get("enabled")
+            else set()
+        )
+        shell = frozenset(
+            int(bit)
+            for port, entry in module["ports"].items()
+            if port in driven
+            for bit in entry["bits"]
+            if isinstance(bit, int)
+        )
+        remap = scopes.build.remaps[instance]
+        scanned = _net_ids(module)
+        shell_nets = (
+            frozenset(net for net in remap if net not in scanned)
+            if driven or isinstance(manifest.get("compaction"), dict)
+            else frozenset()
+        )
+        sites[instance] = BlockSites(name, rows, inputs, remap, shell, shell_nets)
     return sites
+
+
+def _net_ids(module: dict[str, Any]) -> set[int]:
+    """Every net number a module's ports, netnames and cells use."""
+    lists = [port.get("bits") for port in module.get("ports", {}).values()]
+    lists += [net.get("bits") for net in module.get("netnames", {}).values()]
+    lists += [
+        bits
+        for cell in module.get("cells", {}).values()
+        for bits in cell.get("connections", {}).values()
+    ]
+    return {
+        b
+        for bits in lists
+        if isinstance(bits, list)
+        for b in bits
+        if isinstance(b, int)
+    }
 
 
 def soc_chip_coverage(project: SocProject, scopes: SocScopes) -> Any:
     """The chip number over the project's scopes (faultflow.project.soc_aggregate),
     each SoC fault site traced to the block faults it stands for
     (faultflow.project.identity)."""
-    from faultflow.project.identity import merged_inputs, soc_identities, stem_key
+    from faultflow.project.identity import (
+        is_shell_scope,
+        merged_inputs,
+        shell_scope,
+        soc_identities,
+        stem_key,
+    )
     from faultflow.project.soc_aggregate import Scope, aggregate_soc
 
     core = _core()
@@ -357,7 +899,19 @@ def soc_chip_coverage(project: SocProject, scopes: SocScopes) -> Any:
             return [(name, key)]
 
         scope_list.append(Scope(site.name, cfg.db_path, "scan", own))
-    identities = soc_identities(soc_rows, sites, stubs=stubs)
+    # A compressed block's shell cells are in the graybox's glue: their faults are
+    # the shell's -- accounted for, not the chip's logic (the shell's own accounting
+    # is stage S). So are the constants' stems: the view ties the cores' outputs, the
+    # shell's among them, to 0.
+    shell_blocks = [site.name for site in sites.values() if site.shell_nets]
+    const_scope = shell_scope(shell_blocks[0]) if shell_blocks else ""
+    identities = soc_identities(soc_rows, sites, stubs=stubs, const_scope=const_scope)
+    shell_identities = {
+        identity
+        for found in identities.values()
+        for identity in found
+        if is_shell_scope(identity[0])
+    }
     scope_list.append(
         Scope(
             "soc",
@@ -368,7 +922,7 @@ def soc_chip_coverage(project: SocProject, scopes: SocScopes) -> Any:
     )
     # A block input port's stem the SoC splits into branches, and a block bit the
     # glue ties to a constant: no fault of the chip.
-    accounted = [*tied, *merged_inputs(sites, identities, soc_rows)]
+    accounted = [*tied, *merged_inputs(sites, identities, soc_rows), *shell_identities]
     return aggregate_soc(project.name, scope_list, tied=accounted)
 
 
@@ -405,6 +959,42 @@ def retarget_block(
         cell_map=_load(resolve_scan_cell_map(soc)),
         holds=holds,
     )
+    if any(
+        record.get("instance") == block.soc_instance
+        for record in soc_manifest.get("compressed_blocks", [])
+    ):
+        _replay_gate(soc, soc_manifest, retargeted, name)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(retargeted, indent=2) + "\n", encoding="utf-8")
     return len(retargeted)
+
+
+def _replay_gate(
+    soc: FaultflowConfig,
+    soc_manifest: dict[str, Any],
+    patterns: list[dict[str, Any]],
+    name: str,
+) -> None:
+    """A compressed block's retargeted patterns must replay on the SoC chip itself --
+    its decompressor, compactor and glue as built, FaultFlow's simulator driving the
+    SoC's pins with the tester program the patterns make (faultflow.scan.
+    chip_replay) -- alone and each load unloading the one before, every compared
+    output what the pattern says. Nothing else checks the channel words and the
+    compacted unload on the SoC: the blocks' own grades are in core coordinates."""
+    from faultflow.scan.chip_replay import replay_patterns
+
+    for overlap in (False, True):
+        problems = replay_patterns(
+            _core(),
+            soc_manifest,
+            patterns,
+            resolve_scan_cell_map(soc),
+            unsupported=soc.simulation.unsupported_cells,
+            overlap=overlap,
+        )
+        if problems:
+            raise ProjectError(
+                f"block {name}'s retargeted patterns don't replay on the SoC "
+                f"({'overlapped' if overlap else 'each alone'}): {problems[0]}"
+                + (f" (and {len(problems) - 1} more)" if len(problems) > 1 else "")
+            )

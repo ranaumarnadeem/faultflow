@@ -480,14 +480,15 @@ py::dict solve_scan_los_transition_fault_atpg(
     bool cone_restrict = true, int64_t net_index_override = -1,
     int seed_width = 0, const atpg::SeedRows& seeded_inputs = {},
     const atpg::SeedRows& seeded_heads = {},
-    const atpg::SeedDefs& seed_defs = {}) {
+    const atpg::SeedDefs& seed_defs = {},
+    const std::map<std::string, int64_t>& select_nets = {}) {
   const atpg::SolveTransitionResult result =
       atpg::solve_scan_los_transition_fault_for_db(
           json_path, cell_map_path, db_path, fault_id, couple_ports,
           head_ppi_ports, blocked_patterns, conflict_limit, sat_timeout_seconds,
           unsupported_policy, blackbox_instances, cone_restrict,
           net_index_override, seed_width, seeded_inputs, seeded_heads,
-          seed_defs);
+          seed_defs, select_nets);
   py::dict out;
   out["result"] = result.result;
   out["launch"] = result.launch;
@@ -782,7 +783,10 @@ std::vector<scan::SetupCycle> setup_cycles_of(
   return out;
 }
 
-py::dict simulate_scan_pattern_py(
+// simulate_scan_pattern / simulate_scan_pattern_bit_parallel: one protocol,
+// replayed fault-free on the scalar oracle or on the bit-parallel engine.
+template <bool kBitParallel>
+py::dict simulate_scan_pattern_on(
     const std::string& json_path, const std::string& cell_map_path,
     const std::vector<std::string>& clock_ports,
     const std::vector<bool>& clock_off_states,
@@ -800,8 +804,10 @@ py::dict simulate_scan_pattern_py(
     const std::vector<std::string>& blackbox_instances = {},
     int preamble_cycles = 0,
     const std::map<std::string, bool>& shift_pi_values = {},
-    const std::vector<SetupCyclePy>& setup_cycles = {}) {
+    const std::vector<SetupCyclePy>& setup_cycles = {},
+    const std::vector<std::string>& functional_scan_inputs = {}) {
   scan::ScanPatternRequest request;
+  request.functional_scan_inputs = functional_scan_inputs;
   request.clock_ports = clock_ports;
   request.clock_off_states = clock_off_states;
   request.scan_enable_port = scan_enable_port;
@@ -818,8 +824,13 @@ py::dict simulate_scan_pattern_py(
   request.preamble_cycles = preamble_cycles;
   request.setup_cycles = setup_cycles_of(setup_cycles);
   request.shift_pi_values = shift_pi_values;
-  const scan::ScanPatternResult result = scan::simulate_scan_pattern(
-      json_path, cell_map_path, request, unsupported_policy, blackbox_instances);
+  const scan::ScanPatternResult result =
+      kBitParallel ? scan::simulate_scan_pattern_bit_parallel(
+                         json_path, cell_map_path, request, unsupported_policy,
+                         blackbox_instances)
+                   : scan::simulate_scan_pattern(json_path, cell_map_path, request,
+                                                 unsupported_policy,
+                                                 blackbox_instances);
   py::dict out;
   out["real_po_values"] = result.real_po_values;
   py::dict unload;
@@ -850,8 +861,10 @@ py::dict simulate_scan_protocol_faults_py(
     const std::map<int, std::vector<bool>>& unload_mask = {},
     int preamble_cycles = 0,
     const std::map<std::string, bool>& shift_pi_values = {},
-    const std::vector<SetupCyclePy>& setup_cycles = {}) {
+    const std::vector<SetupCyclePy>& setup_cycles = {},
+    const std::vector<std::string>& functional_scan_inputs = {}) {
   scan::ScanProtocolFaultRequest request;
+  request.pattern.functional_scan_inputs = functional_scan_inputs;
   request.capture_diffs = capture_diffs;
   request.unload_mask = unload_mask;
   request.pattern.clock_ports = clock_ports;
@@ -963,8 +976,10 @@ scan::ScanPatternRequest scan_request_x(
     const std::vector<std::string>& active_clock_ports, int preamble_cycles,
     const std::map<std::string, bool>& shift_pi_values,
     const std::vector<SetupCyclePy>& setup_cycles, bool loc_two_capture,
-    bool los_two_capture, const std::map<int, bool>& los_launch_scan_in) {
+    bool los_two_capture, const std::map<int, bool>& los_launch_scan_in,
+    const std::vector<std::string>& functional_scan_inputs) {
   scan::ScanPatternRequest request;
+  request.functional_scan_inputs = functional_scan_inputs;
   request.loc_two_capture = loc_two_capture;
   request.los_two_capture = los_two_capture;
   request.los_launch_scan_in = los_launch_scan_in;
@@ -1000,12 +1015,14 @@ py::dict simulate_scan_pattern_x_py(
     const std::map<std::string, bool>& shift_pi_values,
     const std::vector<SetupCyclePy>& setup_cycles, const std::vector<int>& unknown_nets,
     bool loc_two_capture, bool los_two_capture,
-    const std::map<int, bool>& los_launch_scan_in) {
+    const std::map<int, bool>& los_launch_scan_in,
+    const std::vector<std::string>& functional_scan_inputs) {
   const scan::ScanPatternRequest request = scan_request_x(
       clock_ports, clock_off_states, scan_enable_port, scan_input_ports,
       scan_output_ports, functional_output_ports, max_chain_length, load_seqs,
       capture_pi_values, active_clock_ports, preamble_cycles, shift_pi_values,
-      setup_cycles, loc_two_capture, los_two_capture, los_launch_scan_in);
+      setup_cycles, loc_two_capture, los_two_capture, los_launch_scan_in,
+      functional_scan_inputs);
   scan::ScanPatternResultX result;
   {
     py::gil_scoped_release release;
@@ -1041,13 +1058,15 @@ py::dict simulate_scan_protocol_faults_x_py(
     const std::map<std::string, bool>& shift_pi_values,
     const std::vector<SetupCyclePy>& setup_cycles, const std::vector<int>& unknown_nets,
     bool reference, bool loc_two_capture, bool los_two_capture,
-    const std::map<int, bool>& los_launch_scan_in) {
+    const std::map<int, bool>& los_launch_scan_in,
+    const std::vector<std::string>& functional_scan_inputs) {
   scan::ScanProtocolFaultRequest request;
   request.pattern = scan_request_x(
       clock_ports, clock_off_states, scan_enable_port, scan_input_ports,
       scan_output_ports, functional_output_ports, max_chain_length, load_seqs,
       capture_pi_values, active_clock_ports, preamble_cycles, shift_pi_values,
-      setup_cycles, loc_two_capture, los_two_capture, los_launch_scan_in);
+      setup_cycles, loc_two_capture, los_two_capture, los_launch_scan_in,
+      functional_scan_inputs);
   request.capture_diffs = capture_diffs;
   request.unload_mask = unload_mask;
   for (const auto& [net_index, fault_type] : faults) {
@@ -1925,7 +1944,8 @@ PYBIND11_MODULE(_faultflow_core, m) {
         py::arg("seed_width") = 0,
         py::arg("seeded_inputs") = faultflow::atpg::SeedRows{},
         py::arg("seeded_heads") = faultflow::atpg::SeedRows{},
-        py::arg("seed_defs") = faultflow::atpg::SeedDefs{});
+        py::arg("seed_defs") = faultflow::atpg::SeedDefs{},
+        py::arg("select_nets") = std::map<std::string, int64_t>{});
   m.def("verify_transition_candidate", &faultflow::verify_transition_candidate,
         py::arg("json_path"), py::arg("cell_map_path"), py::arg("db_path"),
         py::arg("fault_id"), py::arg("launch"), py::arg("capture"),
@@ -2049,21 +2069,27 @@ PYBIND11_MODULE(_faultflow_core, m) {
         py::arg("rejected"), py::arg("generated"), py::arg("accepted"));
   m.def("update_run_vector_count", &faultflow::update_run_vector_count_py,
         py::arg("db_path"), py::arg("run_id"), py::arg("vector_count"));
-  m.def("simulate_scan_pattern", &faultflow::simulate_scan_pattern_py,
-        py::arg("json_path"), py::arg("cell_map_path"),
-        py::arg("clock_ports"),
-        py::arg("clock_off_states") = std::vector<bool>{},
-        py::arg("scan_enable_port"), py::arg("scan_input_ports"),
-        py::arg("scan_output_ports"), py::arg("functional_output_ports"),
-        py::arg("max_chain_length"), py::arg("load_seqs"),
-        py::arg("capture_pi_values"), py::arg("unsupported_policy") = "fail",
-        py::arg("loc_two_capture") = false, py::arg("los_two_capture") = false,
-        py::arg("los_launch_scan_in") = std::map<int, bool>{},
-        py::arg("active_clock_ports") = std::vector<std::string>{},
-        py::arg("blackbox_instances") = std::vector<std::string>{},
-        py::arg("preamble_cycles") = 0,
-        py::arg("shift_pi_values") = std::map<std::string, bool>{},
-        py::arg("setup_cycles") = std::vector<faultflow::SetupCyclePy>{});
+  for (const auto& [name, fn] :
+       {std::pair{"simulate_scan_pattern",
+                  &faultflow::simulate_scan_pattern_on<false>},
+        std::pair{"simulate_scan_pattern_bit_parallel",
+                  &faultflow::simulate_scan_pattern_on<true>}}) {
+    m.def(name, fn, py::arg("json_path"), py::arg("cell_map_path"),
+          py::arg("clock_ports"),
+          py::arg("clock_off_states") = std::vector<bool>{},
+          py::arg("scan_enable_port"), py::arg("scan_input_ports"),
+          py::arg("scan_output_ports"), py::arg("functional_output_ports"),
+          py::arg("max_chain_length"), py::arg("load_seqs"),
+          py::arg("capture_pi_values"), py::arg("unsupported_policy") = "fail",
+          py::arg("loc_two_capture") = false, py::arg("los_two_capture") = false,
+          py::arg("los_launch_scan_in") = std::map<int, bool>{},
+          py::arg("active_clock_ports") = std::vector<std::string>{},
+          py::arg("blackbox_instances") = std::vector<std::string>{},
+          py::arg("preamble_cycles") = 0,
+          py::arg("shift_pi_values") = std::map<std::string, bool>{},
+          py::arg("setup_cycles") = std::vector<faultflow::SetupCyclePy>{},
+          py::arg("functional_scan_inputs") = std::vector<std::string>{});
+  }
   m.def("simulate_scan_protocol_faults",
         &faultflow::simulate_scan_protocol_faults_py,
         py::arg("json_path"), py::arg("cell_map_path"),
@@ -2082,7 +2108,8 @@ PYBIND11_MODULE(_faultflow_core, m) {
         py::arg("unload_mask") = std::map<int, std::vector<bool>>{},
         py::arg("preamble_cycles") = 0,
         py::arg("shift_pi_values") = std::map<std::string, bool>{},
-        py::arg("setup_cycles") = std::vector<faultflow::SetupCyclePy>{});
+        py::arg("setup_cycles") = std::vector<faultflow::SetupCyclePy>{},
+        py::arg("functional_scan_inputs") = std::vector<std::string>{});
   m.def("simulate_scan_pattern_x", &faultflow::simulate_scan_pattern_x_py,
         py::arg("json_path"), py::arg("cell_map_path"), py::arg("clock_ports"),
         py::arg("clock_off_states") = std::vector<bool>{},
@@ -2098,6 +2125,7 @@ PYBIND11_MODULE(_faultflow_core, m) {
         py::arg("unknown_nets") = std::vector<int>{},
         py::arg("loc_two_capture") = false, py::arg("los_two_capture") = false,
         py::arg("los_launch_scan_in") = std::map<int, bool>{},
+        py::arg("functional_scan_inputs") = std::vector<std::string>{},
         "simulate_scan_pattern on the X engine: every flop powered up X, the "
         "unknown_nets (Yosys ids) X in every cycle; values True/False/None.");
   m.def("simulate_scan_protocol_faults_x",
@@ -2118,7 +2146,8 @@ PYBIND11_MODULE(_faultflow_core, m) {
         py::arg("setup_cycles") = std::vector<faultflow::SetupCyclePy>{},
         py::arg("unknown_nets") = std::vector<int>{}, py::arg("reference") = false,
         py::arg("loc_two_capture") = false, py::arg("los_two_capture") = false,
-        py::arg("los_launch_scan_in") = std::map<int, bool>{});
+        py::arg("los_launch_scan_in") = std::map<int, bool>{},
+        py::arg("functional_scan_inputs") = std::vector<std::string>{});
   m.def("scan_load_active_x", &faultflow::scan::scan_load_active_x, py::arg("json_path"),
         py::arg("cell_map_path"), py::arg("nets"),
         py::arg("unsupported_policy") = "fail+x",

@@ -65,7 +65,7 @@ threshold = {threshold}
     return cfg_path
 
 
-def _run_transition_atpg(cfg, netlist, model_id: str, **kwargs: object):
+def _run_transition_atpg(cfg, netlist, model_id: str, **kwargs: Any):
     campaign_id = campaign_id_for_cfg(cfg, netlist)
     return run_progressive_transition_atpg(
         cfg, netlist, model_id, campaign_id=campaign_id, **kwargs

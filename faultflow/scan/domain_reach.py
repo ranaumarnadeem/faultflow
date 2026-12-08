@@ -232,21 +232,21 @@ def compute_cross_domain_net_ids(
     # For each domain: forward-reachable from FF-Q (launch) and
     # backward-reachable from FF-D inputs + POs (capture).
     testable_nets: set[int] = set()
+    launched: set[int] = set()
+    captured: set[int] = set()
     for clk in clock_nets:
         launch = _forward_reachable(domain_q_nets.get(clk, set()))
         capture_seeds = domain_d_nets.get(clk, set()) | po_nets
         capture = _backward_reachable(capture_seeds)
         testable_nets |= launch & capture
+        launched |= launch
+        captured |= capture
 
-    # Collect all nets that appear in the netlist.
-    all_nets: set[int] = set()
-    all_nets.update(pi_nets)
-    all_nets.update(po_nets)
-    all_nets.update(driver_of.keys())
-    all_nets.update(sinks_of.keys())
-
-    # Cross-domain = non-PI, non-PO, not testable in any domain.
-    return all_nets - pi_nets - testable_nets
+    # Cross-domain = a net some domain launches a transition at and some domain
+    # captures, but no one domain both. A net no domain launches at (only the
+    # inputs, held launch to capture, drive it) or none captures is untestable
+    # in a single-clock design too: it stays in the denominator. PIs never are.
+    return (launched & captured) - pi_nets - testable_nets
 
 
 def tag_cross_domain_exclusions(

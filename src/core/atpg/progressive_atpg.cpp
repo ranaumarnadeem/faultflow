@@ -894,7 +894,8 @@ SolveTransitionResult solve_scan_los_transition_fault_for_db(
     int sat_timeout_seconds, const std::string& unsupported_policy,
     const std::vector<std::string>& blackbox_instances, bool cone_restrict,
     int64_t net_index_override, int seed_width, const SeedRows& seeded_inputs,
-    const SeedRows& seeded_heads, const SeedDefs& seed_defs) {
+    const SeedRows& seeded_heads, const SeedDefs& seed_defs,
+    const std::map<std::string, int64_t>& select_nets) {
   const CachedGraph& ctx =
       load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
   const db::FaultRecord rec = db::load_fault(db_path, fault_id);
@@ -926,6 +927,16 @@ SolveTransitionResult solve_scan_los_transition_fault_for_db(
   for (const std::string& h : head_ppi_ports) {
     head_ppi.push_back(port_compiled(h));
   }
+  std::vector<LosSelect> selects;
+  selects.reserve(select_nets.size());
+  for (const auto& [port, net] : select_nets) {
+    const auto it = ctx.cg.yosys_to_compiled.find(static_cast<int>(net));
+    if (it == ctx.cg.yosys_to_compiled.end()) {
+      throw std::runtime_error("scan LOS view: select net not compiled for " +
+                               port);
+    }
+    selects.push_back({port_compiled(port), static_cast<uint32_t>(it->second)});
+  }
   const std::vector<uint32_t> held = held_real_pis(ctx.parsed, ctx.cg);
 
   CompactFault fault = fault_from_record(rec);
@@ -948,12 +959,19 @@ SolveTransitionResult solve_scan_los_transition_fault_for_db(
 
   std::map<std::string, bool> launch;
   std::map<std::string, bool> capture;
+  // Capture sets (a flop that shifts only while its set is selected) aren't
+  // modelled in the dual-rail solver: refuse rather than shift every flop.
+  if (ctx.cg.x_mode && !selects.empty()) {
+    throw std::runtime_error(
+        "the X engine doesn't model launch-on-shift with several capture sets "
+        "yet; use launch = loc, or the two-valued engine");
+  }
   const SatSolveResult result =
       ctx.cg.x_mode
           ? solve_scan_los_transition_fault_x(ctx.cg, pis, couples, head_ppi, held, fault,
                                               options, launch, capture)
           : solve_scan_los_transition_fault(ctx.cg, pis, couples, head_ppi, held, fault,
-                                            options, launch, capture);
+                                            options, launch, capture, selects);
 
   out.result = solve_result_name(result);
   if (result == SatSolveResult::SAT || result == SatSolveResult::POSSIBLE) {

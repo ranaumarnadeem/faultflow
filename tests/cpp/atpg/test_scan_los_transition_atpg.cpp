@@ -187,3 +187,78 @@ TEST_CASE("scan LOS: every SAT vector verifies (bit-parallel == golden)",
   }
   REQUIRE(sat_count > 0);
 }
+
+// ---------------------------------------------------------------------------
+// Capture sets: the launch shift moves a flop only while its set is selected
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Every flop's set selected by the held real PI A: A = 1 shifts, A = 0 holds.
+std::vector<LosSelect> selected_by_a(const ParsedGraph& pg,
+                                     const CompiledSimGraph& cg) {
+  const uint32_t a = cidx(pg, cg, "A");
+  return {LosSelect{cidx(pg, cg, "__ppi_ff0"), a},
+          LosSelect{cidx(pg, cg, "__ppi_ff1"), a},
+          LosSelect{cidx(pg, cg, "__ppi_ff2"), a}};
+}
+
+}  // namespace
+
+TEST_CASE("scan LOS with capture sets: a flop shifts only while its set is "
+          "selected",
+          "[scan_los][atpg][capture_sets]") {
+  const ParsedGraph pg = test::load_parsed("tiny_scan_view_los.json");
+  const CompiledSimGraph cg = test::load_compiled("tiny_scan_view_los.json");
+  const NormalizedGraph ng = test::load_normalized("tiny_scan_view_los.json");
+  const auto pis = ordered_pis(pg, cg);
+  GoldenRefSim golden;
+  int shifted = 0;
+  int held = 0;
+  for (const auto& fault : enumerate_transition_faults(ng, cg)) {
+    if (fault.exclusion != FaultExclusion::NONE) continue;
+    std::map<std::string, bool> v1;
+    std::map<std::string, bool> v2;
+    if (solve_scan_los_transition_fault(
+            cg, pis, view_couples(pg, cg), view_heads(pg, cg),
+            view_held(pg, cg), fault, unlimited_solve_options(), v1, v2,
+            selected_by_a(pg, cg)) != SatSolveResult::SAT) {
+      continue;
+    }
+    REQUIRE(golden.simulate_transition_fault(cg, vector_from_map(pg, v1),
+                                             vector_from_map(pg, v2), fault));
+    REQUIRE(v2.at("A") == v1.at("A"));
+    if (v1.at("A")) {
+      ++shifted;
+      REQUIRE(v2.at("__ppi_ff1") == v1.at("__ppi_ff0"));
+    } else {
+      ++held;
+      for (const char* ppi : {"__ppi_ff0", "__ppi_ff1", "__ppi_ff2"}) {
+        REQUIRE(v2.at(ppi) == v1.at(ppi));
+      }
+    }
+  }
+  REQUIRE(shifted > 0);
+}
+
+TEST_CASE("scan LOS with capture sets: a held flop launches no transition",
+          "[scan_los][atpg][capture_sets]") {
+  // ff1's Q makes a transition only through the shift (V2 = ff0's V1): every
+  // solution selects the set, A = 1.
+  const ParsedGraph pg = test::load_parsed("tiny_scan_view_los.json");
+  const CompiledSimGraph cg = test::load_compiled("tiny_scan_view_los.json");
+  const auto pis = ordered_pis(pg, cg);
+  for (FaultType type : {FaultType::SA0, FaultType::SA1}) {
+    std::map<std::string, bool> v1;
+    std::map<std::string, bool> v2;
+    REQUIRE(solve_scan_los_transition_fault(
+                cg, pis, view_couples(pg, cg), view_heads(pg, cg),
+                view_held(pg, cg),
+                make_transition_fault(cg, pg.net_id_by_name("__ppi_ff1"), type),
+                unlimited_solve_options(), v1, v2,
+                selected_by_a(pg, cg)) == SatSolveResult::SAT);
+    REQUIRE(v1.at("A"));
+    REQUIRE(v2.at("__ppi_ff1") == v1.at("__ppi_ff0"));
+    REQUIRE(v2.at("__ppi_ff1") != v1.at("__ppi_ff1"));
+  }
+}

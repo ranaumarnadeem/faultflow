@@ -10,14 +10,15 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field, replace
 from multiprocessing import get_context
 from pathlib import Path
-from typing import Any, Collection, Sequence
+from typing import Any, Collection, Mapping, Sequence
 
 from faultflow.atpg import VectorSet
 from faultflow.config import (
     FaultflowConfig,
+    SatTier,
     interleave_easy_hard,
-    parse_timeout_schedule,
     resolve_sim_threads,
+    sat_tiers,
 )
 from faultflow.db import connect, init_schema, record_sat_outcomes, summary
 from faultflow.db.candidates import (
@@ -33,7 +34,9 @@ from faultflow.runner.parallel_solve import install_seed, solve_fault_worker
 from faultflow.runner.progressive_atpg import (
     ATPGRANDOM_SEED,
     AtpgStats,
+    CeilingWatch,
     GradeHeartbeat,
+    SAT_WAVE_FACTOR,
     SolveHeartbeat,
     _RoundTracker,
     _coverage_denominator,
@@ -44,6 +47,8 @@ from faultflow.runner.progressive_atpg import (
     _random_stop_reached,
     _should_stall,
     pattern_key,
+    schedule_key,
+    tier_for,
 )
 from faultflow.runner.runner import RunnerError
 from faultflow.scan.atpg_view import (
@@ -53,10 +58,12 @@ from faultflow.scan.atpg_view import (
     make_blackbox_transparent,
     make_nonscan_free,
 )
+from faultflow.scan.capture_sets import selected_set
 from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.manifest import (
     clock_path_nets,
     manifest_clock_net_ids,
+    manifest_clock_off_states,
     manifest_clock_ports,
 )
 from faultflow.scan.stitch import _top_module
@@ -78,8 +85,14 @@ from faultflow.scan.compression import (
     build_continuous_decompressor,
 )
 from faultflow.scan.errors import ScanError
-from faultflow.scan.nonscan import NonscanSetup, jtag_sites, settled_sites
+from faultflow.scan.nonscan import (
+    NonscanSetup,
+    jtag_sites,
+    observed_pin_sites,
+    settled_sites,
+)
 from faultflow.scan.setup import SetupCycle, setup_request
+from faultflow.scan.sharing import shared_scan_inputs
 from faultflow.scan.shift_controls import reset_holds
 from faultflow.scan.ring_generator import SeedProgram, continuous_seed_program
 from faultflow.scan.verify import reduced_protocol_matches
@@ -94,7 +107,7 @@ from faultflow.scan.x_mask import (
     x_source_nets,
 )
 from faultflow.testpoint.preflight import PreflightData, run_preflight
-from faultflow.wrap.sides import decoupled
+from faultflow.wrap.sides import decoupled, tap_boundary_sites
 from faultflow.wrap.wsp import wsp_sites
 
 log = logging.getLogger(__name__)
@@ -158,6 +171,9 @@ class ScanPipelineContext:
     # candidate -- a real cost at scale (the "Python per-candidate JSON
     # re-parse in _protocol_fault_sim_kwargs" lever from cva6_perf_roadmap.md).
     clock_ports: list[str] = field(default_factory=list)
+    # Each clock's off level, in clock_ports' order: the level it idles at
+    # between pulses ([clocks] off, recorded in the manifest by ff.py scan).
+    clock_off_states: list[bool] = field(default_factory=list)
     # The observation points a blackbox output's unknown value reaches, for
     # this campaign's launch mode (faultflow.scan.x_mask): no detection credit,
     # no SAT target, don't-care in every pattern. Empty without blackboxes.
@@ -180,6 +196,10 @@ class ScanPipelineContext:
     # protocol holds unknown in every cycle -- the outputs of the blackboxes whose
     # value is unknown (cfg.blackbox_x_instances). Empty two-valued.
     x_unknown_nets: tuple[int, ...] = ()
+    # The view's capture sets (faultflow.scan.capture_sets): with more than one,
+    # each pattern pulses the one its select inputs pick (_serialize). Empty or
+    # one: every clock.
+    capture_sets: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass
@@ -268,6 +288,7 @@ def build_scan_pipeline_context(
     wrapper: dict[str, Any] | None = None,
     wrapper_scope: str | None = None,
     setup: tuple[SetupCycle, ...] = (),
+    capture_sets: Sequence[Sequence[str]] = (),
 ) -> ScanPipelineContext:
     q_stems = {
         str(entry["boundary"]["q_stem_site_key"])
@@ -348,6 +369,7 @@ def build_scan_pipeline_context(
         seeded_heads=seeded_heads,
         compaction_map=compaction_map,
         clock_ports=clock_ports,
+        clock_off_states=[bool(level) for level in manifest_clock_off_states(manifest)],
         x_mask=x_mask if x_mask is not None else XMask(),
         nonscan=nonscan,
         input_holds=(
@@ -359,6 +381,7 @@ def build_scan_pipeline_context(
         wrapper_scope=wrapper_scope,
         setup=tuple(setup),
         x_unknown_nets=x_unknown_nets,
+        capture_sets=tuple(tuple(members) for members in capture_sets),
     )
 
 
@@ -543,9 +566,11 @@ def _protocol_fault_sim_kwargs(
         raise RunnerError("manifest scan_inputs/scan_outputs must be lists")
     return {
         "clock_ports": ctx.clock_ports,
+        "clock_off_states": list(ctx.clock_off_states),
         "scan_enable_port": str(ctx.manifest["scan_enable"]),
         "scan_input_ports": [str(name) for name in scan_inputs],
         "scan_output_ports": [str(name) for name in scan_outputs],
+        "functional_scan_inputs": shared_scan_inputs(ctx.manifest),
         # No credit where a blackbox output's unknown value lands: its functional
         # outputs aren't compared, nor its unload bits (pattern.unload_mask).
         "functional_output_ports": _observed_outputs(ctx),
@@ -557,6 +582,9 @@ def _protocol_fault_sim_kwargs(
         "preamble_cycles": pattern.preamble_cycles,
         "shift_pi_values": dict(pattern.shift_pi_values),
         "setup_cycles": setup_request(pattern.setup),
+        # Its capture set's clocks alone pulse at its launch and capture (empty:
+        # every clock).
+        "active_clock_ports": list(pattern.capture_clocks or []),
     }
 
 
@@ -591,6 +619,30 @@ def _launch_known(ctx: ScanPipelineContext, row: _FaultRow) -> bool:
     return ctx.q_stem_to_ppo.get(row.fault_site_key) not in ctx.x_mask.launch_ppo_ports
 
 
+def _boundary_pin_sites(
+    cfg: FaultflowConfig,
+    site_rows: Sequence[Any],
+    module: Mapping[str, Any],
+    cell_map: Path,
+) -> set[str]:
+    """A boundary register's observation of the clock and reset pins (see
+    :func:`faultflow.scan.nonscan.observed_pin_sites`)."""
+    if cfg.autombist_manifest is None:
+        return set()
+    from faultflow.integrations.autombist import (
+        load_autombist_manifest,
+        observed_clock_reset_pins,
+    )
+
+    access = load_autombist_manifest(cfg.autombist_manifest).test_access
+    return observed_pin_sites(
+        [dict(row) for row in site_rows],
+        module,
+        json.loads(cell_map.read_text(encoding="utf-8")),
+        observed_clock_reset_pins(access),
+    )
+
+
 def _observed_outputs(
     ctx: ScanPipelineContext, unknown: Collection[str] = ()
 ) -> list[str]:
@@ -622,6 +674,7 @@ def _serialize(
         ctx.manifest,
         masked_ppo_ports=ctx.x_mask.ppo_ports | unknown,
         masked_outputs=ctx.x_mask.outputs | unknown,
+        capture_sets=ctx.capture_sets,
     )
     preamble = ctx.nonscan.preamble if ctx.nonscan is not None else 0
     if ctx.decompressor is not None:
@@ -1033,6 +1086,7 @@ def _twin_result(
     los: bool,
     los_couple_ports: list[tuple[str, str]],
     los_head_ports: list[str],
+    los_selects: dict[str, int] | None = None,
 ) -> str:
     """Re-solve a fault that is UNSAT in the scan ATPG view on a twin of it,
     where what the view ties is free and what it leaves unread observed, and
@@ -1057,6 +1111,7 @@ def _twin_result(
             unsupported,
             cone_restrict=cone_restrict,
             net_index_override=index,
+            select_nets=los_selects or {},
         )
     elif transition:
         solved = core.solve_scan_transition_fault_atpg(
@@ -1137,7 +1192,6 @@ def _check_compaction_distinguishable(
     is_loc: bool,
     is_los: bool,
     head_bits: dict[int, bool],
-    active_clock_ports: list[str] | None,
     active_rows: list[_FaultRow],
     generic_site_index: dict[str, int],
     passed_fault_ids: list[int],
@@ -1190,7 +1244,6 @@ def _check_compaction_distinguishable(
             loc_two_capture=is_loc,
             los_two_capture=is_los,
             los_launch_scan_in=head_bits,
-            active_clock_ports=active_clock_ports or [],
             capture_diffs=True,
             **base_kwargs,
         )
@@ -1614,14 +1667,28 @@ def build_los_couples(
     return couple_ports, head_ports, head_by_chain
 
 
+def los_select_nets(pseudo_port_map: dict[str, dict[str, Any]]) -> dict[str, int]:
+    """Per scan flop's PPI port, the view net that is 1 while its capture set is
+    selected (faultflow.scan.capture_sets): the LOS launch shift moves it only
+    then. Empty with one capture set: every flop shifts."""
+    return {
+        str(entry["ppi_port"]): int(entry["capture_select_net_id"])
+        for entry in pseudo_port_map.values()
+        if entry.get("capture_select_net_id") is not None
+    }
+
+
 def _derive_los_capture(
     launch_vector: dict[str, bool],
     head_scan_in_by_chain: dict[int, bool],
     pseudo_port_map: dict[str, dict[str, Any]],
+    capture_count: int = 1,
 ) -> dict[str, bool]:
     """LOS capture vector V2 over reduced PIs: each scan FF's capture-frame PPI is
     its chain predecessor's LAUNCH PPI (the shift V2[p]=V1[p-1]); the chain head's
-    PPI is the fresh launch scan-in bit; real PIs are held from V1."""
+    PPI is the fresh launch scan-in bit; real PIs are held from V1. With
+    `capture_count` capture sets, the launch shift pulses the selected set's
+    clocks alone: a flop of another set holds its launch value."""
     capture = {
         name: bool(value)
         for name, value in launch_vector.items()
@@ -1631,11 +1698,14 @@ def _derive_los_capture(
         (int(e["chain_id"]), int(e["position_in_chain"])): e
         for e in pseudo_port_map.values()
     }
+    selected = selected_set(launch_vector, capture_count) if capture_count > 1 else None
     for entry in pseudo_port_map.values():
         chain = int(entry["chain_id"])
         pos = int(entry["position_in_chain"])
         ppi = str(entry["ppi_port"])
-        if pos == 0:
+        if selected is not None and int(entry["capture_set"]) != selected:
+            capture[ppi] = bool(launch_vector.get(ppi, False))
+        elif pos == 0:
             capture[ppi] = bool(head_scan_in_by_chain.get(chain, False))
         else:
             pred = by_pos[(chain, pos - 1)]
@@ -1667,9 +1737,10 @@ def _process_scan_candidate(
     launch_mode: str = "loc",
     los_head_scan_in: dict[int, bool] | None = None,
     candidate_key: str | None = None,
-    active_clock_ports: list[str] | None = None,
     seed: Sequence[bool] | None = None,
     sat_possible: bool = False,
+    new_blocks: list[tuple[int, str]] | None = None,
+    detections: list[int] | None = None,
 ) -> tuple[bool, bool, ScanPattern | None]:
     """Return (accepted, protocol_no_progress, accepted_pattern).
 
@@ -1681,6 +1752,11 @@ def _process_scan_candidate(
 
     `accepted_pattern` is the canonical block-level ScanPattern when the
     candidate is accepted (for export/retarget), else None.
+
+    `new_blocks`: the (fault_id, pattern) blocks this candidate commits are
+    appended to it, so the caller keeps the blocked set without re-reading it.
+    `detections`: an accepted candidate's credited fault ids are appended to it,
+    so the caller keeps the round's active set without re-reading it.
 
     `vector` is the launch state V1 (over reduced PIs). For transition the capture
     vector V2 is derived from V1: LOC couples capture PPI = launch PPO; LOS shifts,
@@ -1754,7 +1830,10 @@ def _process_scan_candidate(
     if transition:
         if is_los:
             capture_vector = _derive_los_capture(
-                vector, head_bits, scan_ctx.pseudo_port_map
+                vector,
+                head_bits,
+                scan_ctx.pseudo_port_map,
+                len(scan_ctx.capture_sets),
             )
         else:
             capture_vector = _derive_loc_capture(
@@ -1850,7 +1929,6 @@ def _process_scan_candidate(
             loc_two_capture=is_loc,
             los_two_capture=is_los,
             los_launch_scan_in=head_bits,
-            active_clock_ports=active_clock_ports,
             x_unknown_nets=scan_ctx.x_unknown_nets if x_engine else None,
         )
     except Exception as exc:
@@ -1950,6 +2028,7 @@ def _process_scan_candidate(
     sim_threads = resolve_sim_threads(scan_ctx.cfg.simulation.sim_threads)
     # The X engine's possible detections (good value known, faulty X).
     possible: set[int] = set()
+    tentative: set[int]
     if transition and x_engine:
         found = dict(
             core.compaction_pair_detections_preloaded_x(
@@ -1963,10 +2042,10 @@ def _process_scan_candidate(
                 capture_unknown=sorted(capture_unknown),
             )
         )
-        tentative = [int(fault_id) for fault_id in found["definite"]]
+        tentative = {int(fault_id) for fault_id in found["definite"]}
         possible = {int(fault_id) for fault_id in found["possible"]}
     elif transition:
-        tentative = list(
+        tentative = set(
             core.simulate_transition_tentative_preloaded(
                 reduced_json_path,
                 reduced_cell_map,
@@ -1989,10 +2068,10 @@ def _process_scan_candidate(
                 unsupported,
             )
         )
-        tentative = [int(fault_id) for fault_id in found["definite"]]
+        tentative = {int(fault_id) for fault_id in found["definite"]}
         possible = {int(fault_id) for fault_id in found["possible"]}
     else:
-        tentative = list(
+        tentative = set(
             core.simulate_tentative_preloaded(
                 reduced_json_path,
                 reduced_cell_map,
@@ -2018,19 +2097,20 @@ def _process_scan_candidate(
     # graded by the two-frame protocol sim below.
     qstem_active = set(_active_q_stem_fault_ids(active_rows, scan_ctx.q_stem_site_keys))
     if transition:
-        reduced_trusted = sorted(set(tentative) - qstem_active)
+        reduced_trusted = sorted(tentative - qstem_active)
         # The X engine's possible detections too: the view powers each latch (and
         # loop) up unknown at the launch, where the load has left a value the
         # protocol knows -- a definite detection holds whatever that value is,
         # a possible one may be an unknown the chip does not have.
         protocol_sim_fault_ids = sorted(qstem_active | possible)
+        view_possible = frozenset(possible)
         possible = set()  # the protocol grade decides them
     else:
-        reduced_trusted = sorted(set(tentative))
+        reduced_trusted = sorted(tentative)
         # Residual = Q-stem faults the reduced sim did not functionally observe;
         # graded below by the capture-value chain-integrity credit, then a
         # protocol-sim fallback for the SAT target only.
-        protocol_sim_fault_ids = sorted(qstem_active - set(tentative))
+        protocol_sim_fault_ids = sorted(qstem_active - tentative)
     # The X engine: a stuck-at's possible detection the protocol runs in the load
     # (off the scan path, in a graph holding a latch or a loop) is the protocol's
     # to decide, as a transition's is. The view powers each latch and loop up
@@ -2158,7 +2238,6 @@ def _process_scan_candidate(
                             loc_two_capture=is_loc,
                             los_two_capture=is_los,
                             los_launch_scan_in=head_bits,
-                            active_clock_ports=active_clock_ports or [],
                             **protocol_fault_sim_kwargs,
                         )
                     )
@@ -2233,22 +2312,28 @@ def _process_scan_candidate(
                         loc_two_capture=is_loc,
                         los_two_capture=is_los,
                         los_launch_scan_in=head_bits,
-                        active_clock_ports=active_clock_ports or [],
-                        sim_threads=resolve_sim_threads(
-                            scan_ctx.cfg.simulation.sim_threads
-                        ),
+                        sim_threads=sim_threads,
                         **protocol_fault_sim_kwargs,
                     )
                 )
                 for batch in protocol_fault_sim_result.get("batches", []):
                     for lane in batch.get("lanes", []):
                         all_lanes.append(dict(lane))
+            # A miss is rejected and blocked only where SAT could hand this
+            # pattern back for the fault: the fault it targeted, or one the
+            # reduced view (SAT's model) predicted it detects. Blocking every
+            # missed Q-stem fault stores the pattern once per fault, for faults
+            # whose solves could never return it.
             for fault_id, lane in zip(simulated_fault_ids, all_lanes):
                 if str(lane.get("outcome")) == "pass":
                     passed_fault_ids.append(fault_id)
                 elif str(lane.get("outcome")) == "possible":
                     possible.add(fault_id)
-                else:
+                elif (
+                    fault_id in tentative
+                    or fault_id in view_possible
+                    or (source == "sat" and fault_id == sat_target_fault_id)
+                ):
                     protocol_sim_rejections.append(
                         CandidateRejection(fault_id, "no_capture_or_unload_effect")
                     )
@@ -2334,7 +2419,6 @@ def _process_scan_candidate(
             is_loc,
             is_los,
             head_bits,
-            active_clock_ports,
             active_rows,
             generic_site_index,
             passed_fault_ids,
@@ -2371,6 +2455,8 @@ def _process_scan_candidate(
             candidate_id=candidate_id,
             commit=commit,
         )
+        if new_blocks is not None:
+            new_blocks.extend(blocked)
         return False, source == "sat", None
 
     vector_id = append_vector_row(
@@ -2398,6 +2484,10 @@ def _process_scan_candidate(
         candidate_id=candidate_id,
         commit=commit,
     )
+    if new_blocks is not None:
+        new_blocks.extend(blocked)
+    if detections is not None:
+        detections.extend(passed_fault_ids)
     conn.execute(
         "UPDATE runs SET vector_count = ? WHERE id = ?",
         (vector_index, run_id),
@@ -2432,10 +2522,13 @@ def run_progressive_scan_atpg(
     los_couple_ports: list[tuple[str, str]] = []
     los_head_ports: list[str] = []
     los_head_by_chain: dict[int, str] = {}
+    # With capture sets, a flop shifts at the launch only in its set.
+    los_selects: dict[str, int] = {}
     if los:
         los_couple_ports, los_head_ports, los_head_by_chain = build_los_couples(
             scan_ctx.pseudo_port_map
         )
+        los_selects = los_select_nets(scan_ctx.pseudo_port_map)
 
     core = _load_core()
     if core is None:
@@ -2557,6 +2650,7 @@ def run_progressive_scan_atpg(
     # view ties in reset. A settled flop's own faults are reset faults.
     jtag_keys: set[str] = set()
     reset_keys: set[str] = set()
+    pin_keys: set[str] = set()
     if scan_ctx.nonscan is not None:
         top_name = str(scan_ctx.manifest.get("top", cfg.top))
         _, generic_module = _top_module(
@@ -2584,7 +2678,19 @@ def run_progressive_scan_atpg(
             )
             - wsp_keys
         )
+        if isinstance(manifest_wrapper, dict) and manifest_wrapper.get("access"):
+            # A control a SoC's TAP drives, where it enters a boundary cell, is
+            # the cell's.
+            jtag_keys -= tap_boundary_sites(
+                site_rows,
+                generic_module,
+                json.loads(Path(generic_cell_map).read_text(encoding="utf-8")),
+                manifest_wrapper,
+            )
         reset_keys = settled_sites(site_rows, scan_ctx.nonscan)
+        pin_keys = _boundary_pin_sites(
+            cfg, site_rows, generic_module, Path(generic_cell_map)
+        )
         log.info(
             "non-scan: %d fault sites left to JTAG (excluded_jtag), %d of settled "
             "flops (excluded_reset); %d-pulse preamble",
@@ -2612,6 +2718,11 @@ def run_progressive_scan_atpg(
             scan_ctx.wrapper_scope,
             module=graded_module,
         )
+        if isinstance(manifest_wrapper, dict) and manifest_wrapper.get("access"):
+            # A SoC's TAP is no wrapper mode's: what JTAG owns stays JTAG's.
+            decoupled_faults = frozenset(
+                fault for fault in decoupled_faults if fault[0] not in jtag_keys
+            )
     # Clock paths and settled flops have no test at all, so no other fault may
     # collapse into theirs and go ungraded with them: the collapser must know them.
     # A fault left to another test (JTAG, a WSP, the other wrapper mode) can stand
@@ -2646,6 +2757,7 @@ def run_progressive_scan_atpg(
             reset_sites=reset_keys,
             decoupled_faults=decoupled_faults,
             wsp_sites=wsp_keys,
+            observed_pin_sites=pin_keys,
         )
         released = mark_blackbox_unresolved(conn, campaign_id, release)
     if scan_ctx.wrapper_scope is not None:
@@ -2688,6 +2800,10 @@ def run_progressive_scan_atpg(
         init_schema(conn)
         _pre = summary(conn, campaign_id=campaign_id, possible_credit=possible_credit)
         _initial_active = _active_fault_rows(conn, campaign_id)
+        # Blocked patterns are read once per run (a resumed campaign's, for the
+        # faults still undetected), then kept up to date from the candidates'
+        # commits: the table grows with every round and isn't re-read.
+        db_blocked = load_blocked_patterns(conn, campaign_id, undetected_only=True)
     log.info(
         "atpg   %d active faults  %d denominator  target=%.1f%%  max_rounds=%d",
         len(_initial_active),
@@ -2700,6 +2816,8 @@ def run_progressive_scan_atpg(
     vectors: list[dict[str, bool]] = []
     seen_patterns: set[str] = set()
     rejected_patterns: dict[int, set[str]] = {}
+    # Blocks committed since db_blocked was last brought up to date.
+    new_blocks: list[tuple[int, str]] = []
     candidate_counter = 0
     # X engine: faults SAT found no definite test for (a POSSIBLE result), or
     # possibly detected faults SAT proved nothing more of. Neither SAT nor
@@ -2722,18 +2840,19 @@ def run_progressive_scan_atpg(
         conn.commit()
         run_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
 
-    # Escalating SAT timeout: each fault starts at the smallest tier and only
-    # moves up a tier once it has timed out. prior_timeout_count persists across
-    # rounds so a fault that keeps timing out is given progressively more budget.
-    timeout_tiers = parse_timeout_schedule(
-        cfg.atpg.sat_timeout_schedule, cfg.atpg.sat_timeout_seconds
-    )
+    # Escalating SAT tiers (see sat_tiers): each fault starts at the smallest tier
+    # and only moves up a tier once it has aborted. prior_timeout_count persists
+    # across rounds so a fault that keeps aborting is given progressively more
+    # budget.
+    tiers = sat_tiers(cfg.atpg)
+    ceiling = CeilingWatch(cfg.atpg)
     prior_timeout_count: dict[int, int] = {}
-    if len(timeout_tiers) > effective_max_rounds:
+    if len(tiers) > effective_max_rounds:
         log.warning(
-            "atpg   sat_timeout_schedule has %d tiers but only %d rounds are "
+            "atpg   %s has %d tiers but only %d rounds are "
             "allowed; the longest tiers will never be reached",
-            len(timeout_tiers),
+            schedule_key(cfg.atpg),
+            len(tiers),
             effective_max_rounds,
         )
 
@@ -2787,9 +2906,9 @@ def run_progressive_scan_atpg(
         _solve_kind = "scan_stuck_at"
 
     # OT structural reconvergence preflight (cfg.atpg.preflight, stuck-at only):
-    # reconvergent-site faults are sorted last and their SAT timeout tier is
-    # bumped by 1 so the short (2 s) tier is skipped -- these faults are likely
-    # hard and waste the short budget. Ordering only: a reconvergent stem is no
+    # reconvergent-site faults are sorted last and their SAT tier is bumped by 1
+    # so the smallest tier is skipped -- these faults are likely hard and waste
+    # the smallest budget. Ordering only: a reconvergent stem is no
     # redundancy proof (its faults, and each branch's, can be testable), so every
     # verdict still comes from SAT. Falls back silently if opentest is not on
     # PATH or the preflight subprocess fails.
@@ -2824,10 +2943,10 @@ def run_progressive_scan_atpg(
         )
 
     def solve(
-        fault_id: int, blocked: list[str], timeout: int, *, seeded: bool
+        fault_id: int, blocked: list[str], tier: SatTier, *, seeded: bool
     ) -> dict[str, Any]:
-        """One scan SAT solve on the view; `seeded`: through the decompressor
-        (no constraint without compression)."""
+        """One scan SAT solve on the view at `tier`; `seeded`: through the
+        decompressor (no constraint without compression)."""
         seed = _seed_kwargs(scan_ctx, los=los) if seeded else {}
         if los:
             return dict(
@@ -2839,10 +2958,11 @@ def run_progressive_scan_atpg(
                     los_couple_ports,
                     los_head_ports,
                     blocked,
-                    cfg.atpg.sat_conflict_limit,
-                    timeout,
+                    tier.conflicts,
+                    tier.seconds,
                     unsupported,
                     cone_restrict=cfg.atpg.cone_restrict,
+                    select_nets=los_selects,
                     **seed,
                 )
             )
@@ -2854,8 +2974,8 @@ def run_progressive_scan_atpg(
                     effective_db_path,
                     fault_id,
                     blocked,
-                    cfg.atpg.sat_conflict_limit,
-                    timeout,
+                    tier.conflicts,
+                    tier.seconds,
                     unsupported,
                     cone_restrict=cfg.atpg.cone_restrict,
                     **seed,
@@ -2868,8 +2988,8 @@ def run_progressive_scan_atpg(
                 effective_db_path,
                 fault_id,
                 blocked,
-                cfg.atpg.sat_conflict_limit,
-                timeout,
+                tier.conflicts,
+                tier.seconds,
                 unsupported,
                 **seed,
             )
@@ -2877,7 +2997,7 @@ def run_progressive_scan_atpg(
 
     head_chain_by_port = {port: chain for chain, port in los_head_by_chain.items()}
 
-    def untestable_by(row: _FaultRow, timeout: int, *, proven: bool) -> str | None:
+    def untestable_by(row: _FaultRow, tier: SatTier, *, proven: bool) -> str | None:
         """What only keeps a fault the view can't test from a test: "hold" if
         the hold twin has one, "blackbox" if only the blackbox-transparent twin
         has, or None. `proven`: SAT proved the view has no test (UNSAT), so None
@@ -2893,14 +3013,15 @@ def run_progressive_scan_atpg(
                 fault_id=row.fault_id,
                 site_key=row.fault_site_key,
                 cell_map=reduced_cell_map,
-                conflict_limit=cfg.atpg.sat_conflict_limit,
-                timeout=timeout,
+                conflict_limit=tier.conflicts,
+                timeout=tier.seconds,
                 unsupported=unsupported,
                 cone_restrict=cfg.atpg.cone_restrict,
                 transition=transition,
                 los=los,
                 los_couple_ports=los_couple_ports,
                 los_head_ports=los_head_ports,
+                los_selects=los_selects,
             )
             if verdict == "POSSIBLE":
                 # The X engine: what this twin frees doesn't settle it; an
@@ -2911,13 +3032,13 @@ def run_progressive_scan_atpg(
                 return label
         return "blackbox" if unknown_blocks else None
 
-    def settle_possible(row: _FaultRow, timeout: int) -> None:
+    def settle_possible(row: _FaultRow, tier: SatTier) -> None:
         """After a POSSIBLE solve (the X engine): a target its candidate left
         undetected -- graded where the good machine is unknown too -- is, like an
         UNSAT fault, classified by what the twins free; never redundant."""
         if _fault_status(effective_db_path, row.fault_id) != "undetected":
             return
-        label = untestable_by(row, timeout, proven=False) or "blackbox"
+        label = untestable_by(row, tier, proven=False) or "blackbox"
         if label == "hold":
             core.mark_fault_hold_unresolved(effective_db_path, row.fault_id)
         else:
@@ -2936,7 +3057,86 @@ def run_progressive_scan_atpg(
             )
         return key
 
+    # Parallel SAT solves a round in WAVES of still-active faults, never the
+    # whole round at once: the processing loop walks the sorted active faults,
+    # and on reaching one no wave has solved it solves the next `wave_size`
+    # faults still active, in that order. Every result of a wave is processed
+    # (its candidates graded, the faults they detect dropped) before the next
+    # wave goes out, so a fault an earlier vector detected never reaches the
+    # solver, and only one wave's results -- each SAT result with its whole
+    # vector -- are held at a time. Pre-solving the whole round held ~76,000
+    # transition results on picorv32a LOC (~22 GB, killed).
+    wave_size = max(cfg.atpg.workers, 1) * SAT_WAVE_FACTOR
+
+    def solve_wave(
+        executor: ProcessPoolExecutor,
+        rows: list[_FaultRow],
+        heartbeat: SolveHeartbeat,
+        solved_before: int,
+    ) -> dict[int, tuple[str, dict]]:
+        """One wave in the worker pool: (result, solved) by fault id. Easy/hard
+        interleaving reorders only the submission; results are keyed."""
+        dispatch_rows = (
+            interleave_easy_hard(rows, cfg.atpg.workers, _easy_reserve)
+            if _easy_reserve > 0 and cfg.atpg.workers >= 4
+            else rows
+        )
+        wave_args: list[Any] = [
+            (
+                _solve_kind,
+                reduced_json_path,
+                reduced_cell_map,
+                effective_db_path,
+                row.fault_id,
+                sorted(
+                    db_blocked.get(row.fault_id, set())
+                    | rejected_patterns.get(row.fault_id, set())
+                ),
+                tier_for(tiers, prior_timeout_count, row.fault_id).conflicts,
+                tier_for(tiers, prior_timeout_count, row.fault_id).seconds,
+                unsupported,
+                cfg.atpg.cone_restrict,
+                list(los_couple_ports) if los else [],
+                list(los_head_ports) if los else [],
+                [],  # bb_instances: the reduced view models blackboxes opaque
+                cfg.atpg.incremental_sat,  # scan_stuck_at ignores it for now
+                dict(los_selects),
+            )
+            for row in dispatch_rows
+        ]
+        results: dict[int, tuple[str, dict]] = {}
+        try:
+            for fid, res, slv in executor.map(solve_fault_worker, wave_args):
+                results[int(fid)] = (res, dict(slv))
+                heartbeat.tick(solved_before + len(results))
+        except BrokenProcessPool as exc:
+            # A worker process DIED (typically OOM-killed). The pool is
+            # permanently broken: swallowing this used to turn every remaining
+            # fault of every remaining round into a silent UNKNOWN and
+            # "complete" with garbage coverage. Fail loudly with the remedy;
+            # DB state written so far is preserved.
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise RunnerError(
+                "parallel SAT worker process died mid-wave (likely "
+                "out-of-memory). Progress so far is saved; re-run with "
+                "fewer workers (atpg.workers) and/or "
+                "atpg.incremental_sat=false to cut per-worker memory."
+            ) from exc
+        except Exception as exc:
+            log.warning(
+                "atpg   parallel wave error (%s); "
+                "faults absent from results will be treated as UNKNOWN",
+                exc,
+            )
+        return results
+
     terminal = "MAX_ROUNDS"
+    # Every candidate of the run is graded on this one connection: init_schema
+    # once, and connect()'s page cache stays warm from one candidate to the
+    # next. `with candidate_conn` commits on exit, as a candidate's own
+    # connection's `with` did.
+    candidate_conn = connect(effective_db_path)
+    init_schema(candidate_conn)
     # Random fill runs ONCE (round 1): up to random_vectors patterns, or until
     # fault coverage crosses random_stop_coverage -- then SAT mode for the rest.
     switched_to_sat = False
@@ -2952,7 +3152,6 @@ def run_progressive_scan_atpg(
                 for row in _active_fault_rows(conn, campaign_id)
                 if row.fault_id not in x_bounded
             ]
-            db_blocked = load_blocked_patterns(conn, campaign_id)
 
         active_ids = [row.fault_id for row in active_rows]
         if not active_ids:
@@ -2998,8 +3197,7 @@ def run_progressive_scan_atpg(
             candidate_counter += 1
             vector_index = len(vectors) + 1
             sim_started = time.perf_counter()
-            with connect(effective_db_path) as conn:
-                init_schema(conn)
+            with candidate_conn as conn:
                 accepted, protocol_no_progress, accepted_pattern = (
                     _process_scan_candidate(
                         core,
@@ -3025,6 +3223,7 @@ def run_progressive_scan_atpg(
                         los_head_scan_in=heads if los else None,
                         candidate_key=random_key(vector, heads) if los else None,
                         seed=seed,
+                        new_blocks=new_blocks,
                     )
                 )
             fault_sim_seconds += time.perf_counter() - sim_started
@@ -3074,15 +3273,19 @@ def run_progressive_scan_atpg(
                 for row in _active_fault_rows(conn, campaign_id)
                 if row.fault_id not in x_bounded
             ]
-            db_blocked = load_blocked_patterns(conn, campaign_id)
             rejection_reasons = (
                 load_rejection_reasons(conn, campaign_id)
                 if scan_ctx.compaction_map is not None
                 else {}
             )
+        # The blocks committed since the last SAT phase reach the solver from
+        # this one on, where re-reading the table brought them in before.
+        for blocked_id, pattern in new_blocks:
+            db_blocked.setdefault(blocked_id, set()).add(pattern)
+        new_blocks.clear()
 
         # Phase A: seed a tier-skip for reconvergent-site faults so they start at
-        # the second timeout tier (skipping the short 2 s attempt). This is done
+        # the second SAT tier (skipping the smallest attempt). This is done
         # once per round, before the sort and before parallel dispatch, so both
         # paths pick up the updated prior_timeout_count.
         if _reconv_ids:
@@ -3117,10 +3320,11 @@ def run_progressive_scan_atpg(
 
         current_active_ids = {row.fault_id for row in active_rows}
 
-        # Parallel: pre-solve all active faults in the worker pool before the
-        # processing loop.  workers==1 leaves _parallel_results empty and the
-        # serial solve path below runs unchanged (A/B control).
+        # Parallel: the current wave's results by fault id (see solve_wave).
+        # workers==1 leaves it empty and the serial solve path below runs
+        # unchanged (A/B control).
         _parallel_results: dict[int, tuple[str, dict]] = {}
+        _wave_pos = 0  # next index into active_rows no wave has taken yet
         # Heartbeat for the silent scan SAT-solve phase (parallel wave + serial
         # fallback) so a long round visibly progresses instead of looking hung.
         _solve_hb = SolveHeartbeat(
@@ -3132,93 +3336,59 @@ def run_progressive_scan_atpg(
         _solved_count = 0
         # Per-fault SAT outcome (timeout/unknown) for this round's reason report.
         _sat_outcomes: dict[int, str] = {}
-        if _parallel and _executor is not None and active_rows:
-            # Build the submission order: when easy_fault_reserve > 0 and
-            # workers >= 4, interleave easy faults (front of sorted list)
-            # with hard faults (back) so each parallel chunk has both. The
-            # processing loop reads results from the dict by fault_id so it
-            # is unaffected by submission order.
-            _dispatch_rows = (
-                interleave_easy_hard(active_rows, cfg.atpg.workers, _easy_reserve)
-                if _easy_reserve > 0 and cfg.atpg.workers >= 4
-                else active_rows
-            )
-            _wave_args: list[Any] = [
-                (
-                    _solve_kind,
-                    reduced_json_path,
-                    reduced_cell_map,
-                    effective_db_path,
-                    row.fault_id,
-                    sorted(
-                        db_blocked.get(row.fault_id, set())
-                        | rejected_patterns.get(row.fault_id, set())
-                    ),
-                    cfg.atpg.sat_conflict_limit,
-                    timeout_tiers[
-                        min(
-                            prior_timeout_count.get(row.fault_id, 0),
-                            len(timeout_tiers) - 1,
-                        )
-                    ],
-                    unsupported,
-                    cfg.atpg.cone_restrict,
-                    list(los_couple_ports) if los else [],
-                    list(los_head_ports) if los else [],
-                    [],  # bb_instances: the reduced view models blackboxes opaque
-                    cfg.atpg.incremental_sat,  # scan_stuck_at ignores it for now
-                )
-                for row in _dispatch_rows
-            ]
-            _wave_started = time.perf_counter()
-            try:
-                for _fid, _res, _slv in _executor.map(solve_fault_worker, _wave_args):
-                    _parallel_results[int(_fid)] = (_res, dict(_slv))
-                    _solved_count += 1
-                    _solve_hb.tick(_solved_count)
-            except BrokenProcessPool as _exc:
-                # A worker process DIED (typically OOM-killed). The pool is
-                # permanently broken: swallowing this used to turn every
-                # remaining fault of every remaining round into a silent
-                # UNKNOWN and "complete" with garbage coverage. Fail loudly
-                # with the remedy; DB state written so far is preserved.
-                _executor.shutdown(wait=False, cancel_futures=True)
-                raise RunnerError(
-                    "parallel SAT worker process died mid-wave (likely "
-                    "out-of-memory). Progress so far is saved; re-run with "
-                    "fewer workers (atpg.workers) and/or "
-                    "atpg.incremental_sat=false to cut per-worker memory."
-                ) from _exc
-            except Exception as _exc:
-                log.warning(
-                    "atpg   parallel wave error (%s); "
-                    "faults absent from results will be treated as UNKNOWN",
-                    _exc,
-                )
-            atpg_seconds += time.perf_counter() - _wave_started
 
         for row in active_rows:
             fault_id = row.fault_id
             if fault_id not in current_active_ids:
+                # Detected by an earlier candidate of the round: what its wave
+                # solved for it is dropped unread.
+                _parallel_results.pop(fault_id, None)
                 continue
+            if (
+                _parallel
+                and _executor is not None
+                and fault_id not in _parallel_results
+            ):
+                # The next wave: the faults still active from here on, in
+                # the sorted order. Each earlier wave's results have all been
+                # read or dropped by now (the loop visits active_rows in order).
+                _wave_rows: list[_FaultRow] = []
+                while _wave_pos < len(active_rows) and len(_wave_rows) < wave_size:
+                    _next_row = active_rows[_wave_pos]
+                    _wave_pos += 1
+                    if _next_row.fault_id in current_active_ids:
+                        _wave_rows.append(_next_row)
+                if _wave_rows:
+                    _wave_started = time.perf_counter()
+                    _wave_results = solve_wave(
+                        _executor, _wave_rows, _solve_hb, _solved_count
+                    )
+                    atpg_seconds += time.perf_counter() - _wave_started
+                    _solved_count += len(_wave_results)
+                    _parallel_results.update(_wave_results)
+                    # Each entry is released once read: no second reference.
+                    del _wave_results
             blocked = sorted(
                 db_blocked.get(fault_id, set()) | rejected_patterns.get(fault_id, set())
             )
-            tier_timeout = timeout_tiers[
-                min(prior_timeout_count.get(fault_id, 0), len(timeout_tiers) - 1)
-            ]
+            tier = tier_for(tiers, prior_timeout_count, fault_id)
             if _parallel_results:
                 # Parallel path: result already computed by a worker process.
-                _pre_res, _pre_slv = _parallel_results.get(
+                # pop, not get: a fault is read once, and a SAT result holds
+                # its whole vector (launch and capture for a transition).
+                _pre_res, _pre_slv = _parallel_results.pop(
                     fault_id, ("UNKNOWN", {"result": "UNKNOWN"})
                 )
                 solved = dict(_pre_slv)
                 result = _pre_res
+                ceiling.note(result, float(solved.get("solve_seconds", 0.0)))
             else:
                 solve_started = time.perf_counter()
-                solved = solve(fault_id, blocked, tier_timeout, seeded=True)
-                atpg_seconds += time.perf_counter() - solve_started
+                solved = solve(fault_id, blocked, tier, seeded=True)
+                solve_seconds = time.perf_counter() - solve_started
+                atpg_seconds += solve_seconds
                 result = str(solved["result"])
+                ceiling.note(result, solve_seconds)
                 _solved_count += 1
                 _solve_hb.tick(_solved_count)
             if result in ("SAT", "POSSIBLE"):
@@ -3258,13 +3428,13 @@ def run_progressive_scan_atpg(
                     stats.protocol_no_progress_rounds += 1
                     if sat_possible:
                         # Graded already, with the pattern that made it.
-                        settle_possible(row, tier_timeout)
+                        settle_possible(row, tier)
                     continue
                 candidate_counter += 1
                 vector_index = len(vectors) + 1
                 sim_started = time.perf_counter()
-                with connect(effective_db_path) as conn:
-                    init_schema(conn)
+                candidate_detections: list[int] = []
+                with candidate_conn as conn:
                     accepted, protocol_no_progress, accepted_pattern = (
                         _process_scan_candidate(
                             core,
@@ -3291,11 +3461,13 @@ def run_progressive_scan_atpg(
                             candidate_key=key if los else None,
                             seed=solved.get("seed") or None,
                             sat_possible=sat_possible,
+                            new_blocks=new_blocks,
+                            detections=candidate_detections,
                         )
                     )
                 fault_sim_seconds += time.perf_counter() - sim_started
                 if sat_possible:
-                    settle_possible(row, tier_timeout)
+                    settle_possible(row, tier)
                 if accepted:
                     seen_patterns.add(key)
                     vectors.append(candidate)
@@ -3303,12 +3475,11 @@ def run_progressive_scan_atpg(
                     round_tracker.sat_outcomes.append(result)
                     if accepted_pattern is not None:
                         accepted_patterns.append(accepted_pattern)
-                    with connect(effective_db_path) as conn:
-                        init_schema(conn)
-                        current_active_ids = {
-                            active.fault_id
-                            for active in _active_fault_rows(conn, campaign_id)
-                        }
+                    # Only a candidate's detections change the status of a
+                    # fault the loop has yet to visit (an UNSAT mark is on the
+                    # fault just solved), so dropping them gives what re-reading
+                    # the active faults gave, without the read.
+                    current_active_ids.difference_update(candidate_detections)
                 else:
                     stats.rejected_candidates += 1
                     rejected_patterns.setdefault(fault_id, set()).add(key)
@@ -3347,7 +3518,7 @@ def run_progressive_scan_atpg(
                 if scan_ctx.decompressor is not None and not q_stem:
                     solve_started = time.perf_counter()
                     testable_free = (
-                        solve(fault_id, blocked, tier_timeout, seeded=False)["result"]
+                        solve(fault_id, blocked, tier, seeded=False)["result"]
                         != "UNSAT"
                     )
                     atpg_seconds += time.perf_counter() - solve_started
@@ -3361,9 +3532,7 @@ def run_progressive_scan_atpg(
                 else:
                     # UNSAT with patterns blocked isn't a proof to classify.
                     untestable = (
-                        None
-                        if blocked
-                        else untestable_by(row, tier_timeout, proven=True)
+                        None if blocked else untestable_by(row, tier, proven=True)
                     )
                     if untestable == "hold":
                         core.mark_fault_hold_unresolved(effective_db_path, fault_id)
@@ -3429,19 +3598,19 @@ def run_progressive_scan_atpg(
             round_outcomes=round_tracker.sat_outcomes,
             possible=possible_now,
             prev_possible=prev_possible,
-        ) and not _escalation_headroom(
-            active_ids_end, prior_timeout_count, timeout_tiers
-        ):
+        ) and not _escalation_headroom(active_ids_end, prior_timeout_count, tiers):
             with connect(effective_db_path) as conn:
                 init_schema(conn)
                 _termination_sweep_q_stems(conn, campaign_id, scan_ctx.q_stem_site_keys)
             terminal = "STALLED"
             break
 
+    candidate_conn.close()
     if _executor is not None:
         _executor.shutdown(wait=False)
 
     log.info("atpg   terminated: %s", terminal)
+    ceiling.warn()
     if unresolved["hold"]:
         log.info(
             "atpg   %d faults are testable only with [scan] hold lifted "
@@ -3557,7 +3726,10 @@ def _grade_launch_candidate(
     )
     if is_los:
         capture_vector = _derive_los_capture(
-            vector, head_bits, scan_ctx.pseudo_port_map
+            vector,
+            head_bits,
+            scan_ctx.pseudo_port_map,
+            len(scan_ctx.capture_sets),
         )
     else:
         capture_vector = _derive_loc_capture(

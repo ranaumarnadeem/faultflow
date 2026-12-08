@@ -533,6 +533,26 @@ def _parser() -> argparse.ArgumentParser:
     )
     add_common(scan_compact)
 
+    shell_coverage = sub.add_parser(
+        "shell-coverage",
+        help="Grade the decompressor's and compactor's own faults by exported scan "
+        "patterns, on the composed chip",
+    )
+    add_common(shell_coverage)
+    shell_coverage.add_argument(
+        "--patterns",
+        type=Path,
+        required=True,
+        help="Patterns sim --scan --export-patterns wrote",
+    )
+    shell_coverage.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        help="The JSON report to write (default shell_coverage.json in the output "
+        "directory)",
+    )
+
     write_patterns = sub.add_parser(
         "write-patterns",
         help="Write exported scan patterns as STIL (IEEE 1450)",
@@ -832,6 +852,8 @@ def main(argv: list[str] | None = None) -> int:
             print(service.scan_compress(cfg).message)
         elif args.command == "scan-compact":
             print(service.scan_compact(cfg).message)
+        elif args.command == "shell-coverage":
+            print(service.shell_coverage(cfg, args.patterns, args.output).message)
         elif args.command == "write-patterns":
             written = service.write_patterns(
                 cfg, args.patterns, args.output, overlap=not args.no_overlap

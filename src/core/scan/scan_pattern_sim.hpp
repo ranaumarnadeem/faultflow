@@ -65,6 +65,10 @@ struct ScanPatternRequest {
   // and unsampled, like the load: faults that change what it loads aren't
   // credited (faultflow/scan/nonscan.py). Empty: none.
   std::vector<SetupCycle> setup_cycles;
+  // Scan inputs that are functional inputs too (scan on functional pins): the
+  // launch and capture drive them from capture_pi_values instead of 0. Empty:
+  // every scan input is 0 there.
+  std::vector<std::string> functional_scan_inputs;
 };
 
 // Returns true if clock i should be pulsed during the launch/capture window.
@@ -140,6 +144,13 @@ struct ScanProtocolFaultSimResult {
 // uses: a blackbox instance's cell type is usually absent from the cell map, so
 // without it an `unsupported_policy` of "fail" rejects the netlist outright.
 ScanPatternResult simulate_scan_pattern(
+    const std::string& json_path, const std::string& cell_map_path,
+    const ScanPatternRequest& request, const std::string& unsupported_policy,
+    const std::vector<std::string>& blackbox_instances = {});
+
+// simulate_scan_pattern on the bit-parallel engine: the same protocol, the good
+// machine's lane (bit 0) of a batch with no faults.
+ScanPatternResult simulate_scan_pattern_bit_parallel(
     const std::string& json_path, const std::string& cell_map_path,
     const ScanPatternRequest& request, const std::string& unsupported_policy,
     const std::vector<std::string>& blackbox_instances = {});

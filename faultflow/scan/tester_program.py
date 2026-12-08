@@ -14,8 +14,9 @@ compression or compaction the one ``scan-compress`` or ``scan-compact`` composed
 pattern's channel words (``channel_seqs``) are driven on the compression channels,
 one per shift of the load, and the decompressor's cells load the chains; the
 channels are 0 in every other cycle. A compacted unload is compared on the
-compactor's channels, each channel bit the XOR of the unload bits it reads. Scan
-clocks idle at 0."""
+compactor's channels, each channel bit the XOR of the unload bits it reads. Each
+scan clock idles at its off level ([clocks] off, recorded in the manifest: 0 unless
+declared); a pulse takes it to the other level and back, within the cycle."""
 
 from __future__ import annotations
 
@@ -25,7 +26,9 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from faultflow.scan.errors import ScanError
+from faultflow.scan.manifest import manifest_clock_net_ids, manifest_clock_off_states
 from faultflow.scan.setup import SetupCycle, setup_from_list
+from faultflow.scan.sharing import shared_scan_inputs
 
 # A pattern's phases, in the order its cycles come.
 PHASES = ("setup", "preamble", "load", "launch", "capture", "unload")
@@ -33,6 +36,15 @@ PHASES = ("setup", "preamble", "load", "launch", "capture", "unload")
 # The scanned design's instance in a composed netlist (insert_continuous_compression,
 # insert_compaction): its cells are named "core_inst__<cell>" there.
 CORE_INSTANCE = "core_inst"
+
+# A manifest's key for a view of the chip a tester reaches through plain pins, not
+# the decompressor's channels and the compactor's: {"scan_inputs": [...],
+# "scan_outputs": [...]}, each chain's pin by chain index, "" for a chain without
+# one (faultflow.wrap.serial).
+PLAIN_ACCESS = "plain_access"
+# A SoC manifest's view of one compressed block's INTEST: the block's record of
+# faultflow.project.soc_flow's ``compressed_blocks`` (the pins its channels reach).
+BLOCK_ACCESS = "block_access"
 
 
 def port_bits(ports: Mapping[str, Any], direction: str) -> list[str]:
@@ -81,6 +93,23 @@ class Chip:
     # continuous decompressor's warm-up: the first scan-ins fall off the chains'
     # far ends); the unload takes the longest chain's alone.
     warmup: int = 0
+    # Each scan clock's off level, by name: the level it idles at; a pulse takes
+    # it to the other level and back.
+    clock_off: Mapping[str, int] = field(default_factory=dict)
+    # With compression, the decompressor's clock: it re-arms the ring's clear (the
+    # scan enable's rise, seen through a flop of the previous scan enable) only on
+    # a pulse of this clock with scan enable low. "" without a decompressor.
+    reseed_clock: str = ""
+    # The module's Yosys JSON file, which FaultFlow's own simulator replays the
+    # tester program on (scan.chip_replay). None for a chip built by hand.
+    json_path: Path | None = None
+    # Scan-in pins that are functional inputs too (faultflow.scan.sharing): a
+    # capture drives the pattern's value on them, not 0.
+    functional_ins: tuple[str, ...] = ()
+    # Inputs held at 0 while the chains shift, whatever the pattern gives them in
+    # its capture: a decompressor's shared channel pins (but for the words of the
+    # load) and a shared bypass pin.
+    shift_low: tuple[str, ...] = ()
 
     @property
     def inputs(self) -> list[str]:
@@ -95,18 +124,80 @@ def _enabled(entry: Any) -> dict[str, Any] | None:
     return entry if isinstance(entry, dict) and entry.get("enabled") else None
 
 
+def _block_chip(
+    manifest: Mapping[str, Any],
+    record: Mapping[str, Any],
+    generic: Mapping[str, Any],
+    module: Mapping[str, Any],
+    clocks: tuple[str, ...],
+    clock_off: Mapping[str, int],
+) -> Chip:
+    """The SoC as one of its compressed blocks' INTEST patterns reaches it
+    (faultflow.project.soc_flow's ``compressed_blocks`` record): the SoC's pins that
+    drive the block's channels and clock, the pins its compactor's channels or its
+    chains' scan outputs come out on, the block's own warm-up and chains. The SoC's
+    other pins idle at 0."""
+    pins = [str(pin) for pin in record.get("channel_ins", [])]
+    outs = [str(pin) for pin in record.get("channel_outs", [])]
+    if "" in pins or "" in outs:
+        raise ScanError(
+            f"block {record.get('name')}'s channels reach no SoC pin: drive them "
+            "from SoC inputs and bring its compactor's to SoC outputs"
+        )
+    lengths = {int(k): int(v) for k, v in record["chain_lengths"].items()}
+    top, prefix = str(manifest["top"]), ""
+    netlist = manifest.get("sky130_verilog")
+    json_path = Path(str(manifest["generic_json"]))
+    dft = manifest.get("dft")
+    if record.get("chip") == "dft" and isinstance(dft, dict):
+        # The SoC wrapped in its generated channel network: what a tester connects to.
+        top, prefix = str(dft["top"]), f"{CORE_INSTANCE}__"
+        netlist = dft.get("sky130_verilog")
+        json_path = Path(str(dft["json"]))
+        module = json.loads(json_path.read_text("utf-8"))["modules"][top]
+    return Chip(
+        top=top,
+        module=module,
+        netlist=Path(str(netlist)) if netlist else None,
+        instance_prefix=prefix,
+        clocks=clocks,
+        scan_enable=str(manifest["scan_enable"]),
+        scan_ins=(),
+        scan_outs=() if outs else tuple(str(p) for p in record.get("scan_outs", [])),
+        channel_ins=tuple(pins),
+        channel_bits=tuple(outs),
+        fanout=tuple(tuple(int(c) for c in row) for row in record.get("fanout", [])),
+        chain_lengths=lengths,
+        max_chain_length=int(record["max_chain_length"]),
+        warmup=int(record.get("warmup", 0)),
+        clock_off=dict(clock_off),
+        reseed_clock=str(record.get("clock_pin", "")),
+        json_path=json_path,
+    )
+
+
 def chip_of(manifest: Mapping[str, Any]) -> Chip:
     """The chip a scan manifest describes, as a tester connects to it."""
     generic = json.loads(Path(str(manifest["generic_json"])).read_text("utf-8"))
     core = generic["modules"][str(manifest["top"])]
-    clock_nets = set(manifest["clock_nets"])
-    clocks = tuple(
-        name if len(port["bits"]) == 1 else f"{name}[{index}]"
+    off_by_net = dict(
+        zip(
+            manifest_clock_net_ids(dict(manifest)),
+            manifest_clock_off_states(dict(manifest)),
+        )
+    )
+    clock_bits = [
+        (name if len(port["bits"]) == 1 else f"{name}[{index}]", bit)
         for name, port in core["ports"].items()
         if port["direction"] == "input"
         for index, bit in enumerate(port["bits"])
-        if bit in clock_nets
-    )
+        if bit in off_by_net
+    ]
+    clocks = tuple(name for name, _ in clock_bits)
+    clock_off = {name: int(off_by_net[bit]) for name, bit in clock_bits}
+    block = manifest.get(BLOCK_ACCESS)
+    if isinstance(block, dict):
+        return _block_chip(manifest, block, generic, core, clocks, clock_off)
     compression = _enabled(manifest.get("compression"))
     compaction = _enabled(manifest.get("compaction"))
     if compression and compaction and not compaction.get("with_decompressor"):
@@ -118,12 +209,38 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
     if composed is None:
         top, module, prefix = str(manifest["top"]), core, ""
         verilog = manifest.get("sky130_verilog")
+        json_path = Path(str(manifest["generic_json"]))
     else:
         top = str(composed["composed_top"])
-        data = json.loads(Path(str(composed["composed_json"])).read_text("utf-8"))
+        json_path = Path(str(composed["composed_json"]))
+        data = json.loads(json_path.read_text("utf-8"))
         module, prefix = data["modules"][top], f"{CORE_INSTANCE}__"
         verilog = composed.get("sky130_verilog")
     scan_outputs = [str(p) for p in manifest["scan_outputs"]]
+    plain = manifest.get(PLAIN_ACCESS)
+    if composed is not None and isinstance(plain, dict):
+        # The tester reaches the chains by plain pins alone (EXTEST's wrapper chains,
+        # WS_EXTEST's serial chain): the composed chip's, its channels at 0, and the
+        # chains it has no pin for (""), the core's, neither loaded nor compared.
+        return Chip(
+            top=top,
+            module=module,
+            netlist=Path(str(verilog)) if verilog else None,
+            instance_prefix=prefix,
+            clocks=clocks,
+            scan_enable=str(manifest["scan_enable"]),
+            scan_ins=tuple(str(p) for p in plain["scan_inputs"]),
+            scan_outs=tuple(str(p) for p in plain["scan_outputs"]),
+            channel_ins=(),
+            channel_bits=(),
+            fanout=(),
+            chain_lengths={
+                int(c["index"]): int(c["length"]) for c in manifest["chains"]
+            },
+            max_chain_length=int(manifest["max_chain_length"]),
+            clock_off=clock_off,
+            json_path=json_path,
+        )
     fanout: tuple[tuple[int, ...], ...] = ()
     channel_bits: tuple[str, ...] = ()
     if compaction:
@@ -133,8 +250,13 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
             for row in compaction["fanout"]
         )
         channel_bits = _bus(str(compaction.get("channel_port", "tdo")), len(fanout))
+        if compaction.get("pins"):  # shown on shared pins (faultflow.scan.sharing)
+            channel_bits = tuple(str(p) for p in compaction["pins"][: len(fanout)])
     channel_ins: tuple[str, ...] = ()
     warmup = 0
+    reseed_clock = ""
+    functional_ins = shared_scan_inputs(manifest)
+    shift_low: list[str] = []
     if compression:
         if compression.get("architecture") != "continuous":
             raise ScanError(
@@ -143,7 +265,15 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
             )
         port = str(compression.get("channel_port", "tdi"))
         channel_ins = _bus(port, int(compression["num_channels"]))
+        pins = [str(p) for p in compression.get("channel_pins", [])]
+        if pins:
+            channel_ins = tuple(pins[: int(compression["num_channels"])])
+            functional_ins = [*functional_ins, *pins]
+            shift_low = list(channel_ins)
+            if compression.get("shared_select"):
+                shift_low.append(str(compression["bypass"]["select"]))
         warmup = int(compression["warmup"])
+        reseed_clock = str(compression.get("clock_port", ""))
     return Chip(
         top=top,
         module=module,
@@ -161,6 +291,11 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
         fanout=fanout,
         chain_lengths={int(c["index"]): int(c["length"]) for c in manifest["chains"]},
         max_chain_length=int(manifest["max_chain_length"]),
+        clock_off=clock_off,
+        reseed_clock=reseed_clock,
+        json_path=json_path,
+        functional_ins=tuple(functional_ins),
+        shift_low=tuple(shift_low),
     )
 
 
@@ -200,7 +335,10 @@ def cycles(
     (scan.nonscan's proof), and every flop a preamble settles stays settled under
     the holds, so the setup program -- the patterns' one -- and then the longest
     preamble are given once, first, and each capture's pulse, scan enable off, arms
-    the decompressor's reseed for the next load. A last unload ends the patterns;
+    the decompressor's reseed for the next load -- unless it pulses other clocks
+    alone (a multi-clock capture set without the decompressor's): then that
+    pattern's unload is given alone, with a preamble cycle after it, before the next
+    load (the unload doesn't overlap that load). A last unload ends the patterns;
     every pattern must shift as long (shift_length)."""
     inputs = [name for name in chip.inputs if name not in chip.clocks]
     outputs = set(chip.outputs)
@@ -231,8 +369,15 @@ def cycles(
         preamble = max(sum(c.phase == "preamble" for c in o) for o in own)
         program += [_preamble_cycle(chip, own[0])] * preamble
     previous: list[Cycle] = []  # the unload of the pattern before
+    armed = True  # the program's preamble armed the first load's reseed
     for pattern_cycles in own:
         loads = [cycle for cycle in pattern_cycles if cycle.phase == "load"]
+        if previous and not armed:
+            # The capture before left the decompressor's clock out: its unload goes
+            # alone, and a preamble cycle arms this load's reseed.
+            program += previous
+            program.append(_preamble_cycle(chip, pattern_cycles))
+            previous = []
         for t, load in enumerate(loads):
             if previous and t < len(previous):
                 unload = previous[t]
@@ -240,9 +385,19 @@ def cycles(
                     load, expect=dict(unload.expect), unloading=unload.pattern
                 )
             program.append(load)
-        program += [c for c in pattern_cycles if c.phase in ("launch", "capture")]
+        captures = [c for c in pattern_cycles if c.phase in ("launch", "capture")]
+        program += captures
+        armed = _arms_reseed(chip, [c for c in captures if c.phase == "capture"])
         previous = [cycle for cycle in pattern_cycles if cycle.phase == "unload"]
     return program + previous
+
+
+def _arms_reseed(chip: Chip, captures: list[Cycle]) -> bool:
+    """Whether the captures arm the decompressor's reseed: each pulses its clock (or
+    every clock), scan enable low. Always true without a decompressor."""
+    return not chip.reseed_clock or all(
+        c.clocks is None or chip.reseed_clock in c.clocks for c in captures
+    )
 
 
 def _preamble_cycle(chip: Chip, first: list[Cycle]) -> Cycle:
@@ -253,7 +408,8 @@ def _preamble_cycle(chip: Chip, first: list[Cycle]) -> Cycle:
     load = next(cycle for cycle in first if cycle.phase == "load")
     values = dict(load.inputs)
     values[chip.scan_enable] = 0
-    values.update(dict.fromkeys(chip.scan_ins, 0))
+    values.update(dict.fromkeys(filter(None, chip.scan_ins), 0))
+    values.update(dict.fromkeys(chip.shift_low, 0))
     return Cycle(load.pattern, "preamble", values, {})
 
 
@@ -271,8 +427,13 @@ def _pattern_cycles(
     shift.update(
         {n: int(v) for n, v in pattern.get("shift_pi_values", {}).items() if n in shift}
     )
+    scan_ins = [pin for pin in chip.scan_ins if pin]
+    shift.update(dict.fromkeys(scan_ins, 0))
+    shift.update(dict.fromkeys(chip.shift_low, 0))
+    capture.update(
+        dict.fromkeys((p for p in scan_ins if p not in chip.functional_ins), 0)
+    )
     for values in (capture, shift):
-        values.update(dict.fromkeys(chip.scan_ins, 0))
         values[chip.scan_enable] = 0
     own: list[Cycle] = _setup_cycles(
         chip,
@@ -290,16 +451,20 @@ def _pattern_cycles(
             {pin: seq[t] if t < len(seq) else 0 for pin, seq in words.items()}
         )
         own.append(Cycle(index, "load", values, {}))
+    # Its launch and capture pulse its capture set's clocks alone; the load and
+    # unload shift every chain.
+    pulsed = _capture_clocks(chip, pattern, index)
     launch = str(pattern.get("launch", ""))
     if launch == "loc":
-        own.append(Cycle(index, "launch", dict(capture), {}))
+        own.append(Cycle(index, "launch", dict(capture), {}, clocks=pulsed))
     elif launch == "los":
         heads = {c: [b] for c, b in pattern.get("launch_scan_in", {}).items()}
-        own.append(Cycle(index, "launch", _shifting(chip, shift, heads, 0), {}))
+        launched = _shifting(chip, shift, heads, 0)
+        own.append(Cycle(index, "launch", launched, {}, clocks=pulsed))
     elif launch:
         raise ScanError(f"pattern {index}: unknown launch {launch!r}")
     strobed = {n: int(v) for n, v in given.items() if n in outputs}
-    own.append(Cycle(index, "capture", dict(capture), dict(strobed)))
+    own.append(Cycle(index, "capture", dict(capture), dict(strobed), clocks=pulsed))
     for t in range(shifts):
         shifting = _shifting(chip, shift, {}, t)
         unload = _unloaded(chip, pattern, t)
@@ -307,31 +472,50 @@ def _pattern_cycles(
     return own
 
 
+def check_chip_setup(chip: Chip, setup: Sequence[SetupCycle], where: str) -> None:
+    """Refuse a test setup program the chip a tester connects to can't take: it sets
+    only that chip's input bits (not a scan clock), pulses scan clocks only, and,
+    with a decompressor, never pulses with the scan enable at 1.
+
+    The program is the core's: its cycles name the core's inputs, and the grade of the
+    core runs them with every other input at 0. On the composed chip the core's
+    scan-in ports are the decompressor's outputs, not pins, and a pulse with the scan
+    enable up would shift the chains with the ring's bits, not the 0s the grade
+    shifts. A program that doesn't shift leaves the decompressor out of it: the
+    channels and the scan enable stay at 0, and it reseeds from the first load's
+    rise of the scan enable."""
+    names = {name for name in chip.inputs if name not in chip.clocks}
+    for number, cycle in enumerate(setup):
+        for name, _ in cycle.inputs:
+            if name not in names:
+                raise ScanError(
+                    f"{where} sets {name}, which is not an input of the chip or is "
+                    "a scan clock"
+                )
+        unknown = sorted(set(cycle.pulse) - set(chip.clocks))
+        if unknown:
+            raise ScanError(f"{where} pulses {unknown}, not scan clocks")
+        if chip.channel_ins and cycle.pulse and cycle.value(chip.scan_enable):
+            raise ScanError(
+                f"{where}, cycle {number}, pulses with {chip.scan_enable} at 1: "
+                "that shifts the scan chains, which the chip's decompressor would "
+                "load with its ring's bits and the grade of the core with 0s -- "
+                "set the scan enable only in cycles that pulse no clock"
+            )
+
+
 def _setup_cycles(
     chip: Chip, inputs: list[str], index: int, setup: Sequence[SetupCycle]
 ) -> list[Cycle]:
     """Pattern `index`'s test setup program: in each cycle every input at the
-    value the program gives it, 0 if none, and the clocks it pulses."""
-    if setup and (chip.channel_ins or chip.channel_bits):
-        raise ScanError(
-            f"pattern {index} has a test setup program, which a chip with scan "
-            "compression or compaction can't take"
-        )
+    value the program gives it, 0 if none -- the scan enable and, with scan
+    compression, every channel among them -- and the clocks it pulses."""
+    check_chip_setup(chip, setup, f"pattern {index}'s test setup")
     found: list[Cycle] = []
     for cycle in setup:
         values = dict.fromkeys(inputs, 0)
         for name, value in cycle.inputs:
-            if name not in values:
-                raise ScanError(
-                    f"pattern {index}'s test setup sets {name}, which is not an "
-                    "input of the chip or is a scan clock"
-                )
             values[name] = int(value)
-        unknown = sorted(set(cycle.pulse) - set(chip.clocks))
-        if unknown:
-            raise ScanError(
-                f"pattern {index}'s test setup pulses {unknown}, not scan clocks"
-            )
         pulsed = tuple(sorted(cycle.pulse))
         found.append(
             Cycle(
@@ -344,6 +528,24 @@ def _setup_cycles(
             )
         )
     return found
+
+
+def _capture_clocks(
+    chip: Chip, pattern: Mapping[str, Any], index: int
+) -> tuple[str, ...] | None:
+    """The scan clocks pattern `index`'s launch and capture pulse, sorted (its
+    capture set, ScanPattern.capture_clocks); None: all of them."""
+    raw = pattern.get("capture_clocks")
+    if raw is None:
+        return None
+    clocks = tuple(sorted(str(clock) for clock in raw))
+    stray = [clock for clock in clocks if clock not in chip.clocks]
+    if stray or not clocks:
+        raise ScanError(
+            f"pattern {index}: capture clocks {', '.join(clocks) or 'none'} aren't "
+            f"scan clocks ({', '.join(chip.clocks)})"
+        )
+    return None if set(clocks) == set(chip.clocks) else clocks
 
 
 def _shift_length(chip: Chip, pattern: Mapping[str, Any], index: int) -> int:
@@ -397,6 +599,8 @@ def _shifting(
     shifted = dict(values)
     shifted[chip.scan_enable] = 1
     for chain, pin in enumerate(chip.scan_ins):
+        if not pin:
+            continue  # a chain the tester has no pin for
         chain_bits = bits.get(str(chain), [])
         shifted[pin] = int(chain_bits[t]) if t < len(chain_bits) else 0
     return shifted
@@ -417,7 +621,7 @@ def _unloaded(chip: Chip, pattern: Mapping[str, Any], t: int) -> dict[str, int |
         return int(bits[t]) if t < len(bits) else None
 
     if not chip.channel_bits:
-        return {pin: known(chain) for chain, pin in enumerate(chip.scan_outs)}
+        return {pin: known(chain) for chain, pin in enumerate(chip.scan_outs) if pin}
     expect: dict[str, int | None] = {}
     for pin, row in zip(chip.channel_bits, chip.fanout):
         read = [known(chain) for chain in row]

@@ -18,9 +18,9 @@ patent's claim language.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 from faultflow.pdk.synth import LibraryArg
 from faultflow.project.assemble import assemble_soc
@@ -85,6 +85,9 @@ def compactor_wrapper_verilog(
     channel_port: str = "tdo",
     instance_name: str = "core_inst",
     decompressor: ContinuousDecompressor | None = None,
+    extest_tails: Mapping[str, str] | None = None,
+    bypass_tails: Mapping[str, str] | None = None,
+    mux_inputs: Sequence[str] = (),
 ) -> str:
     """Emit compactor wrapper RTL: instantiate ``core_module`` by name (a
     real instantiation -- blackboxing happens later, in assemble.py's
@@ -97,6 +100,17 @@ def compactor_wrapper_verilog(
     it as well: the scan inputs become internal wires its phase shifter drives,
     and its channel port an input -- one module around the one core instance,
     so the whole chip is one netlist.
+
+    ``extest_tails``: scan-out port -> the name of an output port of the chip that
+    shows that chain's end alongside the compactor's (a wrapped block's wrapper
+    chains, which EXTEST reads one by one: an XOR with a core chain is unknown).
+    ``bypass_tails``: the same for the compression bypass, every chain's; a chain that
+    is also an EXTEST tail has the one port.
+
+    ``mux_inputs``: scan on functional pins (faultflow.scan.sharing) -- the core's
+    inputs to the muxes on its shared outputs. The chip gets no ``channel_port``:
+    input k is driven with channel k, or with the decompressor's bypass pin at 1
+    with chain k's end (and, past the channels, always chain k's end).
 
     ``scan_out_ports`` is the ordered list of the design's actual scan-chain
     output port names (one per chain), and ``fanout[o]`` indexes INTO
@@ -129,7 +143,7 @@ def compactor_wrapper_verilog(
         raise ValueError(f"module {core_module!r} has no ports")
 
     scan_in_ports = decompressor.scan_in_ports if decompressor is not None else []
-    internal = set(scan_out_ports) | set(scan_in_ports)
+    internal = set(scan_out_ports) | set(scan_in_ports) | set(mux_inputs)
     passthrough_names = [name for name in ports if name not in internal]
     if channel_port in passthrough_names:
         raise ValueError(
@@ -138,6 +152,7 @@ def compactor_wrapper_verilog(
         )
     in_channels: list[str] = []
     in_lines: list[str] = []
+    plain_heads: list[str] = []
     if decompressor is not None:
         decompressor.check_ports(passthrough_names, core_module)
         if decompressor.channel_port == channel_port:
@@ -145,33 +160,83 @@ def compactor_wrapper_verilog(
                 f"the compression and compaction channels are both named "
                 f"{channel_port!r}; name one of them something else"
             )
-        in_channels = [decompressor.channel_port]
-        in_lines = [*decompressor.verilog(), ""]
+        in_channels = [] if decompressor.channel_pins else [decompressor.channel_port]
+        plain_heads = decompressor.extra_ports
+        in_lines = [*decompressor.channel_wires(), *decompressor.verilog(), ""]
+    tails = dict(extest_tails or {})
+    for tail_chain, plain in (bypass_tails or {}).items():
+        if tails.get(tail_chain, plain) != plain:
+            raise ValueError(
+                f"chain {tail_chain} has two plain tail ports: the EXTEST tail "
+                f"{tails[tail_chain]} and the bypass tail {plain}; it has one, for both"
+            )
+        tails[tail_chain] = plain
+    for tail_chain, plain in tails.items():
+        taken = {*passthrough_names, channel_port, *in_channels, *plain_heads}
+        if tail_chain not in scan_out_ports:
+            raise ValueError(f"EXTEST tail on {tail_chain}: not a scan-out port")
+        if plain in taken or plain in scan_out_ports or plain in scan_in_ports:
+            raise ValueError(
+                f"the EXTEST tail port {plain!r} is already a port or wire of the chip"
+            )
+        if list(tails.values()).count(plain) > 1:
+            raise ValueError(f"the EXTEST tail port {plain!r} is used twice")
 
     port_decls: list[str] = []
-    port_list: list[str] = passthrough_names + in_channels + [channel_port]
+    out_channels = [] if mux_inputs else [channel_port]
+    port_list: list[str] = (
+        passthrough_names
+        + in_channels
+        + out_channels
+        + plain_heads
+        + list(tails.values())
+    )
     for name in passthrough_names:
         port = ports[name]
         direction = port.get("direction", "input")
         width = len(port.get("bits", []))
         port_decls.append(_port_decl(name, direction, width))
     if decompressor is not None:
-        port_decls.append(
-            _port_decl(decompressor.channel_port, "input", decompressor.channel_width)
-        )
-    port_decls.append(_port_decl(channel_port, "output", len(fanout)))
+        port_decls += [
+            _port_decl(name, "input", decompressor.channel_width)
+            for name in in_channels
+        ]
+    port_decls += [_port_decl(name, "output", len(fanout)) for name in out_channels]
+    port_decls += [_port_decl(name, "input", 1) for name in plain_heads]
+    port_decls += [_port_decl(name, "output", 1) for name in tails.values()]
 
-    wire_decls = [f"  wire {name};" for name in [*scan_in_ports, *scan_out_ports]]
+    wires = [*scan_in_ports, *scan_out_ports, *mux_inputs]
+    wire_decls = [f"  wire {name};" for name in wires]
+    targets = (
+        [channel_port]
+        if len(fanout) <= 1
+        else [f"{channel_port}[{o}]" for o in range(len(fanout))]
+    )
+    if mux_inputs:
+        # Kept, so that the check finds the channels apart from what picks them.
+        declared = "" if len(fanout) <= 1 else f"[{len(fanout) - 1}:0] "
+        wire_decls.append(f"  (* keep *) wire {declared}{channel_port};")
     assigns = []
-    for o, row in enumerate(fanout):
+    for target, row in zip(targets, fanout):
         terms = " ^ ".join(f"{scan_out_ports[c]}" for c in row)
-        target = channel_port if len(fanout) <= 1 else f"{channel_port}[{o}]"
         assigns.append(f"  assign {target} = {terms};")
+    assigns += [f"  assign {plain} = {chain};" for chain, plain in tails.items()]
+    select = (
+        decompressor.bypass_select
+        if decompressor is not None and decompressor.bypass_heads
+        else ""
+    )
+    for k, name in enumerate(mux_inputs):
+        channel = targets[k] if k < len(targets) else ""
+        if not select:
+            source = channel or "1'b0"
+        elif channel:
+            source = f"{select} ? {scan_out_ports[k]} : {channel}"
+        else:
+            source = scan_out_ports[k]
+        assigns.append(f"  assign {name} = {source};")
 
-    inst_conns = [
-        f"    .{name}({name})"
-        for name in [*passthrough_names, *scan_in_ports, *scan_out_ports]
-    ]
+    inst_conns = [f"    .{name}({name})" for name in [*passthrough_names, *wires]]
 
     lines = [
         f"module {wrapper_module}({', '.join(port_list)});",
@@ -199,6 +264,11 @@ class CompactionMap:
 
     num_outputs: int
     fanout: list[list[int]]
+    # Scan-out port -> the chip's plain output port that shows the chain's end
+    # (a pin-wrapped block's wrapper chains, for EXTEST); empty without any.
+    extest_tails: dict[str, str] = field(default_factory=dict)
+    # The same for the compression bypass: every chain's end (empty without one).
+    bypass_tails: dict[str, str] = field(default_factory=dict)
 
 
 def insert_compaction(
@@ -212,6 +282,9 @@ def insert_compaction(
     workdir: Path,
     channel_port: str = "tdo",
     decompressor: ContinuousDecompressor | None = None,
+    extest_tails: Mapping[str, str] | None = None,
+    bypass_tails: Mapping[str, str] | None = None,
+    mux_inputs: Sequence[str] = (),
 ) -> tuple[Path, CompactionMap]:
     """Insert a static XOR-tree space compactor around a frozen, already
     scan-stitched core netlist, producing one flat composed netlist at
@@ -244,6 +317,9 @@ def insert_compaction(
         channel_port=channel_port,
         instance_name=instance_name,
         decompressor=decompressor,
+        extest_tails=extest_tails,
+        bypass_tails=bypass_tails,
+        mux_inputs=mux_inputs,
     )
 
     workdir.mkdir(parents=True, exist_ok=True)
@@ -259,4 +335,6 @@ def insert_compaction(
         output_json=output_json,
         workdir=workdir,
     )
-    return output_json, CompactionMap(num_outputs, fanout)
+    return output_json, CompactionMap(
+        num_outputs, fanout, dict(extest_tails or {}), dict(bypass_tails or {})
+    )

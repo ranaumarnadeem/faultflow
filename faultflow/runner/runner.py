@@ -55,10 +55,20 @@ from faultflow.scan import (
     verilog_to_json,
 )
 from faultflow.rule_check.model import RuleCheckReport
-from faultflow.scan.checks import Transparent, check_scan_structure
+from faultflow.scan.checks import (
+    Transparent,
+    check_scan_structure,
+    compressed_block_bridges,
+)
 from faultflow.scan.atpg_view import build_scan_atpg_view
+from faultflow.scan.capture_sets import (
+    CaptureSets,
+    capture_crossings,
+    plan_capture_sets,
+)
 from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.clock_gates import clock_path_problems
+from faultflow.scan.clocks import resolve_declared_clocks
 from faultflow.scan.compression import (
     ContinuousDecompressor,
     insert_continuous_compression,
@@ -72,7 +82,11 @@ from faultflow.scan.instrument_guard import (
     check_test_instruments,
     manifest_instrument_globs,
 )
-from faultflow.scan.manifest import manifest_clock_net_ids, manifest_clock_ports
+from faultflow.scan.manifest import (
+    manifest_clock_net_ids,
+    manifest_clock_off_states,
+    manifest_clock_ports,
+)
 from faultflow.scan.reports import (
     format_dry_run,
     hash_file,
@@ -89,8 +103,14 @@ from faultflow.scan.nonscan import (
     scan_clock_off,
 )
 from faultflow.scan.setup import SetupCycle, check_setup, load_setup, setup_hash
+from faultflow.scan.sharing import (
+    pin_bit,
+    pin_location,
+    pin_sharing,
+    shared_scan_inputs,
+)
 from faultflow.scan.stil import write_stil
-from faultflow.scan.tester_program import chip_of, cycles
+from faultflow.scan.tester_program import check_chip_setup, chip_of, cycles
 from faultflow.scan.shift_controls import (
     shift_control_message,
     shift_control_violations,
@@ -100,18 +120,26 @@ from faultflow.scan.yosys import json_to_verilog
 from faultflow.verify import IverilogVerifier, VerificationError
 from faultflow.wrap.block import WrapOptions, WrapResult, format_decisions, wrap_block
 from faultflow.wrap.environment import ENVIRONMENT, intest_harness, with_environment
-from faultflow.wrap.graybox import chip_patterns, extest_graybox, with_core
+from faultflow.wrap.graybox import (
+    chip_patterns,
+    extest_graybox,
+    is_soc_wrapper,
+    with_core,
+)
 from faultflow.wrap.sides import EXTEST, FAULT_TYPES, owner, sides_of
 from faultflow.wrap.errors import WrapError
 from faultflow.wrap.record import (
     mode_holds,
     mode_setup,
     serial_nets,
+    wrapper_clock,
     wrapper_record,
 )
 from faultflow.wrap.serial import (
+    PLAIN,
     for_patterns,
     is_serial,
+    plain_extest_ports,
     serial_extest,
     serial_manifest,
 )
@@ -236,6 +264,36 @@ def _with_unknown_cells(cfg: FaultflowConfig, generic_json: Path) -> FaultflowCo
     return dataclasses.replace(
         cfg,
         unknown_cells=_unknown_cells(cfg, generic_json, resolve_scan_cell_map(cfg)),
+    )
+
+
+def _is_composed(manifest: Mapping[str, Any]) -> bool:
+    """Whether scan compression or compaction composed the chip a tester connects
+    to (the manifest has an enabled entry) *around a block*: a SoC's own decompressor
+    and compactor load its wrapper chains in EXTEST as they are (:func:`_soc_composed`),
+    where a block's are bypassed through plain ports."""
+    return not is_soc_wrapper(manifest.get("wrapper")) and any(
+        isinstance(manifest.get(key), dict) and manifest[key].get("enabled")
+        for key in ("compression", "compaction")
+    )
+
+
+def _soc_composed(manifest: Mapping[str, Any]) -> bool:
+    """Whether the manifest is a SoC's with its own scan compression or compaction."""
+    return is_soc_wrapper(manifest.get("wrapper")) and any(
+        isinstance(manifest.get(key), dict) and manifest[key].get("enabled")
+        for key in ("compression", "compaction")
+    )
+
+
+def _without_composed_chip(cfg: FaultflowConfig) -> FaultflowConfig:
+    """``cfg`` for the EXTEST of a compressed or compacted block: its wrapper chains
+    are loaded and read one by one through plain ports (faultflow.wrap.serial), so
+    the run grades them without the decompressor and the compactor."""
+    return dataclasses.replace(
+        cfg,
+        compression=dataclasses.replace(cfg.compression, enabled=False),
+        compaction=dataclasses.replace(cfg.compaction, enabled=False),
     )
 
 
@@ -445,6 +503,86 @@ class Runner:
             conn, campaign_type or self._campaign_type(scan), payload
         )
 
+    def _declared_clock_off_states(
+        self,
+        scan_clock_ports: list[str],
+        module: dict[str, Any],
+        wrapper_clock_port: str | None = None,
+    ) -> tuple[int, ...]:
+        """[clocks] checked against the scan clocks (faultflow.scan.clocks): each
+        scan clock's off level, or RunnerError. `wrapper_clock_port`: the IEEE
+        1500 wrapper's clock, FaultFlow's own (declared already)."""
+        inputs = [name for name, _ in port_bits(module, "input")]
+        try:
+            return resolve_declared_clocks(
+                scan_clock_ports,
+                inputs,
+                self.cfg.clocks,
+                self.cfg.clock_groups,
+                implicit=[wrapper_clock_port] if wrapper_clock_port else (),
+            )
+        except ScanError as exc:
+            raise RunnerError(str(exc)) from exc
+
+    def _capture_sets(
+        self,
+        cfg: FaultflowConfig,
+        manifest: dict[str, Any],
+        generic_json: Path,
+        view: dict[str, Any],
+        pseudo_port_map: dict[str, dict[str, Any]],
+    ) -> CaptureSets:
+        """The campaign's capture sets (faultflow.scan.capture_sets), planned from
+        the data paths `view` (built without them) has between the domains."""
+        ports = manifest_clock_ports(manifest, generic_json, error_cls=RunnerError)
+        if len(ports) < 2:
+            return (tuple(ports),)
+        core = _load_core()
+        if core is None:
+            raise RunnerError(
+                "C++ extension _faultflow_core is required. "
+                "Run: cmake --build build -- -j2"
+            )
+        # A file of its own: the core's graph cache keys a path by its size and
+        # time, and the view is written again at its own path.
+        path = self.cfg.intermediate_dir / "scan_atpg_view.domains.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(view), encoding="utf-8")
+        try:
+            crossings = capture_crossings(
+                core,
+                path,
+                resolve_scan_cell_map(cfg),
+                cfg.simulation.unsupported_cells,
+                pseudo_port_map,
+                dict(zip(manifest_clock_net_ids(manifest), ports)),
+            )
+        finally:
+            path.unlink(missing_ok=True)
+        try:
+            return plan_capture_sets(
+                ports, manifest_clock_off_states(manifest), cfg.clock_groups, crossings
+            )
+        except ScanError as exc:
+            raise RunnerError(str(exc)) from exc
+
+    def _check_manifest_clocks(
+        self, manifest: dict[str, Any], module: dict[str, Any]
+    ) -> None:
+        """The scan manifest's clocks are the config's: a [clocks] edited after
+        `ff.py scan` (an off level, a clock declared or dropped) would grade with
+        levels the scanned netlist's manifest doesn't record."""
+        ports = manifest_clock_ports(manifest, module=module, error_cls=RunnerError)
+        wanted = list(
+            self._declared_clock_off_states(ports, module, wrapper_clock(manifest))
+        )
+        # A manifest that records none reads every clock at 0.
+        if manifest_clock_off_states(manifest) != wanted:
+            raise RunnerError(
+                "[clocks] differs from what ff.py scan recorded in the scan manifest "
+                "(the clocks' off levels): re-run ff.py scan"
+            )
+
     def _config_fingerprint_payload(self) -> dict[str, object]:
         payload: dict[str, object] = {
             "top": self.cfg.top,
@@ -510,6 +648,16 @@ class Runner:
                 self.cfg.compression.effective_ring_width
             )
             payload["compression_warmup"] = self.cfg.compression.effective_warmup
+        if self.cfg.clocks:
+            # The declared clocks' off levels are the levels every scan test holds
+            # them at between pulses. Keyed only when declared, so a design
+            # without [clocks] keeps its config_hash.
+            payload["clocks"] = [
+                [clock.port, clock.off_state] for clock in self.cfg.clocks
+            ]
+        if self.cfg.clock_groups:
+            # Clocks pulsed together decide which faults are cross-domain.
+            payload["clock_groups"] = [list(group) for group in self.cfg.clock_groups]
         if self.cfg.simulation.unsupported_cells == "blackbox":
             # The cells this leaves out have unknown outputs: nothing they reach
             # is credited, and what only they block is blackbox_unresolved. A
@@ -795,6 +943,10 @@ class Runner:
         so_base = self.cfg.scan.scan_out if scan_out is None else scan_out
         se_name = self.cfg.scan.scan_enable if scan_enable is None else scan_enable
         do_techmap = self.cfg.scan.run_techmap if run_techmap is None else run_techmap
+        try:
+            sharing = pin_sharing(self.cfg)
+        except ScanError as exc:
+            raise RunnerError(str(exc)) from exc
 
         if dry_run:
             # The wrapped netlist only in a scratch file: a dry run writes nothing.
@@ -815,6 +967,7 @@ class Runner:
                         nonscan_cells=self.cfg.scan.nonscan_cells,
                         wrapper_chains=self.cfg.scan.wrapper_chains,
                         holds=dict(self.cfg.scan.hold),
+                        sharing=sharing,
                     )
                 except ScanError as exc:
                     raise RunnerError(str(exc)) from exc
@@ -841,6 +994,8 @@ class Runner:
                 nonscan_cells=self.cfg.scan.nonscan_cells,
                 wrapper_chains=self.cfg.scan.wrapper_chains,
                 holds=dict(self.cfg.scan.hold),
+                test_mode_port=self.cfg.scan.test_mode_port,
+                sharing=sharing,
             )
             log.info(
                 "scan   inserted  %d chains  %d scan cells  %.1fs",
@@ -897,6 +1052,13 @@ class Runner:
             raise RunnerError(str(exc)) from exc
         if wrapper is not None:
             manifest["wrapper"] = wrapper
+        off_states = self._declared_clock_off_states(
+            list(result.clock_ports), stitched, wrapper_clock(manifest)
+        )
+        if self.cfg.clocks:
+            # The level each scan clock idles at in every scan test (an
+            # undeclared single-clock design's manifest stays as it was: 0).
+            manifest["clock_off_states"] = list(off_states)
         write_scan_artifacts(
             self.cfg.manifests_dir,
             scan_report_path or self.cfg.scan_report_path,
@@ -1055,6 +1217,14 @@ class Runner:
         latest = manifest.get("latest_check")
         if not isinstance(latest, dict) or latest.get("status") != "PASS":
             raise RunnerError("run scan-check successfully before scan-compress")
+        raw_shared = manifest.get("shared")
+        shared: dict[str, Any] = raw_shared if isinstance(raw_shared, dict) else {}
+        if shared.get("scan_inputs"):
+            raise RunnerError(
+                "ff.py scan loaded the chains through the shared pins themselves "
+                "([scan] share_scan_in, with no [compression] then): run ff.py scan "
+                "again"
+            )
 
         raw_scan_in_ports = manifest.get("scan_inputs", [])
         scan_in_ports = (
@@ -1062,6 +1232,7 @@ class Runner:
             if isinstance(raw_scan_in_ports, list)
             else []
         )
+        channel_pins = [str(pin) for pin in shared.get("channel_inputs", [])]
         clock_port = self.cfg.compression.clock or self._default_clock_port(
             manifest, generic_json
         )
@@ -1080,6 +1251,40 @@ class Runner:
             core_top,
             self.cfg.compression.channels,
         )
+        # A pin-wrapped block's wrapper chains also load from plain ports, while
+        # the wrapper's EXTEST pin is 1 (EXTEST can't use the decompressor).
+        extest_select, extest_heads, _ = plain_extest_ports(manifest)
+        # With [compression] bypass, every chain loads from a plain port while the
+        # bypass pin is 1: the wrapper chains' (already EXTEST's), or its own.
+        bypass_select = (
+            self.cfg.compression.bypass_port if (self.cfg.compression.bypass) else ""
+        )
+        bypass_heads = (
+            {name: extest_heads.get(name, f"{name}_byp") for name in scan_in_ports}
+            if bypass_select
+            else {}
+        )
+        shared_select = False
+        if channel_pins:
+            wanted = self.cfg.compression.channels
+            if bypass_select:
+                wanted = max(wanted, len(scan_in_ports))
+            if len(channel_pins) < wanted:
+                raise RunnerError(
+                    f"ff.py scan shared {len(channel_pins)} input pin(s), the "
+                    f"compression needs {wanted}: run ff.py scan again"
+                )
+            if bypass_select:
+                # Chain i's plain head is pin i, and the bypass pin may be a pin too.
+                bypass_heads = dict(zip(scan_in_ports, channel_pins))
+                shared_select = self._shared_bypass_pin(
+                    manifest, generic_json, bypass_select, channel_pins
+                )
+        if "[" in bypass_select and not shared_select:
+            raise RunnerError(
+                f"[compression] bypass_port: {bypass_select} names a bit of a bus, "
+                "which only a pin of the chip can be, with [scan] share_scan_in"
+            )
         try:
             _, decompressor = insert_continuous_compression(
                 generic_json,
@@ -1094,6 +1299,12 @@ class Runner:
                 clock_port=clock_port,
                 scan_enable_port=scan_enable_port,
                 channel_port=self.cfg.compression.channel_port,
+                extest_select=extest_select,
+                extest_heads=extest_heads,
+                bypass_select=bypass_select,
+                bypass_heads=bypass_heads,
+                channel_pins=channel_pins,
+                shared_select=shared_select,
             )
         except (ScanError, ValueError) as exc:
             raise RunnerError(str(exc)) from exc
@@ -1163,6 +1374,34 @@ class Runner:
             + compacted
         )
 
+    def _shared_bypass_pin(
+        self,
+        manifest: dict[str, Any],
+        generic_json: Path,
+        bypass_port: str,
+        channel_pins: list[str],
+    ) -> bool:
+        """Whether [compression] bypass_port names an input pin of the chip, which
+        then chooses the bypass; False for a pin of its own."""
+        data = json.loads(generic_json.read_text(encoding="utf-8"))
+        module = data["modules"][str(manifest["top"])]
+        if pin_location(module, bypass_port) is None:
+            return False
+        try:
+            net = pin_bit(module, bypass_port, "input")
+        except ScanError as exc:
+            raise RunnerError(f"[compression] bypass_port: {exc}") from exc
+        taken = [*channel_pins, str(manifest["scan_enable"])]
+        if manifest.get("test_mode_port"):
+            taken.append(str(manifest["test_mode_port"]))
+        clocks = set(manifest_clock_net_ids(manifest))
+        if bypass_port in taken or net in clocks:
+            raise RunnerError(
+                f"[compression] bypass_port: {bypass_port} is a clock or already "
+                "carries the scan path"
+            )
+        return True
+
     def scan_compact(self) -> str:
         """Insert the static XOR-tree space compactor
         (``faultflow.scan.compaction.insert_compaction``) around the already
@@ -1215,6 +1454,15 @@ class Runner:
         if liberty is None or not liberty.exists():
             raise RunnerError(f"liberty file not found: {liberty}")
         generic_json = Path(str(manifest["generic_json"]))
+        raw_shared = manifest.get("shared")
+        shared: dict[str, Any] = raw_shared if isinstance(raw_shared, dict) else {}
+        if shared.get("scan_outputs"):
+            raise RunnerError(
+                "ff.py scan unloaded the chains through the shared pins themselves "
+                "([scan] share_scan_out, with no [compaction] then): run ff.py scan "
+                "again"
+            )
+        muxed = list(shared.get("channel_outputs", []))
         raw_scan_out_ports = manifest.get("scan_outputs", [])
         scan_out_ports = (
             [str(p) for p in raw_scan_out_ports]
@@ -1237,6 +1485,28 @@ class Runner:
             channels,
             ", with the decompressor" if decompressor is not None else "",
         )
+        # A pin-wrapped block's wrapper chains' ends are also plain output ports
+        # (EXTEST reads them one by one, not XORed with the core's chains).
+        _, _, extest_tails = plain_extest_ports(manifest)
+        # With the bypass (the decompressor's pin, or [compaction] bypass alone),
+        # every chain's end is a plain output too.
+        bypassed = decompressor is not None and bool(decompressor.bypass_heads)
+        bypass_tails = (
+            {name: extest_tails.get(name, f"{name}_byp") for name in scan_out_ports}
+            if self.cfg.compaction.bypass or bypassed
+            else {}
+        )
+        mux_inputs = [str(record["input"]) for record in muxed]
+        if muxed:
+            # The shared pins show the compactor's channels, and with the
+            # decompressor's bypass chain i's end on pin i, by its pin.
+            wanted = max(channels, len(scan_out_ports)) if bypassed else channels
+            if len(muxed) < wanted:
+                raise RunnerError(
+                    f"ff.py scan shared {len(muxed)} output pin(s), the compaction "
+                    f"needs {wanted}: run ff.py scan again"
+                )
+            bypass_tails = {}
         try:
             _, compaction_map = insert_compaction(
                 generic_json,
@@ -1248,6 +1518,9 @@ class Runner:
                 workdir=workdir,
                 channel_port=channel_port,
                 decompressor=decompressor,
+                extest_tails=extest_tails,
+                bypass_tails=bypass_tails,
+                mux_inputs=mux_inputs,
             )
         except (ScanError, ValueError) as exc:
             raise RunnerError(str(exc)) from exc
@@ -1270,6 +1543,13 @@ class Runner:
             "composed_json_hash": _hash_file(output_json),
             "with_decompressor": decompressor is not None,
         }
+        if compaction_map.extest_tails:
+            compaction_entry["extest_tails"] = dict(compaction_map.extest_tails)
+        if compaction_map.bypass_tails:
+            compaction_entry["bypass_tails"] = dict(compaction_map.bypass_tails)
+        if muxed:
+            compaction_entry["pins"] = [str(record["pin"]) for record in muxed]
+            compaction_entry["mux_inputs"] = mux_inputs
         manifest["compaction"] = compaction_entry
         structural = check_compaction_structure(manifest, Path(self.cfg.cell_lib))
         errors = list(structural.errors)
@@ -1317,6 +1597,47 @@ class Runner:
             prefix="core_inst__",
         )
         return output_json, sdc
+
+    def shell_coverage(self, patterns: Path, output: Path | None = None) -> str:
+        """The stuck-at coverage of the composed chip's shell -- the decompressor and
+        compactor scan-compress and scan-compact added -- by the exported `patterns`
+        (faultflow.scan.shell_grade), written as JSON to `output` (default
+        ``shell_coverage.json`` in the output directory). Beside the campaigns: it
+        adds nothing to their denominators."""
+        from faultflow.scan.shell_grade import grade_shell
+
+        manifest_path = self._scan_manifest_path()
+        if not manifest_path.exists():
+            raise RunnerError(f"scan manifest not found: {manifest_path}")
+        if not patterns.exists():
+            raise RunnerError(f"exported patterns not found: {patterns}")
+        manifest = load_manifest(manifest_path)
+        exported = json.loads(patterns.read_text(encoding="utf-8"))
+        core = _load_core()
+        if core is None:
+            raise RunnerError("C++ extension _faultflow_core is required")
+        cell_map = resolve_scan_cell_map(self.cfg)
+        try:
+            manifest = for_patterns(manifest, exported, _load_json_object(cell_map))
+            chip = chip_of(manifest)
+            result = grade_shell(
+                core,
+                chip,
+                exported,
+                cell_map,
+                unsupported=self.cfg.simulation.unsupported_cells,
+            )
+        except (ScanError, WrapError) as exc:
+            raise RunnerError(str(exc)) from exc
+        target = output or self.cfg.output_dir / "shell_coverage.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(result.to_json(), indent=2) + "\n", "utf-8")
+        percent = result.percent
+        return (
+            f"shell coverage {result.detected}/{result.faults} stuck-at faults "
+            f"({'n/a' if percent is None else f'{percent:.2f}%'}) on {result.sites} "
+            f"sites, by {len(exported)} pattern(s); report {target}"
+        )
 
     def write_patterns(
         self, patterns: Path, output: Path, *, overlap: bool = True
@@ -1590,6 +1911,17 @@ class Runner:
             )
         chains = box.chains
         shifted = box.manifest
+        if (
+            wrapper.get("control") == "wsp"
+            and _is_composed(manifest)
+            and not serial_extest(self.cfg)
+        ):
+            raise RunnerError(
+                "EXTEST of a compressed or compacted block a WSP controls runs in "
+                "WS_EXTEST ([wrap] extest_instruction = WS_EXTEST): the other "
+                "instructions load the wrapper chains through their own scan ports, "
+                "which the decompressor drives"
+            )
         if serial_extest(self.cfg):
             # WS_EXTEST: the boundary register from WSI to WSO, traced on the
             # chip's own cells; the chip takes the patterns as they are.
@@ -1609,11 +1941,31 @@ class Runner:
         }
         return path, run_manifest, chains, box.cores
 
+    def _test_mode_hold(self, manifest: Mapping[str, Any]) -> dict[str, int]:
+        """The test-mode input falling-edge flops' clocks are turned by
+        (stitch._TestModeClocks) at 1, as every scan test holds it; none without
+        one. [scan] hold holding it at 0 is an error."""
+        port = manifest.get("test_mode_port")
+        if not port:
+            return {}
+        user = dict(self.cfg.scan.hold)
+        if user.get(str(port), 1) != 1:
+            raise RunnerError(
+                f"[scan] hold {port}:0 contradicts the scan test, which holds the "
+                f"test-mode input {port} at 1 (falling-edge flops capture on the "
+                "rising edge there)"
+            )
+        return {str(port): 1}
+
     def _holds(self, manifest: Mapping[str, Any]) -> tuple[tuple[str, int], ...]:
-        """[scan] hold, and an IEEE 1500 wrapper's mode pins at the campaign's test
-        mode (faultflow.wrap.record.mode_holds)."""
+        """[scan] hold, the test-mode input at 1 (_test_mode_hold), and an IEEE
+        1500 wrapper's mode pins at the campaign's test mode
+        (faultflow.wrap.record.mode_holds)."""
         try:
-            modes = mode_holds(manifest, str(self.cfg.test_mode))
+            modes = {
+                **mode_holds(manifest, str(self.cfg.test_mode)),
+                **self._test_mode_hold(manifest),
+            }
         except WrapError as exc:
             raise RunnerError(str(exc)) from exc
         user = dict(self.cfg.scan.hold)
@@ -1756,7 +2108,13 @@ class Runner:
         clock_names: list[str],
         extra_inputs: dict[str, bool] | None = None,
         cell_map_path: Path | None = None,
+        lead_high: bool = False,
     ) -> list[dict[str, bool]]:
+        """Each vector as one clock pulse, low then high -- or, `lead_high`, high,
+        low, high: a design with flops on the clocks' falling edge, scanned on
+        test mode (stitch._TestModeClocks), whose original and scanned netlists
+        must see the falling edge in the same cycle (the core's first cycle reads
+        every net's previous value as 0)."""
         core = _load_core()
         if core is None:
             raise RunnerError(
@@ -1774,7 +2132,7 @@ class Runner:
             for clk in clock_names:
                 low[clk] = False
                 high[clk] = True
-            sequences.append([low, high])
+            sequences.append([dict(high), low, high] if lead_high else [low, high])
         cell_map = cell_map_path if cell_map_path is not None else self.cfg.cell_lib
         if self.cfg.simulation.engine == "x":
             # The X engine's graph (a latch, a loop, a tristate bus), every flop and
@@ -1822,8 +2180,25 @@ class Runner:
             if isinstance(raw_scan_inputs, list)
             else []
         )
-        scan_extra = {str(manifest["scan_enable"]): False}
-        scan_extra.update({name: False for name in scan_inputs})
+        # A shared pin (faultflow.scan.sharing) keeps its functional values: the
+        # test mode off must be enough to keep the chains from shifting. Where the
+        # test mode is a net a setup program sets (a TDR), the shared scan enable is
+        # held at 0 instead, since the random vectors may toggle the TAP.
+        raw_shared = manifest.get("shared")
+        shared: dict[str, Any] = raw_shared if isinstance(raw_shared, dict) else {}
+        enable = shared.get("scan_enable")
+        functional = set(shared_scan_inputs(manifest))
+        scan_extra = {name: False for name in scan_inputs if name not in functional}
+        # What a compactor drives shared outputs' muxes through: unused in function.
+        for record in shared.get("channel_outputs", []):
+            scan_extra[str(record["input"])] = False
+        if not enable or not enable["test_mode_is_input"]:
+            scan_extra[str(manifest["scan_enable"])] = False
+        else:
+            scan_extra[str(enable["test_mode"])] = False
+        # In function the test-mode input is 0 (stitch._TestModeClocks).
+        if manifest.get("test_mode_port"):
+            scan_extra[str(manifest["test_mode_port"])] = False
         scanned_vectors = VectorSet(
             source=vectors.source,
             input_order=sorted(set(vectors.input_order) | set(scan_extra)),
@@ -1878,6 +2253,7 @@ class Runner:
             vector_source,
         ) = self._scan_normal_mode_context(manifest, vectors_path)
 
+        lead_high = bool(manifest.get("test_mode_port"))
         scanned = self._sequence_outputs(
             generic_json,
             scanned_vectors,
@@ -1885,12 +2261,13 @@ class Runner:
             clock_names,
             extra_inputs=scan_extra,
             cell_map_path=resolve_scan_cell_map(self.cfg),
+            lead_high=lead_high,
         )
         # A chip composed of scanned blocks has no netlist from before scan: an SoC's
         # manifest names the scanned one as its source, with nothing to compare.
         if source_json != generic_json:
             original = self._sequence_outputs(
-                source_json, vectors, output_order, clock_names
+                source_json, vectors, output_order, clock_names, lead_high=lead_high
             )
             if original != scanned:
                 raise RunnerError(
@@ -1970,6 +2347,7 @@ class Runner:
             clock_names,
             extra_inputs=scan_extra,
             cell_map_path=self.cfg.cell_lib,
+            lead_high=bool(manifest.get("test_mode_port")),
         )
         if generic_out != techmap_out:
             raise RunnerError(
@@ -1982,6 +2360,7 @@ class Runner:
             clock_names,
             extra_inputs=scan_extra,
             cell_map_path=self.cfg.cell_lib,
+            lead_high=bool(manifest.get("test_mode_port")),
         )
         if generic_out != sky130_out:
             raise RunnerError(
@@ -2040,6 +2419,7 @@ class Runner:
         except ScanError as exc:
             raise RunnerError(str(exc)) from exc
 
+        lead_high = bool(manifest.get("test_mode_port"))
         generic_out = self._sequence_outputs(
             generic_json,
             scanned_vectors,
@@ -2047,6 +2427,7 @@ class Runner:
             clock_names,
             extra_inputs=scan_extra,
             cell_map_path=resolve_scan_cell_map(self.cfg),
+            lead_high=lead_high,
         )
         mapped_out = self._sequence_outputs(
             mapped_json,
@@ -2055,6 +2436,7 @@ class Runner:
             clock_names,
             extra_inputs=scan_extra,
             cell_map_path=self.cfg.cell_lib,
+            lead_high=lead_high,
         )
         if generic_out != mapped_out:
             raise RunnerError(
@@ -2092,6 +2474,7 @@ class Runner:
             cell_map=_load_json_object(resolve_scan_cell_map(self.cfg)),
             holds=dict(self._holds(manifest)),
             known=known,
+            bridges=compressed_block_bridges(manifest),
         )
 
     def scan_check(
@@ -2106,6 +2489,8 @@ class Runner:
         if not manifest_path.exists():
             raise RunnerError(f"scan manifest not found: {manifest_path}")
         manifest = load_manifest(manifest_path)
+        _, scanned = _json_top_module(Path(str(manifest["generic_json"])), self.cfg.top)
+        self._check_manifest_clocks(manifest, scanned)
         structural = check_scan_structure(
             manifest,
             require_techmap=require_techmap,
@@ -2128,10 +2513,15 @@ class Runner:
             generic_json = Path(str(manifest["generic_json"]))
             _, module = _json_top_module(generic_json, self.cfg.top)
             cell_map = _load_json_object(resolve_scan_cell_map(self.cfg))
-            # Each scan flop's clock traced again, with [scan] hold as it is now.
+            # Each scan flop's clock traced again, with [scan] hold as it is now
+            # (and the test-mode input at 1: the scan test's falling-edge flops
+            # clock on the rising edge).
             errors.extend(
                 clock_path_problems(
-                    module, manifest, cell_map, dict(self.cfg.scan.hold)
+                    module,
+                    manifest,
+                    cell_map,
+                    {**dict(self.cfg.scan.hold), **self._test_mode_hold(manifest)},
                 )
             )
             if not errors:
@@ -2219,6 +2609,7 @@ class Runner:
                         clock_names,
                         extra_inputs=scan_extra,
                         cell_map_path=resolve_scan_cell_map(self.cfg),
+                        lead_high=bool(manifest.get("test_mode_port")),
                     )
                 techmap_equivalence = self._run_scan_techmap_equivalence_check(
                     manifest,
@@ -2302,6 +2693,7 @@ class Runner:
             self.cfg.top,
             manifest,
             holds=dict(self.cfg.scan.hold),
+            groups=self.cfg.clock_groups,
         )
         txt_path = self.cfg.output_dir / "rule_check.rpt"
         json_path = self.cfg.output_dir / "rule_check.json"
@@ -2768,6 +3160,8 @@ class Runner:
             raise RunnerError(
                 "generic scanned JSON hash does not match scan_manifest.json"
             )
+        _, scanned = _json_top_module(generic_json, self.cfg.top)
+        self._check_manifest_clocks(manifest, scanned)
         latest = manifest.get("latest_check")
         if not isinstance(latest, dict) or latest.get("status") != "PASS":
             raise RunnerError(
@@ -3151,21 +3545,27 @@ class Runner:
             raise RunnerError(str(exc)) from exc
 
     def _test_setup(self, manifest: Mapping[str, Any]) -> tuple[SetupCycle, ...]:
-        """The scan test's setup program: [scan] test_setup's, or that of a
-        wrapper an IEEE 1500 WSP controls, which loads the test mode's
-        instruction (faultflow.wrap.record.mode_setup) -- not both -- or none."""
+        """The scan test's setup program: [scan] test_setup's, or the wrapper's --
+        that of a wrapper an IEEE 1500 WSP controls, which loads the test mode's
+        instruction, or of a SoC's TAP, which loads the mode's values into its TDRs
+        (faultflow.wrap.record.mode_setup) -- not both -- or none."""
         user = self._user_test_setup()
         try:
-            wsp = mode_setup(manifest, str(self.cfg.test_mode))
+            own = mode_setup(manifest, str(self.cfg.test_mode))
         except WrapError as exc:
             raise RunnerError(str(exc)) from exc
-        if wsp and user:
+        if own and user:
+            if (manifest.get("wrapper") or {}).get("access"):
+                raise RunnerError(
+                    "[scan] test_setup with a SoC's TAP (soc.test_access) isn't "
+                    "supported: the program that writes its TDRs is the test setup"
+                )
             raise RunnerError(
                 "[scan] test_setup with a wrapper an IEEE 1500 WSP controls ([wrap] "
                 "control = wsp) isn't supported: the program that loads the test "
                 "mode's instruction into the WSP is the test setup"
             )
-        return wsp or user
+        return own or user
 
     def _nonscan_setup(
         self,
@@ -3208,23 +3608,22 @@ class Runner:
     def _checked_test_setup(
         self, manifest: Mapping[str, Any], generic_json: Path
     ) -> tuple[SetupCycle, ...]:
-        """The test setup program, checked against the scanned netlist: it names
-        its inputs and pulses its scan clocks only. v1 refuses it with scan
-        compression or compaction, whose chip is a composed netlist."""
+        """The test setup program, checked against the scanned netlist and, with scan
+        compression or compaction, against the composed chip a tester connects to
+        (scan.tester_program.check_chip_setup): it names their inputs and pulses
+        its scan clocks only."""
         setup = self._test_setup(manifest)
         if not setup:
             return ()
-        if self.cfg.compression.enabled or self.cfg.compaction.enabled:
-            raise RunnerError(
-                "a test setup program ([scan] test_setup, or a WSP wrapper's) with "
-                "scan compression or compaction isn't supported: the setup program "
-                "drives the scanned design's inputs, and the chip is the composed "
-                "netlist"
-            )
         _, module = _json_top_module(generic_json, self.cfg.top)
         inputs = [name for name, _ in port_bits(module, "input")]
         try:
             check_setup(setup, inputs, list(scan_clock_off(module, manifest)))
+            if any(
+                isinstance(manifest.get(key), dict) and manifest[key].get("enabled")
+                for key in ("compression", "compaction")
+            ):
+                check_chip_setup(chip_of(manifest), setup, "the test setup program")
         except ScanError as exc:
             raise RunnerError(str(exc)) from exc
         return setup
@@ -3276,6 +3675,22 @@ class Runner:
                 "the scanned design has none: wrap it ([wrap] enabled, then ff.py "
                 "scan)"
             )
+        raw_shared = manifest.get("shared")
+        shared: dict[str, Any] = raw_shared if isinstance(raw_shared, dict) else {}
+        driven = ("scan_inputs", "channel_inputs", "scan_enable")
+        if (
+            self.cfg.fault_model.model == "transition"
+            and self.cfg.fault_model.launch == "los"
+            and any(shared.get(key) for key in driven)
+        ):
+            # The launch shift drives the shared pins with the launch bits and 1,
+            # not the values they hold in the capture, which the two-frame view
+            # assumes: it would credit launches that never happen.
+            raise RunnerError(
+                "[fault_model] launch = los doesn't combine with a shared scan input "
+                "or scan enable ([scan] share_scan_in, share_scan_enable); use "
+                "launch = loc"
+            )
         if wrapper is not None and mode == "intest":
             if "blocks" in wrapper:
                 raise RunnerError(
@@ -3302,6 +3717,8 @@ class Runner:
                 manifest, generic_json
             )
             cfg = with_core(self.cfg, blocking)
+            if _is_composed(manifest):
+                cfg = _without_composed_chip(cfg)
             # The core's resets, as the block's own scan test holds them: the
             # core stays quiet, though nothing of it is observed.
             extra_holds = {
@@ -3331,6 +3748,19 @@ class Runner:
             blackbox_instances=cfg.scan_boundary_instances,
             nonscan=nonscan,
         )
+        # One capture domain per pattern (faultflow.scan.capture_sets): planned on
+        # this view; with more than one set, the view selects the set.
+        capture_sets = self._capture_sets(
+            cfg, run_manifest, generic_json, view, pseudo_port_map
+        )
+        if len(capture_sets) > 1:
+            view, pseudo_port_map = build_scan_atpg_view(
+                _load_json_object(generic_json),
+                run_manifest,
+                blackbox_instances=cfg.scan_boundary_instances,
+                nonscan=nonscan,
+                capture_sets=capture_sets,
+            )
 
         atpg_view_path = self.cfg.intermediate_dir / "scan_atpg_view.json"
         pseudo_map_path = self.cfg.intermediate_dir / "scan_pseudo_port_map.json"
@@ -3380,6 +3810,7 @@ class Runner:
             wrapper=wrapper if scope is not None else None,
             wrapper_scope=scope,
             setup=setup,
+            capture_sets=capture_sets,
         )
 
         from faultflow.scan.atpg_view import ATPG_VIEW_SCHEMA_VER
@@ -3421,6 +3852,9 @@ class Runner:
             and export_patterns is not None
             and export_patterns.exists()
             and not is_serial(run_manifest)
+            # A SoC with its own decompressor loads its chains -- all wrapper chains --
+            # by channel words: the patterns are the chip's as they are.
+            and not _soc_composed(manifest)
         ):
             # As the whole block takes them: its chains' numbers, and the wrapper
             # chains' length to shift. (WS_EXTEST's patterns shift the chip's own
@@ -3432,6 +3866,7 @@ class Runner:
                         graybox_patterns,
                         chip_chains,
                         int(run_manifest["max_chain_length"]),
+                        PLAIN if _is_composed(manifest) else "",
                     ),
                     indent=2,
                 )

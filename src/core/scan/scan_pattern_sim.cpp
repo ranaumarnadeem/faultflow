@@ -236,7 +236,11 @@ TestVector build_scan_pattern_vector(const ParsedGraph& parsed,
     for (size_t i = 0; i < request.clock_ports.size(); ++i)
       values[request.clock_ports[i]] = clock_off(request, i);
     for (const auto& scan_in : request.scan_input_ports) {
-      values[scan_in] = false;
+      if (std::find(request.functional_scan_inputs.begin(),
+                    request.functional_scan_inputs.end(),
+                    scan_in) == request.functional_scan_inputs.end()) {
+        values[scan_in] = false;
+      }
     }
     if (request.loc_two_capture && request.los_two_capture) {
       throw std::runtime_error(
@@ -455,6 +459,23 @@ ScanPatternResult simulate_scan_pattern(
   return extract_scan_observations(parsed, request, samples);
 }
 
+ScanPatternResult simulate_scan_pattern_bit_parallel(
+    const std::string& json_path, const std::string& cell_map_path,
+    const ScanPatternRequest& request, const std::string& unsupported_policy,
+    const std::vector<std::string>& blackbox_instances) {
+  const CachedGraph& graph = load_cached_graph(
+      json_path, cell_map_path, unsupported_policy, blackbox_instances);
+  const ParsedGraph& parsed = graph.parsed;
+  const CompiledSimGraph& cg = graph.cg;
+
+  const TestVector vec = build_scan_pattern_vector(parsed, request);
+  const SampleSlots slots = scan_sample_slots(parsed, cg, request);
+  const FaultBatch no_faults;
+  BitParallelSim sim;
+  const auto samples = sim.simulate_batch_samples(cg, vec, no_faults, slots.nets);
+  return extract_scan_lane_observations(slots, request, samples, 0);
+}
+
 ScanProtocolFaultSimResult simulate_scan_protocol_faults(
     const std::string& json_path, const std::string& cell_map_path,
     const ScanProtocolFaultRequest& request,
@@ -466,13 +487,28 @@ ScanProtocolFaultSimResult simulate_scan_protocol_faults(
   const CompiledSimGraph& cg = graph.cg;
 
   const TestVector vec = build_scan_pattern_vector(parsed, request.pattern);
-  GoldenRefSim golden_sim;
-  const auto golden_samples = golden_sim.simulate_sequence_fault_free(
-      cg, vec, scan_sample_yids(parsed, request.pattern));
+  const SampleSlots port_slots = scan_sample_slots(parsed, cg, request.pattern);
 
+  // The fault-free observations every lane is compared against: the same replay
+  // as simulate_scan_pattern_bit_parallel (the golden gate's engine), which
+  // gives the scalar oracle's observations exactly (test_scan_protocol_reference)
+  // at a fraction of the scalar replay's cost -- that replay was nearly all of
+  // this call.
+  //
+  // The protocol's setup, preamble and load (and a transition pattern's launch)
+  // run with every fault inactive, the same for every batch: run them once, and
+  // let the reference and every batch continue from there.
+  const BitParallelSim::FaultFreePrefix prefix =
+      BitParallelSim().fault_free_prefix(cg, vec);
   ScanProtocolFaultSimResult result;
-  result.golden =
-      extract_scan_observations(parsed, request.pattern, golden_samples);
+  {
+    const FaultBatch no_faults;
+    BitParallelSim golden_sim;
+    const auto golden_samples = golden_sim.simulate_batch_samples_after(
+        cg, vec, prefix, no_faults, port_slots.nets);
+    result.golden = extract_scan_lane_observations(port_slots, request.pattern,
+                                                   golden_samples, 0);
+  }
 
   if (request.faults.empty()) {
     return result;
@@ -481,7 +517,6 @@ ScanProtocolFaultSimResult simulate_scan_protocol_faults(
   const int batch_count = static_cast<int>(std::ceil(
       static_cast<double>(request.faults.size()) /
       static_cast<double>(kScanProtocolFaultBatchSize)));
-  const SampleSlots port_slots = scan_sample_slots(parsed, cg, request.pattern);
   const bool transition =
       request.pattern.loc_two_capture || request.pattern.los_two_capture;
 
@@ -530,8 +565,8 @@ ScanProtocolFaultSimResult simulate_scan_protocol_faults(
       }
     }
     BitParallelSim parallel;
-    const auto batch_samples = parallel.simulate_batch_samples(
-        cg, vec, fault_batch, transition ? sampled_nets : port_slots.nets);
+    const auto batch_samples = parallel.simulate_batch_samples_after(
+        cg, vec, prefix, fault_batch, transition ? sampled_nets : port_slots.nets);
     for (size_t fault_idx = begin; fault_idx < end; ++fault_idx) {
       ScanProtocolFaultLaneResult lane;
       lane.fault_index = fault_idx;

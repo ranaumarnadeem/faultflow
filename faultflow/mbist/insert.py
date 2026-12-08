@@ -45,7 +45,9 @@ from faultflow.mbist.jtag import (
     WARPTAP_MODULES,
     JtagInsertion,
     TestPort,
+    boundary_summary,
     check_names,
+    insert_boundary,
     insert_network,
     write_descriptions,
 )
@@ -73,7 +75,13 @@ from faultflow.mbist.shell import (
     collar_ports,
     shell_verilog,
 )
-from faultflow.mbist.spec import DesignSources, MbistSpec, MemorySpec, load_mbist_spec
+from faultflow.mbist.spec import (
+    ControlSpec,
+    DesignSources,
+    MbistSpec,
+    MemorySpec,
+    load_mbist_spec,
+)
 from faultflow.mbist.synth import shell_leaves
 from faultflow.mbist.yosys import elaborate
 from faultflow.pdk.synth import SynthLibrary
@@ -109,10 +117,16 @@ class InsertResult:
     jtag: JtagInsertion | None = None
     icl: Path | None = None
     bsdl: Path | None = None
-    pdl: Path | None = None  # the BIST program
-    vectors: Path | None = None  # ... as TCK and clock vectors
+    # The BIST program; without memories, the controls' PDL.
+    pdl: Path | None = None
+    vectors: Path | None = None  # the BIST program as TCK and clock vectors
     program_memories: tuple[ProgramMemory, ...] = ()
     schedule: tuple[tuple[str, ...], ...] = ()
+    # With controls (mbist/access.py): the test setup program that writes them,
+    # and the same write as PDL.
+    setup: Path | None = None
+    controls: tuple[ControlSpec, ...] = ()
+    access_pdl: Path | None = None
 
 
 @dataclass
@@ -454,12 +468,20 @@ def mbist_insert(
     """Insert the collars of the insertion file's memories into the design
     under `top`, writing into `out`: `<top>_mbist.v`, `<top>_mbist.sdc`,
     `manifest.json`, `insertion.json` and, with JTAG, `<top>_mbist.icl` and
-    `<top>_mbist.bsd`. `taken` names cells (a liberty's, say) no module
+    `<top>_mbist.bsd`. The controls become TDRs of the same network and a
+    boundary-scan register sits on the same TAP (mbist/access.py does those
+    without a memory). `taken` names cells (a liberty's, say) no module
     mbist-insert creates may be named after; `cells` are the Liberty files of
     the libraries whose cells the design instantiates."""
+    from faultflow.mbist.access import access_insert, control_ports, write_access_files
+
     spec = load_mbist_spec(spec_path)
     if not spec.memories:
-        raise InsertError("the insertion file configures no memory")
+        if spec.controls or spec.boundary_scan is not None:
+            return access_insert(spec, top, out=out, taken=taken, cells=cells)
+        raise InsertError(
+            "the insertion file configures no memory, no control and no boundary_scan"
+        )
     if spec.reset is None:
         raise InsertError("mbist-insert needs the chip reset: reset: {port, active}")
     out.mkdir(parents=True, exist_ok=True)
@@ -484,6 +506,8 @@ def mbist_insert(
             parent, cell = locate(modules, top, memory.instance)[-1]
             verify_pins(modules, parent, cell, memory, group.config)
             macro_cells[memory.name] = modules[parent]["cells"][cell]
+    # The design's own ports, before the memories' test ports are added.
+    controls = control_ports(modules[top], spec.controls, spec.reset.port)
 
     added, shells = _build_shells(spec, groups, modules, macro_cells, work)
     added = _plain_names(added, set(modules) | taken_names)
@@ -574,9 +598,20 @@ def mbist_insert(
 
     jtag: JtagInsertion | None = None
     if spec.jtag is not None:
-        jtag = insert_network(
-            design.netlist, top, test_ports, reset=spec.reset, jtag=spec.jtag
-        )
+        ports = [*test_ports, *controls]
+        if spec.boundary_scan is None:
+            jtag = insert_network(
+                design.netlist, top, ports, reset=spec.reset, jtag=spec.jtag
+            )
+        else:
+            jtag = insert_boundary(
+                design.netlist,
+                top,
+                ports,
+                reset=spec.reset,
+                jtag=spec.jtag,
+                boundary=spec.boundary_scan,
+            )
 
     merged = work / f"{top}_mbist.json"
     merged.write_text(json.dumps(design.netlist), encoding="utf-8")
@@ -590,11 +625,15 @@ def mbist_insert(
     _recheck(spec.design, rtl, top, design.problems, copies, work / "recheck", cells)
 
     icl = bsdl = pdl = vectors = None
+    setup: Path | None = None
+    access_pdl: Path | None = None
     if jtag is not None and spec.jtag is not None:
         icl, bsdl = write_descriptions(jtag, spec.jtag, top, out)
         pdl, vectors = write_program(
             jtag, program_memories, spec.schedule, top, out, icl=icl, bsdl=bsdl
         )
+        if spec.controls:
+            setup, access_pdl = write_access_files(jtag, spec, top, out)
     sdc = out / f"{top}_mbist.sdc"
     sdc.write_text(rtl_sdc(rtl.name, crossings(sdc_shells, jtag)), encoding="utf-8")
     manifest = out / "manifest.json"
@@ -643,6 +682,13 @@ def mbist_insert(
             "idcode": jtag.idcode,
             "instruments": [p.name for p in jtag.ports],
         }
+    if spec.controls:
+        summary["controls"] = [
+            {"port": c.port, "value": c.value} for c in spec.controls
+        ]
+        summary["jtag"].update(access_pdl=str(access_pdl), setup=str(setup))
+    if jtag is not None and jtag.boundary is not None:
+        summary["boundary_scan"] = boundary_summary(jtag.boundary)
     report.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return InsertResult(
         rtl=rtl,
@@ -659,6 +705,9 @@ def mbist_insert(
         vectors=vectors,
         program_memories=tuple(program_memories),
         schedule=spec.schedule,
+        setup=setup,
+        controls=spec.controls,
+        access_pdl=access_pdl,
     )
 
 
@@ -789,6 +838,16 @@ def insert_command(
             "adds scan flops: it needs jtag in the insertion file and the design's "
             ".ofs (-c)"
         )
+    if scan_tap and loaded.controls:
+        raise InsertError(
+            "scan_tap makes the TAP scan flops; the controls' TDRs are loaded by a "
+            "test setup program and run non-scan, so the two don't combine"
+        )
+    if scan_tap and loaded.boundary_scan is not None:
+        raise InsertError(
+            "scan_tap makes the TAP scan flops; a boundary-scan register is a test "
+            "instrument ff.py jtag tests, so the two don't combine"
+        )
     tap_nonscan = loaded.jtag is not None and not scan_tap
     taken: frozenset[str] = frozenset()
     cells: tuple[Path, ...] = ()
@@ -801,13 +860,23 @@ def insert_command(
                 loaded.reset,
                 tap_nonscan=tap_nonscan,
                 tap_ports=TAP_PORTS if loaded.jtag is not None else (),
+                programmed=bool(loaded.controls),
             )
         library, _ = design_synth_library(base)
         cells = library.cell_files
         taken = frozenset().union(*(liberty_cells(p) for p in cells))
     result = mbist_insert(spec, top, out=out, taken=taken, cells=cells)
+    boundary = None if result.jtag is None else result.jtag.boundary
+    parts = []
+    if result.memories:
+        parts.append(f"{len(result.memories)} memories")
+    if result.controls:
+        parts.append(f"{len(result.controls)} controls behind a TAP")
+    if boundary is not None:
+        parts.append(f"a boundary-scan register of {len(boundary.cells)} cells")
+    what = " and ".join(parts)
     lines = [
-        f"inserted {len(result.memories)} memories into {top}: {result.rtl}",
+        f"inserted {what} into {top}: {result.rtl}",
         f"manifest: {result.manifest}",
         f"SDC of the crossings inserted: {result.sdc}",
         f"report: {result.report}",
@@ -818,13 +887,29 @@ def insert_command(
             f"  {memory.memory}: {memory.instance} ({memory.shell}); {kind} "
             + ", ".join(memory.top_ports.values())
         )
+    for control in result.controls:
+        lines.append(f"  control {control.port}: a TDR, written {control.value:#x}")
     if result.jtag is not None:
-        lines.append(
-            f"JTAG: a TAP on {', '.join(TAP_PORTS)}; IJTAG_ACCESS "
-            f"({result.jtag.opcode:04b}) selects the network; ICL {result.icl}, "
-            f"BSDL {result.bsdl}"
-        )
-        lines.append(f"BIST program: {result.pdl} (vectors {result.vectors})")
+        if result.jtag.has_network:
+            lines.append(
+                f"JTAG: a TAP on {', '.join(TAP_PORTS)}; IJTAG_ACCESS "
+                f"({result.jtag.opcode:04b}) selects the network; ICL {result.icl}, "
+                f"BSDL {result.bsdl}"
+            )
+        else:
+            lines.append(f"JTAG: a TAP on {', '.join(TAP_PORTS)}; BSDL {result.bsdl}")
+        if boundary is not None:
+            lines.append(
+                "boundary register: EXTEST, SAMPLE and PRELOAD; no cell on "
+                f"{', '.join(boundary.skipped_ports)}"
+            )
+        if result.controls:
+            lines.append(
+                f"control program: {result.access_pdl}; test setup (TCK periods): "
+                f"{result.setup}"
+            )
+        if result.memories:
+            lines.append(f"BIST program: {result.pdl} (vectors {result.vectors})")
     if result.copies:
         lines.append(
             "module copies: "
@@ -882,6 +967,18 @@ def _synthesize_for_flow(
         )
     cells = nonscan_globs([m.instance for m in result.memories], jtag_globs)
     clock_ports, domains = _clock_domains(chip.composed_json, chip.top, cell_lib, cells)
+    if result.jtag is not None and result.jtag.boundary is not None:
+        scanned = {
+            cell.port_name
+            for cell in result.jtag.boundary.cells
+            if cell.function.value != "clock"
+        }
+        clocked = sorted(scanned & set(clock_ports))
+        if clocked:
+            raise InsertError(
+                f"the boundary register has a cell on {', '.join(clocked)}, which "
+                "clock(s) flops: list them in boundary_scan.clocks"
+            )
     return write_inserted_ofs(
         out / f"{result.top}_mbist.ofs",
         base,
@@ -892,10 +989,13 @@ def _synthesize_for_flow(
         clock_ports=clock_ports,
         chains=domains,
         nonscan_cells=cells,
-        holds=scan_holds(spec.reset, tap_nonscan=tap_nonscan),
+        holds=scan_holds(
+            spec.reset, tap_nonscan=tap_nonscan, programmed=bool(result.controls)
+        ),
         manifest=result.manifest,
         tap=result.jtag is not None,
         scan_test_access=scan_tap,
+        test_setup=result.setup,
     )
 
 

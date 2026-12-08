@@ -33,14 +33,27 @@ The chip reset (:class:`ChipReset`) is the exception: when the control TDRs also
 on it (warptap's chip_reset), holding it active would keep them at 0, so the program
 pulses it during its TRST lead-in and then holds it inactive. A frozen flop it resets
 keeps its reset value afterwards, its clock held.
+
+A version 2 program (a boundary-scan register) also drives chip inputs (``drive``) and
+checks chip outputs (``observe``): the driven inputs are no holds, a flop one clocks or
+resets is no frozen known flop, and the X closure must reach no observed output either
+-- so the chip's outputs, which the register captures, must come from known state.
+
+``clocks`` are the driven pins that are the chip's clocks (the register's clock cells).
+The program moves one only while it asserts the chip reset (:mod:`faultflow.jtag.grade`
+refuses a program that doesn't), so it is classified as a clock held at 0: an edge can
+only reach a flop the reset holds at its known value, or one that is an X source
+anyway. A clear or preset that reads such a clock holds nothing. The chip reset may be a
+driven pin too (the register observes it); the program asserts it through every TRST.
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from faultflow.control_trace import (
     Flop,
@@ -86,6 +99,11 @@ class JtagSetup:
     x_sources: tuple[int, ...]
     reset_path_faults: frozenset[tuple[str, str]]  # (fault site key, "sa0"/"sa1")
     pulse: ChipReset | None = None
+    # A version 2 program's pins: its pin name -> the netlist's port bit name.
+    drive: tuple[tuple[str, str], ...] = ()
+    observe: tuple[tuple[str, str], ...] = ()
+    # The driven clocks, which the program moves only under the chip reset.
+    still_clocks: tuple[str, ...] = ()
 
 
 def _known_value(
@@ -127,9 +145,14 @@ def analyze(
     unsupported: str,
     blackbox_instances: Sequence[str] = (),
     chip_reset: ChipReset | None = None,
+    drive: Sequence[tuple[str, str]] = (),
+    observe: Sequence[tuple[str, str]] = (),
+    clocks: Sequence[str] = (),
 ) -> JtagSetup:
-    """Classify every flop, settle the holds, and prove TDO X-free -- or raise
-    :class:`JtagSetupError` naming what breaks it."""
+    """Classify every flop, settle the holds, and prove TDO (and every observed
+    output) X-free -- or raise :class:`JtagSetupError` naming what breaks it.
+    ``drive``/``observe``: the program's pins, (pin name, port bit); ``clocks``: the
+    driven bits that are clocks (see the module docstring)."""
     data = json.loads(Path(netlist_path).read_text(encoding="utf-8"))
     module = data["modules"][top]
     cell_map = json.loads(Path(cell_map_path).read_text(encoding="utf-8"))
@@ -146,7 +169,18 @@ def analyze(
     unknown = sorted(set(holds) - set(input_names))
     if unknown:
         raise JtagSetupError(f"holds name inputs {top} doesn't have: {unknown}")
-    driven_held = sorted(set(holds) & set(ports.driven()))
+    pins = [bit for _, bit in drive]
+    absent = sorted(set(pins) - set(input_names))
+    if absent:
+        raise JtagSetupError(f"the TCK program drives {absent[0]}, no input of {top}")
+    absent = sorted({bit for _, bit in observe} - set(outputs))
+    if absent:
+        raise JtagSetupError(f"the TCK program checks {absent[0]}, no output of {top}")
+    both = sorted(set(pins) & set(ports.driven()))
+    if both:
+        raise JtagSetupError(f"the TCK program drives the TAP port {both[0]} as a pin")
+    driven = {*ports.driven(), *pins}
+    driven_held = sorted(set(holds) & driven)
     if driven_held:
         raise JtagSetupError(
             f"the TCK program drives {driven_held}; they can't be held"
@@ -168,6 +202,16 @@ def analyze(
                 "holds it inactive; it can't be held"
             )
 
+    if clocks and chip_reset is None:
+        raise JtagSetupError(
+            f"the TCK program drives the clock {clocks[0]}: it needs a chip reset to "
+            "hold the chip while the clock moves"
+        )
+    if absent := sorted(set(clocks) - set(pins)):
+        raise JtagSetupError(f"the clock {absent[0]} is no pin the program drives")
+    # What moves while flops can be clocked: a driven clock doesn't.
+    moving = driven - set(clocks)
+
     try:
         flops = net.flops()
     except TraceError as exc:
@@ -177,7 +221,7 @@ def analyze(
     for flop in flops:
         if flop.clock.port == ports.tck:
             tap.append(flop)
-        elif flop.clock.port is not None and flop.clock.port in ports.driven():
+        elif flop.clock.port is not None and flop.clock.port in moving:
             raise JtagSetupError(
                 f"flop {flop.instance}'s clock is neither {ports.tck} nor a held input "
                 "(traced through buffers and inverters)"
@@ -187,18 +231,15 @@ def analyze(
 
     # Default holds: 0, or the level that forces a frozen flop's reset.
     settled: dict[str, int] = {
-        name: 0
-        for name in input_names
-        if name not in ports.driven() and name != pulsed_port
+        name: 0 for name in input_names if name not in moving and name != pulsed_port
     }
     for flop in others:
         if flop.clock.const is None and flop.clock.port not in settled:
             continue
         for control in flop.controls:
-            if control.trace.port is not None and control.trace.port in settled:
-                settled[control.trace.port] = control.active ^ int(
-                    control.trace.inverted
-                )
+            port = control.trace.port
+            if port is not None and port in settled and port not in clocks:
+                settled[port] = control.active ^ int(control.trace.inverted)
                 break
     settled.update({name: int(value) & 1 for name, value in holds.items()})
 
@@ -229,9 +270,10 @@ def analyze(
             reset_faults |= release_faults(found)
 
     # Known frozen flops, by induction: reset by the holds, the chip reset or a flop
-    # already known.
-    pulsed = dict(settled)
-    released = dict(settled)
+    # already known. A driven clock moves under the chip reset, so a control reading
+    # it holds nothing.
+    pulsed = {name: v for name, v in settled.items() if name not in clocks}
+    released = dict(pulsed)
     if chip_reset is not None:
         pulsed[chip_reset.port] = chip_reset.active
         released[chip_reset.port] = 1 - chip_reset.active
@@ -251,63 +293,89 @@ def analyze(
             break
 
     x_sources = {flop.q for flop in pending} | {flop.q for flop in unclocked}
-    blackboxed = set(blackbox_instances)
-    for instance in blackboxed & set(net.cells):
+    memories: dict[str, set[int]] = {}  # blackbox instance -> its output nets
+    for instance in sorted(set(blackbox_instances) & set(net.cells)):
         for pin, bits in net.cells[instance].get("connections", {}).items():
             if net.direction(instance, pin, net.entry(instance)) == "output":
-                x_sources.update(b for b in bits if isinstance(b, int))
+                outs = (b for b in bits if isinstance(b, int))
+                memories.setdefault(instance, set()).update(outs)
+    for nets in memories.values():
+        x_sources |= nets
 
-    _x_closure(
+    watched = {outputs[ports.tdo]: ports.tdo}
+    for _, bit in observe:
+        watched.setdefault(outputs[bit], bit)
+    reached_from = partial(
+        _x_reached,
         core,
         str(netlist_path),
         str(cell_map_path),
         unsupported,
         list(blackbox_instances),
-        sorted(x_sources),
-        {flop.q for flop in tap},
-        outputs[ports.tdo],
-        ports.tdo,
+        tap_qs={flop.q for flop in tap},
+        watched=watched,
     )
+    if reached := reached_from(x_sources):
+        raise _unknown_reaches(reached, watched, x_sources, memories, reached_from)
     return JtagSetup(
         ports=ports,
         input_order=tuple(input_names),
-        holds=settled,
+        holds={n: v for n, v in settled.items() if n not in clocks},
         tap_flops=tuple(f.instance for f in tap),
         frozen_known=tuple(f.instance for f in frozen if f.q in known_q),
         x_sources=tuple(sorted(x_sources)),
         reset_path_faults=frozenset(reset_faults),
         pulse=chip_reset,
+        drive=tuple(drive),
+        observe=tuple(observe),
+        still_clocks=tuple(clocks),
     )
 
 
-def _x_closure(
+def _x_reached(
     core: Any,
     netlist_path: str,
     cell_map_path: str,
     unsupported: str,
     blackbox_instances: list[str],
-    sources: list[int],
+    sources: set[int],
+    *,
     tap_qs: set[int],
-    tdo_net: int,
-    tdo_name: str,
-) -> None:
-    """Grow the X set through combinational logic and through TAP flops until it stops;
-    raise if it reaches TDO."""
+    watched: Mapping[int, str],
+) -> set[int]:
+    """The watched outputs (``watched``: net -> name) an unknown on ``sources`` can
+    reach, grown through combinational logic and through TAP flops until it stops."""
     x_nets = set(sources)
     x_flops: set[int] = set()
+    reached: set[int] = set()
     while x_nets:
         reach = core.combinational_reach(
             netlist_path, cell_map_path, sorted(x_nets), unsupported, blackbox_instances
         )
-        if tdo_net in set(reach["observable"]):
-            raise JtagSetupError(
-                f"an unknown value can reach {tdo_name}: X sources "
-                f"{sorted(sources)[:8]} (blackbox outputs, flops clocked from logic "
-                "and frozen flops nothing keeps in reset) reach it through logic or "
-                "TAP flops"
-            )
+        reached |= set(reach["observable"]) & set(watched)
         fresh = {q for q, _pin in reach["flop_inputs"] if q in tap_qs} - x_flops
         if not fresh:
-            return
+            break
         x_flops |= fresh
         x_nets = x_nets | fresh
+    return reached
+
+
+def _unknown_reaches(
+    reached: set[int],
+    watched: Mapping[int, str],
+    sources: set[int],
+    memories: Mapping[str, set[int]],
+    reached_from: Callable[[set[int]], set[int]],
+) -> JtagSetupError:
+    """The refusal: the outputs an unknown reaches, TDO first, and the memories
+    (blackboxes) whose own outputs reach one of them."""
+    pins = [name for net, name in watched.items() if net in reached]
+    listed = ", ".join(pins[:8]) + (" ..." if len(pins) > 8 else "")
+    culprits = [name for name, nets in memories.items() if reached_from(nets)]
+    origin = f", from {', '.join(culprits)}" if culprits else ""
+    return JtagSetupError(
+        f"an unknown value can reach {listed}{origin}: X sources "
+        f"{sorted(sources)[:8]} (blackbox outputs, flops clocked from logic and "
+        "frozen flops nothing keeps in reset) reach them through logic or TAP flops"
+    )

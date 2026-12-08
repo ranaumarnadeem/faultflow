@@ -1197,6 +1197,32 @@ namespace {
 // predecessor's launch PPI, and both hold the real PIs.
 using Coupling = std::vector<std::pair<uint32_t, uint32_t>>;
 
+// A coupling that depends on a launch-frame net (scan LOS with capture sets):
+// capture == (select ? on : off), every one a launch-frame net; `on` kFreeNet
+// leaves the capture value free while `select` is 1 (a chain head's scan-in).
+constexpr uint32_t kFreeNet = UINT32_MAX;
+struct SelectCoupling {
+  uint32_t capture = 0;
+  uint32_t on = kFreeNet;
+  uint32_t off = 0;
+  uint32_t select = 0;
+};
+using SelectCouplings = std::vector<SelectCoupling>;
+
+// The launch nets a select coupling reads, as plain couplings: what the lazy
+// launch frame must encode for it (launch_cone).
+Coupling launch_reads(const Coupling& coupling, const SelectCouplings& selected) {
+  Coupling reads = coupling;
+  for (const SelectCoupling& s : selected) {
+    if (s.on != kFreeNet) {
+      reads.emplace_back(s.capture, s.on);
+    }
+    reads.emplace_back(s.capture, s.off);
+    reads.emplace_back(s.capture, s.select);
+  }
+  return reads;
+}
+
 // The launch-frame nets the CNF reads (lazy launch frame): the fault net, for
 // its pre-transition value, and the launch net of every coupling whose capture
 // net the capture machines read (in the capture support), each with its fan-in
@@ -1287,7 +1313,8 @@ SatSolveResult solve_two_frame_transition(
     const CompactFault& fault, const SatSolveOptions& options,
     const Coupling& coupling, bool launch_only_blocking,
     const std::vector<uint32_t>& extra_block_compiled,
-    std::map<std::string, bool>& v1_out, std::map<std::string, bool>& v2_out) {
+    std::map<std::string, bool>& v1_out, std::map<std::string, bool>& v2_out,
+    const SelectCouplings& selected = {}) {
   // vars.free_vars / vars.faulty_vars are the CAPTURE-frame (frame 1) good and
   // faulty copies. Allocate a third copy for the LAUNCH frame (frame 0) good
   // machine; the launch frame needs no faulty copy because the fault is only
@@ -1318,7 +1345,7 @@ SatSolveResult solve_two_frame_transition(
   }
   const std::vector<char> in_launch =
       options.lazy_launch
-          ? launch_cone(cg, fault.net_index, coupling, masks)
+          ? launch_cone(cg, fault.net_index, launch_reads(coupling, selected), masks)
           : std::vector<char>(static_cast<size_t>(cg.net_count), 1);
 
   int latch_truth = 0;  // a literal fixed true, made for the first latch
@@ -1430,6 +1457,19 @@ SatSolveResult solve_two_frame_transition(
   for (const auto& [capture, launch] : coupling) {
     add_equiv(solver, vars.free_vars.at(capture), launch_vars.at(launch));
   }
+  // capture == (select ? on : off); with `on` free, only the off branch binds.
+  for (const SelectCoupling& s : selected) {
+    const int c = vars.free_vars.at(s.capture);
+    const int sel = launch_vars.at(s.select);
+    const int off = launch_vars.at(s.off);
+    add_clause(solver, {sel, -c, off});
+    add_clause(solver, {sel, c, -off});
+    if (s.on != kFreeNet) {
+      const int on = launch_vars.at(s.on);
+      add_clause(solver, {-sel, -c, on});
+      add_clause(solver, {-sel, c, -on});
+    }
+  }
   // Scan compression: the launch frame's load and (LOS) the capture frame's
   // launch-shift scan-in bits come from one seed.
   const NetVar capture_var = [&](uint32_t net) { return vars.free_vars.at(net); };
@@ -1521,10 +1561,26 @@ SatSolveResult solve_two_frame_transition(
       derived[capture] = launch;
     }
   }
-  if (!derived.empty()) {
+  // The same for a select coupling: (select ? on : off) on the fault-free launch
+  // frame -- `on` free keeps the solved value while selected.
+  std::map<uint32_t, SelectCoupling> derived_selected;  // capture net -> coupling
+  for (const SelectCoupling& s : selected) {
+    if (!in_launch[s.select] || !in_launch[s.off] ||
+        (s.on != kFreeNet && !in_launch[s.on])) {
+      derived_selected[s.capture] = s;
+    }
+  }
+  if (!derived.empty() || !derived_selected.empty()) {
     std::vector<uint32_t> launch_nets;
     for (const auto& [capture, launch] : derived) {
       launch_nets.push_back(launch);
+    }
+    for (const auto& [capture, s] : derived_selected) {
+      launch_nets.push_back(s.select);
+      launch_nets.push_back(s.off);
+      if (s.on != kFreeNet) {
+        launch_nets.push_back(s.on);
+      }
     }
     const std::vector<bool> launch_frame = simulate_launch(
         cg, std::move(launch_nets),
@@ -1533,6 +1589,15 @@ SatSolveResult solve_two_frame_transition(
       const auto it = derived.find(pi.compiled);
       if (it != derived.end()) {
         v2_out[pi.name] = launch_frame[it->second];
+      }
+      const auto sit = derived_selected.find(pi.compiled);
+      if (sit != derived_selected.end()) {
+        const SelectCoupling& s = sit->second;
+        if (!launch_frame[s.select]) {
+          v2_out[pi.name] = launch_frame[s.off];
+        } else if (s.on != kFreeNet) {
+          v2_out[pi.name] = launch_frame[s.on];
+        }
       }
     }
   }
@@ -1864,17 +1929,35 @@ SatSolveResult solve_scan_los_transition_fault(
     const std::vector<uint32_t>& head_ppi_compiled,
     const std::vector<uint32_t>& held_pi_compiled, const CompactFault& fault,
     const SatSolveOptions& options, std::map<std::string, bool>& v1_out,
-    std::map<std::string, bool>& v2_out) {
+    std::map<std::string, bool>& v2_out, const std::vector<LosSelect>& selects) {
   // Per scan FF: capture-frame current state (PPI) == chain PREDECESSOR's
   // launch-frame current state (PPI), the shift relation V2[ff] =
   // V1[predecessor(ff)] created by the last scan-shift launch. Chain HEAD PPIs
   // get NO pair: their capture value is the fresh launch scan-in bit (a free
   // variable). Real PIs hold launch->capture (one functional capture clock
-  // after the shift).
+  // after the shift). An FF in `selects` shifts only while its capture set is
+  // selected, else holds its own launch PPI.
+  std::map<uint32_t, uint32_t> select_of;
+  for (const LosSelect& s : selects) {
+    select_of[s.capture_ppi_compiled] = s.select_compiled;
+  }
   Coupling los_coupling;
+  SelectCouplings selected;
   los_coupling.reserve(couples.size() + held_pi_compiled.size());
   for (const LosCouple& c : couples) {
-    los_coupling.emplace_back(c.capture_ppi_compiled, c.pred_ppi_compiled);
+    const auto it = select_of.find(c.capture_ppi_compiled);
+    if (it == select_of.end()) {
+      los_coupling.emplace_back(c.capture_ppi_compiled, c.pred_ppi_compiled);
+    } else {
+      selected.push_back({c.capture_ppi_compiled, c.pred_ppi_compiled,
+                          c.capture_ppi_compiled, it->second});
+    }
+  }
+  for (uint32_t head : head_ppi_compiled) {
+    const auto it = select_of.find(head);
+    if (it != select_of.end()) {
+      selected.push_back({head, kFreeNet, head, it->second});
+    }
   }
   for (uint32_t held : held_pi_compiled) {
     los_coupling.emplace_back(held, held);
@@ -1883,7 +1966,7 @@ SatSolveResult solve_scan_los_transition_fault(
   // launch ‖ head-bits (launch_only_blocking with the head PPIs appended).
   return solve_two_frame_transition(cg, pis, fault, options, los_coupling,
                                     /*launch_only_blocking=*/true,
-                                    head_ppi_compiled, v1_out, v2_out);
+                                    head_ppi_compiled, v1_out, v2_out, selected);
 }
 
 }  // namespace faultflow::atpg

@@ -1,0 +1,7 @@
+# The access chip with a boundary-scan register and the reset pin left off it: the
+# clock then gets no cell either (the test program moves a clock only under reset).
+design:
+  sources: [rtl/access_core.v, rtl/access_top.v]
+reset: {port: rst_n, active: low}
+jtag: {tck_max_mhz: 10}
+boundary_scan: {clocks: [clk], exclude: [rst_n]}

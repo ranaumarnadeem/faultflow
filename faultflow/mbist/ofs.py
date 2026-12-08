@@ -24,6 +24,9 @@ from faultflow.mbist.spec import ResetSpec
 # The reset synchronizer's instance in every shell (faultflow/mbist/shell.py).
 RESET_SYNC = "u_rst_sync"
 TAP_HOLDS = (("trst_n", 0), ("tck", 0))
+# With controls the TAP is programmed (a test setup program loads the TDRs), so TRST
+# is held inactive in the test: the TDRs keep what the program wrote.
+TAP_PROGRAMMED_HOLDS = (("trst_n", 1), ("tck", 0))
 # The scan compression / compaction channels of a chip with a TAP: the defaults,
 # tdi and tdo, are TAP pins.
 CHANNEL_PORTS = (("compression", "comp_si"), ("compaction", "comp_so"))
@@ -54,11 +57,16 @@ def _names(text: str) -> list[str]:
     return [name.strip() for name in text.split(",") if name.strip()]
 
 
-def scan_holds(reset: ResetSpec, *, tap_nonscan: bool) -> tuple[tuple[str, int], ...]:
+def scan_holds(
+    reset: ResetSpec, *, tap_nonscan: bool, programmed: bool = False
+) -> tuple[tuple[str, int], ...]:
     """The inputs the inserted chip's scan test holds: the chip reset inactive, and
-    with the TAP non-scan, trst_n and tck at 0."""
+    with the TAP non-scan, trst_n and tck at 0 -- or, with `programmed` (a setup
+    program loads the control TDRs), trst_n at 1 and tck at 0."""
     holds = ((reset.port, int(reset.active_low)),)
-    return holds + (TAP_HOLDS if tap_nonscan else ())
+    if not tap_nonscan:
+        return holds
+    return holds + (TAP_PROGRAMMED_HOLDS if programmed else TAP_HOLDS)
 
 
 def check_base(
@@ -67,6 +75,7 @@ def check_base(
     *,
     tap_nonscan: bool,
     tap_ports: Sequence[str] = (),
+    programmed: bool = False,
 ) -> None:
     """Refuse a user .ofs that contradicts the scan holds the inserted chip needs,
     or that names scan compression or compaction channels like a TAP port."""
@@ -78,13 +87,20 @@ def check_base(
                 "mbist-insert adds"
             )
     base = _holds(parser)
-    for port, value in scan_holds(reset, tap_nonscan=tap_nonscan):
+    for port, value in scan_holds(
+        reset, tap_nonscan=tap_nonscan, programmed=programmed
+    ):
         if base.get(port, value) != value:
             why = (
                 "the shells' reset synchronizers settle, and the collars leave "
                 "reset, with the chip reset inactive"
                 if port == reset.port
-                else "the TAP and the IJTAG network run non-scan held in reset"
+                else (
+                    "the control TDRs keep what the setup program wrote only with "
+                    "TRST inactive and TCK at 0"
+                    if programmed
+                    else "the TAP and the IJTAG network run non-scan held in reset"
+                )
             )
             raise InsertError(
                 f"the .ofs holds {port} at {base[port]} in scan; it must be {value}: "
@@ -131,6 +147,7 @@ def write_inserted_ofs(
     manifest: Path,
     tap: bool = False,
     scan_test_access: bool = False,
+    test_setup: Path | None = None,
 ) -> Path:
     """The user's .ofs (`base`) for the synthesized, inserted chip. Paths are
     absolute (an .ofs's resolve against the current directory). Its blackboxes are
@@ -198,6 +215,13 @@ def write_inserted_ofs(
     put("scan", "hold", ", ".join(f"{port}:{value}" for port, value in merged.items()))
     if scan_test_access:
         put("scan", "scan_test_access", "true")
+    if test_setup is not None:
+        if base.get("scan", "test_setup", fallback="").strip():
+            raise InsertError(
+                "the .ofs sets [scan] test_setup, and the controls' program is "
+                "the chip's test setup"
+            )
+        put("scan", "test_setup", str(test_setup.resolve()))
     put("autombist", "manifest", str(manifest.resolve()))
     if tap:
         for section, name in CHANNEL_PORTS:

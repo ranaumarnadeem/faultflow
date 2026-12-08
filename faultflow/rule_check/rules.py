@@ -7,8 +7,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
+from faultflow.control_trace import port_bits
 from faultflow.rule_check.facts import CellFact, NetlistFacts, build_netlist_facts
 from faultflow.rule_check.model import RuleCheckReport, Severity, Violation
 from faultflow.scan.stitch import _load_json, _top_module
@@ -93,10 +94,21 @@ def rule_multiple_clock_domains(
 
 # --- CLK004: informational — FF->FF cross-domain data paths ---
 def rule_cross_domain_data_paths(
-    facts: NetlistFacts, roots: ClockRoots
+    facts: NetlistFacts,
+    roots: ClockRoots,
+    grouped: Mapping[int, int] | None = None,
 ) -> list[Violation]:
-    """Cross-domain FF->FF paths are masked during per-domain at-speed transition."""
-    if len({roots.of(n) for n in facts.clock_nets}) <= 1:
+    """FF->FF paths between clock domains: the two capture in separate patterns
+    (faultflow.scan.capture_sets), and a transition fault such a path alone tests
+    is excluded_cross_domain. `grouped`: a clock root net -> its [clocks]
+    group's first root net; a group is one domain."""
+    group_of = dict(grouped or {})
+
+    def domain(net: int) -> int:
+        root = roots.of(net)
+        return group_of.get(root, root)
+
+    if len({domain(n) for n in facts.clock_nets}) <= 1:
         return []
     cell_by_inst: dict[str, CellFact] = {c.instance: c for c in facts.cells}
 
@@ -132,7 +144,7 @@ def rule_cross_domain_data_paths(
                     continue
                 if dst.clock_net is None or cell.clock_net is None:
                     continue
-                if roots.of(dst.clock_net) != roots.of(cell.clock_net):
+                if domain(dst.clock_net) != domain(cell.clock_net):
                     pair = (cell.instance, dst_inst)
                     if pair not in seen:
                         seen.add(pair)
@@ -151,7 +163,9 @@ def rule_cross_domain_data_paths(
             Severity.INFO,
             "cross-domain data paths",
             f"{len(cross_pairs)} cross-domain FF->FF data path(s): {pair_strs}; "
-            "masked during per-domain at-speed transition ATPG",
+            "the domains capture in separate patterns, and a transition fault "
+            "only such a path tests is excluded_cross_domain ([clocks] groups "
+            "pulses synchronous clocks together)",
         )
     ]
 
@@ -390,16 +404,24 @@ def run_rule_check(
     top: str,
     manifest: dict[str, Any] | None = None,
     holds: Mapping[str, int] | None = None,
+    groups: Sequence[Sequence[str]] = (),
 ) -> RuleCheckReport:
     """``holds``: [scan] hold, the inputs a scan test holds -- a clock mux or
-    gate they keep passing a clock on is part of its path, as stitching sees it."""
+    gate they keep passing a clock on is part of its path, as stitching sees it.
+    ``groups``: [clocks] groups, clock ports a tester pulses together."""
     cell_map = _load_json(cell_map_json)
     _, module = _top_module(_load_json(netlist_json), top)
     facts = build_netlist_facts(module, cell_map, top)
     roots = clock_roots(module, cell_map, facts, holds)
+    net_of = dict(port_bits(module, "input"))  # input bit name -> net
+    grouped: dict[int, int] = {}
+    for group in groups:
+        nets = [net_of[name] for name in group if name in net_of]
+        for net in nets:
+            grouped[net] = nets[0]
     report = RuleCheckReport(top=top)
     report.violations.extend(rule_multiple_clock_domains(facts, roots))
-    report.violations.extend(rule_cross_domain_data_paths(facts, roots))
+    report.violations.extend(rule_cross_domain_data_paths(facts, roots, grouped))
     report.violations.extend(rule_uncontrollable_clock(facts, roots))
     report.violations.extend(rule_clock_as_data(facts, roots))
     report.violations.extend(rule_multi_driver(facts))

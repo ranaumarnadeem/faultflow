@@ -44,14 +44,13 @@ verify_tool       = iverilog
 verilog_models    = cells/sky130/sky130_fd_sc_hd.v
 
 [atpg]
-tool                = native
-mode                = comb
-output              = patterns.test
-random_vectors      = 64
-sat_conflict_limit  = 100000
-max_rounds          = 20
-sat_timeout_seconds = 10
-compaction          = reverse
+tool                  = native
+mode                  = comb
+output                = patterns.test
+random_vectors        = 64
+sat_conflict_schedule = 10000,100000,1000000
+max_rounds            = 20
+compaction            = reverse
 
 [report]
 output    = coverage.rpt
@@ -159,7 +158,7 @@ line rather than setting it turns collapsing back on.
 | `verify` | bool | `false` | Run the optional iverilog verification gate |
 | `verify_tool` | `iverilog` | `iverilog` | Verification backend |
 | `verify_use_power_pins` | bool | `false` | Drive `VPWR=1`/`VGND=0` and pass `-DUSE_POWER_PINS` in the generated testbench, for behavioral models that need it |
-| `sim_threads` | int | `1` | Threads for parallel fault grading, the dominant ATPG cost. `1` = serial, `0` = auto (`cpu_count - 2`, min 1), `N` = `N` threads. Coverage is bit-identical for any value — only wall-clock changes |
+| `sim_threads` | int | `0` | Threads for parallel fault grading, the dominant ATPG cost. `0` = auto (`cpu_count - 2`, min 1), `1` = serial, `N` = `N` threads. Coverage is bit-identical for any value — only wall-clock changes |
 | `verilog_models` | — | Sky130 models | Behavioral cell models for verification |
 
 ```{admonition} Unsupported-cell policy
@@ -267,10 +266,12 @@ JTAG and WSP combined numbers count definite detections only.
 | `output` | path | `patterns.test` | Fallback pattern file name (under `output/<top>/`). Not produced by a normal `sim`/`run_atpg` run — see [Outputs & reports](outputs.md) |
 | `random_vectors` | int | `64` | Random vectors applied before targeted ATPG |
 | `random_stop_coverage` | float | `85.0` | Stop grading further random vectors and switch to SAT once coverage reaches this percent — or once the full `random_vectors` budget is graded, whichever comes first. `0.0` disables the early switch |
-| `sat_conflict_limit` | int | `100000` | Per-fault CaDiCaL conflict limit |
 | `max_rounds` | int | `20` | Maximum progressive ATPG rounds |
-| `sat_timeout_seconds` | int | `10` | Per-fault SAT timeout; the fallback used when `sat_timeout_schedule` is empty |
-| `sat_timeout_schedule` | comma list | `2,10,60` | Escalating per-fault SAT timeout, smallest tier first — a fault only escalates to the next tier when it times out at the current one. Empty uses the fixed `sat_timeout_seconds` for every fault |
+| `sat_conflict_schedule` | comma list | `10000,100000,1000000` | SAT abort limits: escalating per-fault CaDiCaL conflict caps, smallest first — a fault only escalates to the next cap when it aborts at the current one. Where a solve stops doesn't depend on machine load, so a run gives the same patterns every time. Empty selects the wall-clock schedule below |
+| `sat_ceiling_seconds` | int | `300` | With `sat_conflict_schedule`, the wall-clock backstop per solve, only against a pathological solve. A solve it stops depends on load again, and the run warns that it may not reproduce |
+| `sat_timeout_schedule` | comma list | `2,10,60` | The wall-clock schedule (load-dependent, so a run may not reproduce): escalating per-fault SAT timeout, smallest tier first. Setting it, or `sat_conflict_limit`, selects the wall clock; setting either beside `sat_conflict_schedule` is an error. Empty uses the fixed `sat_timeout_seconds` for every fault |
+| `sat_conflict_limit` | int | `100000` | With the wall-clock schedule, the CaDiCaL conflict limit of every tier |
+| `sat_timeout_seconds` | int | `10` | Per-fault SAT timeout when `sat_timeout_schedule` is empty, and the timeout of `write-cnf`'s one solve |
 | `compaction` | `none`, `reverse`, `dynamic` | `reverse` | Test-set compaction after ATPG. `reverse` is reverse-order, fault-sim-verified static compaction (coverage-preserving); `dynamic` is sim-verified cube-packing |
 | `fault_drop_sat` | bool | `true` | Fault-simulate an accepted SAT vector against *all* remaining faults, not just the target fault, so incidental "fallout" detections are dropped too |
 | `cone_restrict` | bool | `true` | Restrict each fault's CNF to its structural cone of influence |
@@ -278,7 +279,7 @@ JTAG and WSP combined numbers count definite detections only.
 | `pack_orders` | int | `1` | Number of packing orders tried during dynamic compaction |
 | `order_by_cone_size` | bool | `true` | Order faults by ascending structural cone size so the fastest SAT calls run first, incidentally detecting more faults early. Coverage-identical; stuck-at only |
 | `workers` | int | `1` | Parallel SAT worker processes (`1` = serial). Requires a fork-capable OS (Linux/WSL); silently falls back to serial on Windows/spawn platforms. Also settable interactively in the shell with `WORKERS N` |
-| `preflight` | bool | `true` | Run OpenTestability structural reconvergence analysis before ATPG (reconvergent-site faults sorted last and skip the short timeout tier). Ordering only: a fault is classified redundant only when SAT proves it UNSAT. Requires the `opentest` binary on `PATH`; falls back silently when unavailable |
+| `preflight` | bool | `true` | Run OpenTestability structural reconvergence analysis before ATPG (reconvergent-site faults sorted last and skip the smallest SAT tier). Ordering only: a fault is classified redundant only when SAT proves it UNSAT. Requires the `opentest` binary on `PATH`; falls back silently when unavailable |
 | `preflight_tech` | str | `""` (auto-detect) | PDK tech tag passed to `opentest`'s preflight pass. Empty auto-detects from the `cell_lib` path (`sky130` unless the path contains `osu035`/`osu`) |
 | `easy_fault_reserve` | int | `2` | Easy/hard worker split, applied only when `workers >= 4`: each wave reserves this many slots for easy (small-cone, non-reconvergent) faults while the rest run hard faults, so fast and slow faults progress concurrently. `0` disables the split |
 
@@ -299,12 +300,89 @@ JTAG and WSP combined numbers count definite detections only.
 | `scan_in` | `scan_in` | Scan input port base name |
 | `scan_out` | `scan_out` | Scan output port base name |
 | `scan_enable` | `scan_en` | Scan enable port name |
+| `test_mode_port` | `scan_test_mode` | Test-mode input a falling-edge flop (a negedge cell, or one behind an inverted clock) is scanned on: its rising-edge scan cell reads its clock through an XOR with it, so it captures on the falling edge in function (0) and on the rising edge in every scan test, which holds it at 1. Added only where such a flop is scanned; an input of the design by that name is used as is. With `share_scan_enable` it also gates the scan enable (see below) |
+| `share_scan_in` | (none) | Input pin bits the chains load through, chain 0 first (`ctl[0], ctl[1]`): [scan on functional pins](#scan-on-functional-pins) |
+| `share_scan_out` | (none) | Output pin bits the chains unload through, chain 0 first |
+| `share_scan_enable` | (none) | The input pin bit that is the scan enable, gated with `test_mode_port` |
 | `run_techmap` | `true` | Run the Sky130 scan-cell techmap after stitching |
+| `golden_engine` | `bit_parallel` | The engine the golden gate replays each scan ATPG candidate on: the full scan protocol on the scanned netlist, fault-free, whose outputs and unloads must match what the reduced ATPG view expects. `bit_parallel` or `scalar` (the scalar reference simulator, about 3x slower). Both give the same replay, so coverage and patterns don't change |
 | `nonscan_cells` | (none) | Instance-name globs, e.g. `u_tap__*, u_sib_*`: flip-flops left out of scan on purpose, like a JTAG TAP and its IJTAG network that `ff.py jtag` tests through TCK. Each must hold still for the whole scan test: either a `hold` input keeps its clear or preset active, and the scan view ties its output at the value that forces, or the `test_setup` program loads it and it holds that value through the test (its clock held, its enable held off, or its D tracing back to that value, its own output through a mux a held input selects, say: a *programmed* flop, tied at that value), or its clock is held and nothing free can reset it, and its output is unknown, masked like an unknown blackbox output, or it *settles*: a scan clock clocks it, the holds keep its clear and preset inactive, and its D traces to holds, constants and other settled flops (a reset synchronizer with `rst_n` held inactive). A settled flop is tied at the value it settles to, every pattern starts with the pulses that settle it (`preamble_cycles`), and its own faults are `excluded_reset`. One that changes but that nothing sees -- its output reaches no output port and no cell but gates and other such flops, through gates the holds and the programmed and settled flops don't block -- is *isolated*: unknown, like a held clock's (an IEEE 1500 WSP's bypass register in WS_EXTEST, behind the WSO mux its instruction deselects). Anything else is an error. The other non-scan flops' faults, and those only they see, are `excluded_jtag`; a glob selects settled flops or others, not both |
 | `hold` | (none) | `input:0\|1` list, e.g. `trst_n:0, tck:0`: inputs held at that value in every scan pattern, e.g. to keep a non-scan TAP in reset. Not a scan port or scan clock, and not a value that clears or presets scan flops. A fault only the held values block is `hold_unresolved`. A held input also keeps a clock path open: a test-mode clock mux whose select it holds, an AND of the clock and an enable it holds at 1 (see [Cell libraries](../architecture/cell_libraries.md), "Clock paths"); change one and run `ff.py scan` again, or `scan-check` refuses |
-| `test_setup` | (none) | A test setup program (JSON, see below): the cycles a tester applies before every scan pattern to put the chip in its test mode, a test-mode register loaded through ports of its own, say. Each cycle sets every input (0 if it doesn't name it) and may pulse scan clocks; FaultFlow grades every pattern after it, fault-free, and the non-scan flops it leaves at a value they hold are *programmed* (`nonscan_cells`). A stuck-at that would change what it loads into one is `excluded_jtag`, like those that would let one go during the test. Not with scan compression or compaction |
+| `test_setup` | (none) | A test setup program (JSON, see below): the cycles a tester applies before every scan pattern to put the chip in its test mode, a test-mode register loaded through ports of its own, say. Each cycle sets every input (0 if it doesn't name it) and may pulse scan clocks; FaultFlow grades every pattern after it, fault-free, and the non-scan flops it leaves at a value they hold are *programmed* (`nonscan_cells`). A stuck-at that would change what it loads into one is `excluded_jtag`, like those that would let one go during the test. With scan compression or compaction the program is the same: it names the composed chip's pins and, with a decompressor, never pulses a clock with the scan enable at 1 |
 | `scan_test_access` | `false` | The test instruments' flops (a JTAG TAP, the IJTAG network: a flop clocked from `[jtag] tck`, an instance of a JTAG category of the `[autombist]` manifest, a `warptap_*` cell) are scan flops on purpose. They are tested through TCK by `ff.py jtag`, so without this key `ff.py scan` and `scan-check` refuse one on a scan chain: keep them out with `nonscan_cells` and `hold`. Set by `--scan-tap` / `-scan_tap`; `ff.py scan` then records them in the scan manifest (`test_access_scanned`) |
 | `shift_controls` | `fail` | What `scan-check` does with a scan flop whose asynchronous clear or preset isn't held inactive while the chains shift: fail (`fail`), or pass with a warning (`warn`), for resets you have checked yourself. On a real chip a scan flop's clear and preset act during shift too, but FaultFlow's simulation turns them off, so that flop's patterns wouldn't unload what FaultFlow expects. Held inactive means traced through buffers, inverters, gates a held input sets, muxes a held select steers and any other cell whose held inputs fix its output, to constants, held inputs and settled, forced or programmed `nonscan_cells` flops. The held inputs are scan enable (at 1), `hold`, and any input that reaches a scan flop's clear or preset through buffers and inverters alone, which the scan test holds inactive by itself (`rst_n`, or `rst` through an inverter). A scanned reset synchronizer, or a reset from an input the patterns set, isn't held: list the synchronizer's flops in `nonscan_cells`, hold the input, or gate the reset in the RTL with scan enable or a held test-mode input |
+
+### Scan on functional pins
+
+By default `ff.py scan` adds scan-in, scan-out and scan-enable ports. `share_scan_in`,
+`share_scan_out` and `share_scan_enable` put them on pins the chip already has:
+
+```ini
+[scan]
+chains = 2
+share_scan_in = ctl[0], ctl[1]
+share_scan_out = q[0], q[1]
+share_scan_enable = ctl[2]
+test_mode_port = test_mode      # optional: the test mode the scan enable needs
+```
+
+- A chain loads through its input pin, which keeps feeding its logic too.
+- It unloads through its output pin: a 2:1 mux shows the chain's end while the scan
+  enable is on, and the logic's value otherwise. With a boundary-scan register
+  ([MBIST insertion](mbist.md#boundary-scan)) the mux is on the core side of the pin's
+  mode mux, so a board test still drives the pin.
+- The core's scan enable is the `share_scan_enable` pin AND the test mode, so in
+  function (test mode 0) the chains never shift. `test_mode_port` names an input, which
+  every scan test holds at 1, or a net a [test setup
+  program](#the-test-setup-program-scan-test_setup) sets -- a control behind the TAP
+  from `mbist-insert`. Without it a `scan_test_mode` input is added.
+
+Name at least one pin per chain; a clock, or a clear or preset of scan flops, can't be
+shared. In a capture a shared input carries the pattern's value like any other input, and
+the scan-enable pin is 0, so a fault only a 1 on it would test is `hold_unresolved`. A
+shared pin's own net, and the wires from it into the scan path, are tested by the chain
+test like a scan port's; the logic on the pin is graded by scan ATPG.
+
+Pin sharing doesn't combine with an IEEE 1500 wrapper or a SoC project. Transition
+faults with a shared scan input or scan enable need `launch = loc`: a launch shift would
+drive those pins otherwise than the capture does.
+
+#### With compression and compaction
+
+With [`[compression]` or `[compaction]`](#compression-and-compaction) enabled, the shared
+pins carry the composed chip's channels, so set those sections before `ff.py scan`:
+
+```ini
+[scan]
+chains = 16
+share_scan_in = d[0], d[1]          # compression channels 0 and 1
+share_scan_out = q[0]               # compaction channel 0
+share_scan_enable = ctl[0]
+
+[compression]
+enabled = true
+channels = 2
+
+[compaction]
+enabled = true
+channels = 1
+```
+
+- Compression: channel *k* comes in on the *k*-th `share_scan_in` pin. No channel port is
+  added, and the pin keeps feeding its logic. In a capture it carries the pattern's value;
+  while the chains shift it is a channel.
+- Compaction: channel *k* comes out on the *k*-th `share_scan_out` pin, through the same
+  mux. `ff.py scan` adds one internal input per pin for it (`scan_shared_so_<k>`), which
+  `ff.py scan-compact` turns into a wire.
+- [Bypass](#bypass): chain *i* loads from the *i*-th `share_scan_in` pin and ends on the
+  *i*-th `share_scan_out` pin, so name one pin per chain on each side. `bypass_port` may
+  name an input pin bit of the chip, which a tester holds at 0 while the chains shift
+  compressed. `[compaction] bypass` without `[compression] bypass` is refused: nothing
+  would choose between a pin's channel and its chain's end.
+
+A `ff.py scan` made without these sections loads the chains through the pins themselves,
+which `scan-compress` and `scan-compact` refuse: run `ff.py scan` again. The chain ends
+and heads are ports of the scanned netlist until both are composed.
 
 ## `[testpoint]`
 
@@ -320,14 +398,32 @@ OpenTestability.
 
 ## `[clocks]`
 
-Declare multiple clock domains (also settable interactively with `add_clock`, or
-one-shot from the CLI with `add-clock`).
+Declare the design's scan clocks (also settable interactively with `add_clock`, or
+one-shot from the CLI with `add-clock`). A design whose flip-flops run on more than one
+scan clock must declare every one of them, or `ff.py scan` refuses it, naming the
+clocks it found; a single-clock design needs no declaration (its clock then idles low).
+WRCK, the clock port FaultFlow's IEEE 1500 wrapper adds with its WSP (`[wrap] control =
+wsp`), is declared already, at 0, and doesn't count: a wrapped single-clock core still
+declares nothing. A bus port declared by
+name (`clk`) declares each of its bits (`clk[0]`, `clk[1]`); a bit's own entry wins.
+`ff.py scan` records each clock's off level in the scan manifest, and `scan-check` and
+`sim --scan` refuse a `[clocks]` that has changed since: re-run `ff.py scan`.
 
 | Key | Format | Meaning |
 |---|---|---|
-| `ports` | comma list, e.g. `clk_a, clk_b` | Clock port names |
-| `off` | comma list of `port:0\|1` | Per-port inactive level |
-| `groups` | `;`-separated groups, e.g. `clk wrck; clk_b clk_c` | Scan clocks a tester pulses together, at speed: one domain to a transition test, so a path from one to another is tested rather than `excluded_cross_domain`. FaultFlow pulses every scan clock in each capture; a group says the chip's clocks really are synchronous. Each must be a scan clock |
+| `ports` | comma list, e.g. `clk_a, clk_b` | The scan clock ports. Each must be an input of the design; an input with no scan flip-flops on it (a TCK) may be declared too |
+| `off` | comma list of `port:0\|1` | Each clock's off level, the level it idles at between pulses: `0` (the default) idles low and pulses high, `1` idles high and pulses low. Every pattern, the exported STIL (waveform `1`/`N`) and the tester program apply it. A rising-edge flip-flop on a clock that idles high captures at the end of its pulse, after those on clocks that idle low |
+| `groups` | `;`-separated groups, e.g. `clk wrck; clk_b clk_c` | Scan clocks a tester pulses together, at speed: one domain, captured in one pulse, and to a transition test, so a path from one to another is tested rather than `excluded_cross_domain`. A group says the chip's clocks really are synchronous; its clocks must have the same off level. Each must be a scan clock |
+
+Each pattern's launch and capture pulse one *capture set*: a clock domain (a group's
+clocks together), plus every other domain no data path joins to it (no path, no race).
+Two domains a path joins never capture in one pulse: their asynchronous clocks would race,
+the flop at the path's end taking its source's old value or its new one by the clocks'
+skew. FaultFlow plans the sets from the scan ATPG view, SAT picks the set that tests each
+fault, and a flop whose clock doesn't pulse holds what the load left in it. The exported
+patterns name each one's set (`capture_clocks`), which the STIL and the tester program
+pulse alone; the load and unload shift every chain. A design with one set (one clock, or
+domains no path joins) is tested as before.
 
 ### The test setup program (`[scan] test_setup`)
 
@@ -340,9 +436,10 @@ one-shot from the CLI with `add-clock`).
 
 Each cycle sets every input of the scanned chip to the value it gives it (an input is
 named as a pattern names it: the port, or `port[i]` for a bus bit), 0 if it doesn't
-name it -- `[scan] hold` doesn't apply in it. The scan clocks stay low but those in
-`pulse`, which rise at the cycle's end and fall again with the same inputs, so a
-falling-edge flop takes the cycle's inputs, as on a tester. A clock that isn't a scan
+name it -- `[scan] hold` doesn't apply in it. The scan clocks stay at their off levels
+(`[clocks] off`, low by default) but those in `pulse`, which go to the other level at
+the cycle's end and back again with the same inputs, so a flop clocked on the pulse's
+trailing edge takes the cycle's inputs, as on a tester. A clock that isn't a scan
 clock (a TCK) is an input like any other, set as a level. The file is checked when the
 config loads.
 
@@ -352,6 +449,15 @@ compared, and finds what it leaves in each `nonscan_cells` flop from any power-u
 holds through the test is tied there in the scan view. Every exported pattern carries
 the program (`setup`); `write-patterns` writes it as the `test_setup` macro, given
 before each pattern, or once, first, when the loads overlap the unloads.
+
+With scan compression or compaction the program is the core's, given on the composed
+chip a tester connects to: its inputs are that chip's pins (the core's scan-in ports
+are the decompressor's outputs, not pins, and naming one is refused), every channel and
+the scan enable are at 0 in it, and the decompressor takes no part until the first load
+(it reseeds from the scan enable's rise). A cycle that pulses a clock with the scan
+enable at 1 is refused with a decompressor: it would shift the chains with the ring's
+bits, where the grade of the core shifts 0s. Keep the scan enable at 0 in a cycle
+that pulses.
 
 ## `[blackbox]`
 
@@ -501,6 +607,8 @@ inserted, and `scan-compress` run afterwards builds it again around its new one.
 | `warmup` | enough for a channel bit to reach every ring stage: `ceil(ring_width / channels)`, at least 1 | `[compression]` only: the shifts a load takes beyond the longest chain's. The first only fill the ring; their scan-in bits fall off the chains' far ends |
 | `scan_enable`, `clock` | the design's | `[compression]` only: the scan enable and clock the decompressor uses |
 | `channel_port` | `tdi` / `tdo` | The name of the channel bus. It can't be a port the design already has, and `ff.py jtag` refuses a TAP pin's name. The `.ofs` `mbist-insert -c` writes for a chip with a TAP sets `comp_si` and `comp_so` unless yours sets them |
+| `bypass` | `false` | A bypass for plain scan patterns, see below. `[compression]`: the decompressor's pin and every chain's plain head; `[compaction]`: every chain's plain tail |
+| `bypass_port` | `comp_bypass` | `[compression]` only: the name of the bypass pin, a new input of the chip -- or, with [scan on functional pins](#scan-on-functional-pins), an input pin bit the chip has |
 
 The decompressor takes a word of `channels` bits on every shift of a load, so a load
 is `channels` x (`warmup` + the longest chain's length) free bits and a compressed design
@@ -517,6 +625,43 @@ undetected, in the denominator, never redundant. More channels, a longer chain o
 length, and so the space. A `scan-compress` from before (a one-shot decompressor, which
 took one seed per pattern) is refused: run it again. A campaign graded before this can't
 be resumed: re-run with `--clean`.
+
+### Bypass
+
+With `[compression] bypass = true`, the composed chip gains an input `comp_bypass` (name
+it with `bypass_port`) and, for each chain, a plain input `<scan_in>_byp` and a mux at the
+chain's head: while `comp_bypass` is 1 the chain loads from its plain port, not from the
+phase shifter. With `[compaction] bypass = true` (or the compression's bypass, which
+implies it for a chip with a compactor), each chain's end is also a plain output
+`<scan_out>_byp` beside the compactor's channels. With both pins in play, the chip is the
+plain scanned design: a tester can shift the core's own, uncompressed patterns through
+these ports, as a flow without compression would. A wrapper chain of a pin-wrapped block
+has one plain port, the `_ext` one, for EXTEST and the bypass alike (it loads from it
+while either pin is 1). `scan-compress` and `scan-compact` check the synthesized cells
+for every value of both pins, and the manifest records the heads, the pin and the tails
+(`compression.bypass`, `compaction.bypass_tails`). Tester programs, STIL and the chip
+replay do not drive the bypass yet: a compressed or compacted pattern holds the pin and
+every plain port at 0. With [scan on functional pins](#scan-on-functional-pins) the plain
+heads and tails are shared pins instead of new ports.
+
+### EXTEST of a compressed or compacted block
+
+EXTEST loads the IEEE 1500 wrapper chains alone and reads each one's own end, which the
+decompressor's ring and the compactor's XOR tree with the core's chains would leave
+unknown. A block wrapped with mode pins gets plain ports for it: `scan-compress` adds an
+input `<scan_in>_ext` for each wrapper chain, a mux at the chain's head taking it while
+the wrapper's EXTEST pin is 1 (the ring drives the chain otherwise, in INTEST and in the
+functional scan test), and `scan-compact` adds an output `<scan_out>_ext` showing each
+wrapper chain's end beside the compactor's channels. `ff.py extest` grades the wrapper
+chains exactly as without compression, so every fault gets the same verdict; its
+patterns carry `access: extest_plain`, no channel words, and the tester loads and reads
+the wrapper chains through those pins with every channel at 0 (`write-patterns` writes
+that as STIL too). `scan-compress` records the heads under `extest` in the manifest's
+`compression` entry and `scan-compact` the tails as `extest_tails`; their structural
+checks cover both values of the EXTEST pin and each tail. A block a WSP controls
+(`control = wsp`) has no such ports: its EXTEST is WS_EXTEST, whose serial path
+(`wsi` to `wso`) never touches the decompressor or the compactor, and `ff.py extest`
+refuses the other instruction on a compressed block.
 
 ## `[jtag]`
 

@@ -121,6 +121,17 @@ struct LosCouple {
   uint32_t pred_ppi_compiled = 0;     // member of `pis` (the predecessor)
 };
 
+// With several capture sets (faultflow.scan.capture_sets) the launch shift
+// pulses the selected set's clocks alone: a scan FF of a set not selected holds,
+// its capture-frame PPI its OWN launch PPI -- not its predecessor's, nor (a chain
+// head) the fresh scan-in bit. `select_compiled` is the net that is 1 while the
+// FF's set is selected (a function of the view's select inputs, which every
+// frame holds). An FF with no entry always shifts.
+struct LosSelect {
+  uint32_t capture_ppi_compiled = 0;  // member of `pis`
+  uint32_t select_compiled = 0;
+};
+
 // Scan launch-on-shift (LOS) two-frame transition-fault ATPG on the reduced scan
 // ATPG view. The launch transition is created by the last scan shift: per scan
 // FF, the capture-frame PPI is forced equal to its chain predecessor's launch
@@ -135,7 +146,8 @@ SatSolveResult solve_scan_los_transition_fault(
     const std::vector<uint32_t>& head_ppi_compiled,
     const std::vector<uint32_t>& held_pi_compiled, const CompactFault& fault,
     const SatSolveOptions& options, std::map<std::string, bool>& v1_out,
-    std::map<std::string, bool>& v2_out);
+    std::map<std::string, bool>& v2_out,
+    const std::vector<LosSelect>& selects = {});
 
 // The scan LOC and LOS solvers on an X-mode reduced view, as
 // solve_transition_fault_x is solve_transition_fault's: a coupled capture net

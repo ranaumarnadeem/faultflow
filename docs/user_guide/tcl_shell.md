@@ -67,8 +67,8 @@ shown by `help`. Run `help <command>` for the live version of this reference, or
 | `load_json PATH -top MODULE` | Load an already-synthesized Yosys JSON directly, skipping `synth` (rejects Verilog). Mainly for resuming from a previously synthesized netlist. |
 | `use_lib_cells PROFILE` | Select the PDK profile: `sky130`, `osu035`, or `<pdk>/<library>` of an installed PDK, with `+<library>` for each further library the design instantiates cells of (`sky130A/sky130_fd_sc_hd+sky130_fd_sc_hvl`) |
 | `synth` | Synthesize loaded Verilog with Yosys. On already-synthesized JSON, validates and returns `already_synthesized`. |
-| `add_clock PORT [-off 0\|1]` | Declare a clock domain; `-off` sets the inactive level (`0`=posedge/active-high default, `1`=negedge). Re-declaring a port replaces its entry. |
-| `report_clocks` | List declared clock domains (port + off-state) |
+| `add_clock PORT [-off 0\|1]` | Declare a scan clock; `-off` sets its off level, where it idles between pulses (`0`, the default: idles low and pulses high; `1`: idles high and pulses low). A design with more than one scan clock must declare each before `add_scan`, which records the off levels. Re-declaring a port replaces its entry. |
+| `report_clocks` | List declared scan clocks (port + off level) |
 | `add_blackbox INSTANCE` | Model an instance as a test boundary: its inputs become observable (pseudo-PO), its outputs controllable (pseudo-PI). The instance itself is not simulated. Repeat calls accumulate; a duplicate is ignored. |
 | `report_blackbox` | List blackboxed instances |
 | `list_memories -top NAME -spec PATH [-pattern GLOB ...]` | List the memory macro instances an MBIST insertion file names, with their pins and an entry to paste ([MBIST insertion](mbist.md)) |
@@ -131,9 +131,11 @@ See [Test-point insertion](testpoints.md) for the full workflow.
 | Key | Meaning |
 |---|---|
 | `atpg.max_rounds` | Maximum progressive ATPG rounds (positive integer) |
-| `atpg.sat_conflict_limit` | Per-fault CaDiCaL conflict limit (positive integer) |
-| `atpg.sat_timeout_seconds` | Fixed per-fault SAT timeout in seconds (positive integer); the fallback used when `sat_timeout_schedule` is empty |
-| `atpg.sat_timeout_schedule` | Comma list of escalating per-fault timeouts, e.g. `2,10,60` — a fault only escalates to the next tier when it times out at the current one |
+| `atpg.sat_conflict_schedule` | Comma list of escalating per-fault CaDiCaL conflict caps (default `10000,100000,1000000`): a run gives the same patterns under any load. Empty selects the wall-clock schedule |
+| `atpg.sat_ceiling_seconds` | With `sat_conflict_schedule`, the wall-clock backstop per solve in seconds (positive integer, default 300) |
+| `atpg.sat_timeout_schedule` | The wall-clock schedule (load-dependent): comma list of escalating per-fault timeouts, e.g. `2,10,60`. Setting it, or `atpg.sat_conflict_limit`, selects the wall clock; beside a non-empty `atpg.sat_conflict_schedule` it is refused |
+| `atpg.sat_conflict_limit` | With the wall-clock schedule, the CaDiCaL conflict limit of every tier (positive integer) |
+| `atpg.sat_timeout_seconds` | Fixed per-fault SAT timeout in seconds when `sat_timeout_schedule` is empty, and `write_cnf`'s solve timeout (positive integer) |
 | `atpg.random_vectors` | Random-fill vector budget per round (non-negative integer; `0` = no random phase) |
 | `atpg.random_stop_coverage` | Stop random fill and switch to SAT once coverage reaches this percent (`0`–`100`; `0` = always grade the full random budget) |
 | `atpg.workers` | Parallel SAT worker processes (positive integer); prefer the `WORKERS` command |

@@ -26,13 +26,20 @@ class CandidateCommit:
 
 
 def load_blocked_patterns(
-    conn: sqlite3.Connection, campaign_id: int
+    conn: sqlite3.Connection, campaign_id: int, *, undetected_only: bool = False
 ) -> dict[int, set[str]]:
+    """fault_id -> its blocked patterns; `undetected_only`: only the faults still
+    undetected (the only ones a SAT solve can still ask about)."""
+    join = (
+        "JOIN faults f ON f.id = b.fault_id AND f.status = 'undetected'"
+        if undetected_only
+        else ""
+    )
     rows = conn.execute(
-        """
-        SELECT fault_id, pattern
-        FROM blocked_patterns
-        WHERE campaign_id = ?
+        f"""
+        SELECT b.fault_id, b.pattern
+        FROM blocked_patterns b {join}
+        WHERE b.campaign_id = ?
         """,
         (campaign_id,),
     ).fetchall()
@@ -98,16 +105,22 @@ def _apply_candidate_commit(
     commit: CandidateCommit,
 ) -> None:
     for fault_id in commit.detections:
-        conn.execute(
+        # A detected row is already what this makes it (every *_unresolved mark
+        # skips a detected fault), so a fault an earlier candidate detected --
+        # still in the round's active list -- is left alone, and its first
+        # detection is the one fault_detections keeps.
+        changed = conn.execute(
             """
             UPDATE faults
             SET status = 'detected', protocol_unresolved = 0,
                 compression_unresolved = 0, compaction_unresolved = 0,
                 blackbox_unresolved = 0, hold_unresolved = 0
-            WHERE id = ? AND campaign_id = ?
+            WHERE id = ? AND campaign_id = ? AND status != 'detected'
             """,
             (fault_id, campaign_id),
-        )
+        ).rowcount
+        if not changed:
+            continue
         conn.execute(
             """
             INSERT OR IGNORE INTO fault_detections(

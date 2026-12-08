@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from faultflow.control_trace import Netlist
 from faultflow.scan.errors import ScanError
 from faultflow.scan.reports import hash_file
+from faultflow.scan.sharing import pin_location
 from faultflow.scan.stitch import SCAN_CELL_TYPES, _load_json, _top_module
 
 
@@ -21,16 +22,21 @@ class StructuralCheckResult:
 
 
 def _port_bit(module: dict[str, Any], name: str, direction: str) -> int:
+    """The net of scan port ``name``: a one-bit port, or a bit "name[i]" of a bus
+    scan shares (faultflow.scan.sharing)."""
     ports = module.get("ports", {})
-    if not isinstance(ports, dict) or name not in ports:
+    found = pin_location(module, name) if isinstance(ports, dict) else None
+    if found is None:
+        if isinstance(ports, dict) and name in ports:
+            raise ScanError(f"scan port {name} must be one concrete bit")
         raise ScanError(f"missing scan port: {name}")
-    port = ports[name]
+    port = ports[found[0]]
     if not isinstance(port, dict) or port.get("direction") != direction:
         raise ScanError(f"scan port {name} must be direction {direction}")
-    bits = port.get("bits")
-    if not isinstance(bits, list) or len(bits) != 1 or not isinstance(bits[0], int):
+    bit = port["bits"][found[1]]
+    if not isinstance(bit, int):
         raise ScanError(f"scan port {name} must be one concrete bit")
-    return int(bits[0])
+    return int(bit)
 
 
 def _conn_bit(cell: dict[str, Any], pin: str, instance: str) -> int:
@@ -56,6 +62,30 @@ class Transparent:
     cell_map: Mapping[str, Any]
     holds: Mapping[str, int] = field(default_factory=dict)
     known: Mapping[int, int] = field(default_factory=dict)
+    # A compressed block's wrapper chain heads, which the EXTEST pin's hold opens to a
+    # plain port through a mux of gates no single net passes: the head's net -> the
+    # plain port's (manifest["compressed_blocks"]).
+    bridges: Mapping[int, int] = field(default_factory=dict)
+
+
+def compressed_block_bridges(manifest: Mapping[str, Any]) -> dict[int, int]:
+    """Each plain head port's net -> the net of the wrapper chain head it loads, over
+    the compressed blocks a SoC's scan manifest records."""
+    return {
+        int(plain): int(head)
+        for block in manifest.get("compressed_blocks", [])
+        for plain, head in block.get("bridges", {}).items()
+    }
+
+
+def compressed_block_cells(manifest: Mapping[str, Any]) -> set[str]:
+    """The scan cells of the compressed blocks' own chains, which a SoC's chains
+    don't hold: their decompressors drive them, and each block's flow checks them."""
+    return {
+        str(cell)
+        for block in manifest.get("compressed_blocks", [])
+        for cell in block.get("core_cells", [])
+    }
 
 
 def _source(
@@ -91,6 +121,13 @@ def _collect_chain_cells(
     manifest's scan enable (`se_net`), likewise."""
     holds = dict(transparent.holds) if transparent is not None else {}
     known = dict(transparent.known) if transparent is not None else {}
+    # A head the EXTEST pin opens to its plain port (a compressed block's): the
+    # chain's input is the port's net.
+    by_head = (
+        {head: plain for plain, head in transparent.bridges.items()}
+        if transparent is not None
+        else {}
+    )
     shifting = {**holds, scan_enable: 1} if scan_enable else dict(holds)
     node_by_in: dict[int, str] = {}
     out_by_node: dict[str, int] = {}
@@ -102,6 +139,7 @@ def _collect_chain_cells(
         instance = str(instance)
         names.add(instance)
         chain_in = _source(netlist, _conn_bit(cell, "SDI", instance), shifting, known)
+        chain_in = by_head.get(chain_in, chain_in)
         if chain_in in node_by_in:
             errors.append(f"multiple scan cells share SDI net {chain_in}")
         node_by_in[chain_in] = instance
@@ -119,9 +157,11 @@ def _validate_chains(
     out_by_node: dict[str, int],
     seen: set[str],
     errors: list[str],
+    shared_out: Callable[[int], int] | None = None,
 ) -> None:
     """Re-derive each manifest chain's cell order from the netlist's SDI -> Q
-    connectivity and require it to match the manifest exactly."""
+    connectivity and require it to match the manifest exactly. ``shared_out``
+    traces a shared scan-out pin's net back to what it unloads."""
     for raw_chain in raw_chains:
         if not isinstance(raw_chain, dict):
             errors.append("manifest chain entry must be an object")
@@ -135,6 +175,8 @@ def _validate_chains(
         except ScanError as exc:
             errors.append(str(exc))
             continue
+        if shared_out is not None:
+            scan_out_net = shared_out(scan_out_net)
         derived: list[str] = []
         while cur in node_by_in:
             instance = node_by_in[cur]
@@ -157,6 +199,73 @@ def _validate_chains(
             if instance in seen:
                 errors.append(f"duplicate scan cell in chains: {instance}")
             seen.add(instance)
+
+
+def _check_channel_muxes(
+    module: dict[str, Any], shared: Mapping[str, Any], se_net: int
+) -> None:
+    """The muxes a compactor drives shared outputs through (stitch): each reads its
+    input and the core's scan enable."""
+    cells = module.get("cells", {})
+    record = shared.get("scan_enable")
+    if record:  # the core's scan enable is the gate's output
+        gate = cells.get(record["gate"], {})
+        se_net = next(
+            (
+                int(bits[0])
+                for pin, bits in gate.get("connections", {}).items()
+                if gate.get("port_directions", {}).get(pin) == "output"
+            ),
+            se_net,
+        )
+    for output in shared.get("channel_outputs", []):
+        driven = _port_bit(module, str(output["input"]), "input")
+        read = cells.get(output["mux"], {}).get("connections", {}).values()
+        nets = [bit for bits in read for bit in bits]
+        if driven not in nets or se_net not in nets:
+            raise ScanError(
+                f"the mux on {output['pin']} doesn't read what a compactor drives "
+                "while the chains shift"
+            )
+
+
+def _shared_cells(
+    module: dict[str, Any],
+    shared: Mapping[str, Any],
+    chains: list[Any],
+    se_net: int,
+) -> tuple[int, dict[int, int]]:
+    """Pin sharing's cells as the netlist has them: the net the scan cells' SE reads
+    (the shared scan enable's gate output, which must read the pin; else
+    ``se_net``), and each shared scan-out pin's net mapped to what its mux unloads
+    -- the mux on the pin itself or behind its boundary-scan mode mux."""
+    cells = module.get("cells", {})
+
+    def pins(cell: str, direction: str) -> list[int]:
+        found = cells.get(cell, {})
+        ways = found.get("port_directions", {})
+        return [
+            bits[0]
+            for pin, bits in sorted(found.get("connections", {}).items())
+            if ways.get(pin) == direction
+        ]
+
+    record = shared.get("scan_enable")
+    if record:
+        out = pins(str(record["gate"]), "output")
+        if not out or se_net not in pins(str(record["gate"]), "input"):
+            raise ScanError("the shared scan enable's gate doesn't read its pin")
+        se_net = int(out[0])
+    tails: dict[int, int] = {}
+    muxes = shared.get("scan_outputs", {})
+    for chain in chains:
+        pin = str(chain.get("scan_out"))
+        if pin not in muxes:
+            continue
+        if chain.get("scan_out_net") not in pins(str(muxes[pin]), "input"):
+            raise ScanError(f"the mux on {pin} doesn't read its chain's end")
+        tails[_port_bit(module, pin, "output")] = int(chain["scan_out_net"])
+    return se_net, tails
 
 
 def check_scan_structure(
@@ -193,25 +302,45 @@ def check_scan_structure(
 
         # Every scan flop -- an IEEE 1500 wrapper's among them, on chains of
         # their own -- shifts SDI -> Q on the manifest's scan enable.
+        netlist = (
+            Netlist(module, transparent.cell_map) if transparent is not None else None
+        )
+        # Scan on functional pins (faultflow.scan.sharing). Without held values to
+        # trace through, its gate and muxes are checked as stitching built them.
+        raw_shared = manifest.get("shared")
+        shared: dict[str, Any] = raw_shared if isinstance(raw_shared, dict) else {}
+        tails: dict[int, int] = {}  # shared scan-out pin's net -> what it unloads
+        _check_channel_muxes(module, shared, se_net)
+        if netlist is None and shared:
+            se_net, tails = _shared_cells(module, shared, chains, se_net)
         ff_in, ff_out, ff_clocks, ff_names = _collect_chain_cells(
             cells_obj,
             se_net,
             errors,
-            netlist=(
-                Netlist(module, transparent.cell_map)
-                if transparent is not None
-                else None
-            ),
+            netlist=netlist,
             transparent=transparent,
             scan_enable=scan_enable,
         )
         if not ff_clocks:
             errors.append("scanned design has no scan clock net")
 
-        seen: set[str] = set()
-        _validate_chains(module, chains, ff_in, ff_out, seen, errors)
+        # A shared scan-out pin shows its chain's end while the scan enable is on.
+        holds = dict(transparent.holds) if transparent is not None else {}
+        known = dict(transparent.known) if transparent is not None else {}
+        shifting = {**holds, scan_enable: 1}
 
-        missing = ff_names - seen
+        def unloaded(net: int) -> int:
+            if netlist is None:
+                return tails.get(net, net)
+            return _source(netlist, net, shifting, known)
+
+        shared_out = unloaded if shared.get("scan_outputs") else None
+
+        seen: set[str] = set()
+        _validate_chains(module, chains, ff_in, ff_out, seen, errors, shared_out)
+
+        # A SoC's compressed blocks' own chains are the blocks' to check.
+        missing = ff_names - seen - compressed_block_cells(manifest)
         extra = seen - ff_names
         if missing:
             errors.append(

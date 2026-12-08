@@ -244,11 +244,28 @@ clock mux whose held select picks it, an AND whose other input is held at 1, an 
 whose other input is held at 0. The trace stops at the first net none of them
 drives, and that net must be an input port: the port the scan test pulses. A flop
 whose clock comes from logic instead (a divider, a clock mux nothing holds) stays
-out of scan (`clock_not_from_port`), and so does one the port reaches through an
-odd number of inverters (`inverted_clock`): it would capture on the pulse's
-trailing edge, as a negedge flop does. So does a flop behind a clock gate that runs
-on the inverted clock, an inverter on each side of it: the flop's edge is right, but
-the gate's latch holds over the pulse. Flops behind any number of buffers from one
+out of scan (`clock_not_from_port`).
+
+A flop that captures on the port pulse's trailing edge -- a negedge cell, or a
+rising-edge cell the port reaches through an odd number of inverters -- is scanned
+by test-mode clock inversion (`faultflow/scan/stitch.py: _TestModeClocks`): the
+library's rising-edge scan cell, its clock pin reading the old clock net through the
+library's XOR (role `xor2`) with a test-mode input (`[scan] test_mode_port`, added
+where needed) -- `pin XNOR test_mode` for a negedge cell (an XOR with the input's
+complement), `pin XOR test_mode` behind an inversion. In function, test mode 0, it
+still captures on the falling edge; every scan test holds test mode at 1, where it
+captures on the rising edge with every other scan flop, so chains mix freely and the
+one-frame ATPG view stays exact. A negedge cell behind an inversion already captures
+on the rising edge and gets an inverter alone. The cost is an XOR in those flops'
+functional clock path, for static timing to account for. The test-mode input's own
+faults (and its inverter's) stay `hold_unresolved`, as a held clock-mux select's do:
+stuck the other way, a flop is back on its falling edge, and the load the scan protocol
+takes as fault-free would shift wrong too, so no grade of the scan test can credit them.
+In a SoC project, one SoC input must drive every block's test-mode input through
+buffers; the SoC's scan test holds it at 1, and its manifest records it as
+`test_mode_port`. A falling-edge flop behind a
+clock gate stays out of scan (`negedge_clock`, `inverted_clock`): the gate's latch
+opens on the other phase. Flops behind any number of buffers from one
 port are one clock domain and share its chains; each keeps its pin on its own
 buffer's net, and simulation treats the clocks as ideal (every flop of the domain
 takes the value its inputs held before the edge, however deep its buffer).

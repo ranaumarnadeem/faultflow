@@ -207,6 +207,13 @@ class FlowService:
         message = str(runner.write_patterns(patterns, output, overlap=overlap))
         return OperationResult("write-patterns", cfg.top, message)
 
+    def shell_coverage(
+        self, cfg: FaultflowConfig, patterns: Path, output: Path | None = None
+    ) -> OperationResult:
+        log.info("shell   start  top=%s", cfg.top)
+        message = str(self._runner(cfg).shell_coverage(patterns, output))
+        return OperationResult("shell-coverage", cfg.top, message)
+
     def write_cnf(
         self, cfg: FaultflowConfig, site: str, fault_type: str, output: Path
     ) -> OperationResult:
@@ -375,6 +382,8 @@ class FlowService:
             load_config(project.base_config, project.soc.top),
             run_atpg=self.run_atpg,
             check_scan=self.check_scan,
+            compress=self.scan_compress,
+            compact=self.scan_compact,
             out=out_dir,
             max_rounds=max_rounds,
             target_coverage=target_coverage,

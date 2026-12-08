@@ -51,9 +51,10 @@ open), those holds, the cells driving those nets (`cells`), and the nets among t
 that a cell with other inputs drives (`cell_outputs`). A scan cell clocked through
 such cells also has its pin's
 net (`pin_clock_net`). The flops left out of scan are listed with their reason,
-among them `clock_not_from_port` (a clock no input port pulses) and
-`inverted_clock` (one a port pulses through an inverter, or whose clock gate runs on
-the inverted clock).
+among them `clock_not_from_port` (a clock no input port pulses), and
+`negedge_clock` and `inverted_clock` (a falling-edge flop behind a clock gate). A
+design whose falling-edge flops were scanned on test mode records the test-mode input
+as `test_mode_port`: every scan test holds it at 1.
 Later steps add their own entries (`latest_check`, `compression`, `compaction`).
 
 ## `coverage.rpt`
@@ -155,7 +156,11 @@ held all the load, and has to be exported again. With
 those inputs hold everywhere but the capture (inactive: a scan flop's reset acts
 during shift too). A transition pattern carries `launch`: `loc`, a functional clock
 pulse between the load and the capture, or `los`, one more shift with scan enable on
-and each chain's `launch_scan_in` bit at its scan input. `capture_pi_values` holds the
+and each chain's `launch_scan_in` bit at its scan input. In a design with more than one
+capture set (see [`[clocks]`](configuration.md)), every pattern carries
+`capture_clocks`, the scan clocks its launch and capture pulse: the others stay at their
+off levels, their flops holding the load, while the load and unload shift every chain.
+`capture_pi_values` holds the
 primary inputs' values and the primary outputs' expected values at the capture
 (but an output a blackbox's unknown value reaches); a bus port's bits are named
 `port[i]`. With `[scan] test_setup`, every pattern carries the program as `setup`, the cycles to give before everything else. An EXTEST pattern of the wrapper `ff.py wrap` puts on loads and unloads

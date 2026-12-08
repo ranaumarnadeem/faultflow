@@ -214,17 +214,94 @@ The manifest (paths resolve against its directory):
 - Each block: its `name`, its `top` module, `soc_instance` (its instance in the
   glue), and what `ff.py scan` wrote for it (`generic_json`, `scan_manifest`).
 - `soc`: the glue's `top` and `rtl`; `hold` (optional), SoC inputs the SoC's tests
-  hold, beside `[scan] hold`.
+  hold, beside `[scan] hold`; `dft` (optional), `{"channels_in": N, "channels_out": M}`:
+  the pin budget for the channels of blocks with scan compression (below);
+  `test_access` (optional), SoC inputs put behind a JTAG TAP instead of pins
+  (below).
 
 What the glue must do:
 - bring every block's chains to SoC pins, directly or through other blocks' chains;
   each SoC chain is all wrapper flops or all core flops;
 - drive each block's mode pins (`wbr_intest`, `wbr_extest`) from SoC inputs,
   through buffers or inverters at most;
+- drive each block's test-mode input (the `test_mode_port` its scan manifest records,
+  where `ff.py scan` turned falling-edge flops onto it) from one SoC input, through
+  buffers: the SoC's scan test holds that input at 1;
 - share one scan enable, an SoC input;
 - be combinational.
 
-Blocks with scan compression or compaction are refused.
+**Static test inputs behind a TAP.** With `soc.test_access` the mode pins (or other
+inputs a test holds) need no SoC pins:
+
+```json
+"test_access": {"controls": ["wbr_intest", "wbr_extest"],
+                "reset": {"port": "rst_n", "active": "low"},
+                "jtag": {"tck_max_mhz": 20}}
+```
+
+`controls` names one-bit glue inputs, each a mode pin or held by `soc.hold` or
+`[scan] hold`; `reset` is a SoC input the SoC's tests hold inactive; `jtag` takes the
+keys of the `mbist-insert` file's (`tck_max_mhz`, `idcode`, `bsdl_entity`). FaultFlow
+puts a TAP and an IJTAG network (warptap) into the composed SoC under
+`faultflow_access__`: the controls leave the chip, the pins `tck`, `tms`, `tdi`,
+`tdo` and `trst_n` join it, and each control becomes a WRITE TDR that clears on TRST
+and the chip reset. Per test mode a setup program loads the mode's values through the
+TAP; the SoC's patterns (EXTEST and retargeted INTEST) start with it, and the tests
+hold `trst_n` at 1, `tck` at 0 and the reset inactive. The ICL and BSDL are written
+in the SoC scope's workspace (`.faultflow/test_access/`).
+
+The TAP's faults are JTAG's (`excluded_jtag`), never graded by scan; where a control
+enters a boundary cell, the fault is the cell's and scan grades it, as with a pin.
+Not yet with a TAP: blocks a WSP controls, `soc.dft`, the SoC's own compression, a
+block's test-mode input behind the TAP, and grading the TAP itself with `ff.py jtag`
+at SoC level.
+
+A block with scan compression or compaction is spliced as `scan-compress` and
+`scan-compact` left it: the glue instantiates it by the ports of its composed chip --
+its channel bus (`tdi`, `tdo`), and for the wrapper chains EXTEST loads, the plain
+ports `<scan-in>_ext` and, with compaction, `<scan-out>_ext` (see
+[EXTEST of a compressed or compacted block](configuration.md#extest-of-a-compressed-or-compacted-block))
+-- each on SoC pins of its own, and the core chains' scan ports it no longer has are
+left out. The composed chip is spliced in the core's own coordinates, so fault
+identities and every block's INTEST are what they are for the scanned block (run
+compressed, with the block manifest's decompressor and compactor). The decompressors
+and compactors are the *shell*: cells tagged `faultflow_dft`, not part of any scope's
+chip number. The SoC's chains are the wrapper chains alone, traced from the SoC's
+inputs through each block's plain head port while the EXTEST pin holds its mux open;
+the blocks' own chains are checked in their own flows. Blocks a WSP controls aren't
+supported with compression yet.
+
+With `soc.dft` the glue leaves every compressed block's channel ports (`tdi`, `tdo`)
+unconnected and FaultFlow generates the network to the SoC's pins from the budget
+(`faultflow.project.channel_network`): the chip a tester connects to is `<soc>_dft`, the
+SoC wrapped in it -- `dft_ci[N]` fans out to every block's channel inputs (a block of
+fewer channels reads the low bits), `dft_co[M]` carries the compacted channels of the
+block the select bus `dft_sel` names (its low bits, the rest 0), and `dft_sel`'s width is
+the blocks' count in bits. A block wider than the budget is refused. The generated cells
+are checked against the budget for every value of `dft_sel` before anything runs. The
+graded SoC (the EXTEST scope, the fault identities) is the one without the network;
+the network is part of the shell.
+
+The base config's `[compression]` and `[compaction]` are the SoC's own: the project runs
+`scan-compress` (and `scan-compact`) on the SoC's scope after its scan-check, and its
+EXTEST loads the SoC's chains -- the wrapper chains, every one of them -- by channel
+words through that decompressor, with no plain ports (the SoC has no core to bypass).
+The patterns are the composed SoC's (`<soc>_compressed`); they replay on its cells and
+every credit is reproduced in the full protocol and on the composed chip. Blocks run
+INTEST with the decompressor and compactor their own manifests record, not the base
+config's. A SoC whose chains include core chains (blocks scanned without compression,
+their chains brought to pins) can't have its own decompressor yet, and `soc.dft` and the
+SoC's own compression are exclusive for now: both want the SoC's channel pins.
+
+`project retarget` of a compressed block keeps its INTEST patterns channel data: the
+words the tester drives on the block's channel bits -- the SoC pins the glue brought
+them to, which the SoC manifest's `compressed_blocks` record -- and the unload it
+compares on the block's compactor pins (`access: block:<instance>`; every other SoC pin
+idles at 0). Every pattern is replayed on the SoC chip itself first, alone and each
+load unloading the one before, and the command stops if one output differs. Without
+compaction every chain the pattern compares must end at a SoC output pin; a wrapper
+chain that ends at the next block's plain head port doesn't, and the patterns are not
+retargeted: compact the block, or bring the chain to a pin.
 
 The run:
 1. **Compose.** The glue is synthesized with each block as a blackbox, and each
@@ -344,6 +421,25 @@ These are exactly the cycles the test suite replays on the chip's sky130 cell mo
 and an independent STIL parser, Semi-ATE-STIL, reads every file it writes. Version
 0.3.2 of that parser crashes on a chip with one data input, at `"_pi" = #`; the tests
 read such a file past that one crash.
+
+## `shell-coverage`
+
+```bash
+python3 ff.py shell-coverage --top <top> -c config.ofs --patterns patterns.json [-o shell.json]
+```
+
+Grade the decompressor's and the compactor's own stuck-at faults -- the *shell*
+`scan-compress` and `scan-compact` added, which no campaign grades: it grades the core --
+by the scan patterns `sim --scan --export-patterns` exported, on the composed chip
+itself. A shell fault sits on a net a shell cell drives, on a pin only shell cells read
+(the channels') or on a branch into a shell cell; none is a site of the core. Each is
+active the whole tester program, the load included, and detected when a compared output
+differs from the fault-free chip's with every flop starting at 0 and at 1. FaultFlow's
+own simulator runs it, the same cycles `write-patterns` writes. The report (`-o`;
+`shell_coverage.json` in the output directory by default) holds the site and fault
+counts, the detected count, the percentage and the undetected faults. The count is its
+own: it adds nothing to a campaign's denominator or verdicts. A chip with neither
+decompressor nor compactor has no shell and is refused.
 
 ## `write-cnf`
 
@@ -484,6 +580,14 @@ reset active (`[jtag] hold` overrides) -- except the chip reset of a manifest wh
 control TDRs also clear on it: holding it active would keep them at 0, so the program
 pulses it during its TRST lead-in, then holds it inactive.
 
+For a chip with a [boundary-scan register](mbist.md#boundary-scan) the program is
+version 2: it also drives the chip's inputs and names what each output pin reads in the
+periods it checks. Those inputs aren't held, the proof covers the checked outputs as
+well as TDO (they come from known state or `jtag` refuses), the golden gate checks
+them, and a fault that differs from the fault-free machine on a checked pin is detected
+there, as at TDO. A clock pin the register observes moves only while the program holds
+the chip reset asserted around it; a program that moves one otherwise is refused.
+
 The TAP and the network run non-scan by default (`[scan] nonscan_cells`): the faults
 scan left to JTAG (`excluded_jtag`) are graded too, and the `combined` block counts every
 one of them, detected or not.
@@ -591,7 +695,11 @@ config file so subsequent `init` / `sim` / etc. runs pick it up.
 |---|---|---|---|
 | `port` (positional) | yes | — | Clock port name |
 | `-c`, `--config PATH` | no | `config.ofs` | Config file to edit |
-| `--off {0,1}` | no | `0` | Clock's inactive level (`0`=active-high/posedge, `1`=negedge) |
+| `--off {0,1}` | no | `0` | Clock's off level, where it idles between pulses (`0` idles low and pulses high, `1` idles high and pulses low) |
+
+A design with more than one scan clock must declare each of them before `ff.py scan`
+(see [`[clocks]`](configuration.md)); `ff.py scan` records the off levels, so declare
+them first or re-run `scan` after.
 
 ## `cell-map`
 

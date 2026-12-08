@@ -50,9 +50,10 @@ def bench(
     chip: Chip, program: list[Cycle], unknown_inputs: Collection[str] = ()
 ) -> str:
     """A testbench applying `program` to `chip`: per cycle its inputs with the
-    clocks low, each compared output displayed at the strobe ("E <cycle> <output>
-    <value>"), then the clocks it pulses high and low again, within the cycle (the
-    STIL's waveform: a falling-edge flop takes the cycle's inputs).
+    clocks at their off levels (chip.clock_off, low by default), each compared
+    output displayed at the strobe ("E <cycle> <output> <value>"), then the clocks
+    it pulses to the other level and back again, within the cycle (the STIL's
+    waveform: a falling-edge flop takes the cycle's inputs).
     `unknown_inputs` (bit names) are X throughout, whatever the program gives
     them."""
     ports = chip.module["ports"]
@@ -62,7 +63,9 @@ def bench(
         width = len(port["bits"])
         vector = f"[{width - 1}:0] " if width > 1 else ""
         if port["direction"] == "input":
-            lines.append(f"  reg {vector}{_escaped(name)}= 0;")
+            # A clock idling high starts high: no edge before the first cycle.
+            start = chip.clock_off.get(name, 0)
+            lines.append(f"  reg {vector}{_escaped(name)}= {start};")
         else:
             lines.append(f"  wire {vector}{_escaped(name)};")
     conns = ", ".join(f".{_escaped(n)}({_escaped(n)})" for n in ports)
@@ -77,7 +80,7 @@ def bench(
                 lines.append(f"    {refs[name]}= {value};")
                 applied[name] = value
         for clock in chip.clocks:
-            lines.append(f"    {refs[clock]}= 0;")
+            lines.append(f"    {refs[clock]}= {chip.clock_off.get(clock, 0)};")
         lines.append("    #5;")
         for name, want in cycle.expect.items():
             if want is not None:
@@ -85,10 +88,10 @@ def bench(
         pulsed = chip.clocks if cycle.clocks is None else cycle.clocks
         if cycle.pulse:
             for clock in pulsed:
-                lines.append(f"    {refs[clock]}= 1;")
+                lines.append(f"    {refs[clock]}= {1 - chip.clock_off.get(clock, 0)};")
             lines.append("    #3;")
             for clock in pulsed:
-                lines.append(f"    {refs[clock]}= 0;")
+                lines.append(f"    {refs[clock]}= {chip.clock_off.get(clock, 0)};")
             lines.append("    #2;")
         else:
             lines.append("    #5;")

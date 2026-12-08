@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from faultflow.config import ConfigError
+from faultflow.mbist.spec import JtagSpec, ResetSpec, _jtag, _mapping, _reset
 
 # The retired abstract wrapper's project schema: named only to refuse it.
 _V1_SCHEMA = "faultflow_project_v1"
@@ -53,6 +54,30 @@ SOC_PROJECT_SCHEMA = "faultflow_project_v2"
 
 
 @dataclass(frozen=True)
+class DftSpec:
+    """The SoC's test pins for its compressed blocks (``soc.dft``): FaultFlow
+    generates the network between them and the blocks' channels
+    (faultflow.project.channel_network) -- ``channels_in`` input pins every block's
+    decompressor channels share, ``channels_out`` output pins one block's compacted
+    channels reach, chosen by a select bus."""
+
+    channels_in: int
+    channels_out: int
+
+
+@dataclass(frozen=True)
+class AccessSpec:
+    """The SoC's static test inputs behind a TAP (``soc.test_access``): each glue
+    input in ``controls`` becomes a WRITE TDR of a TAP FaultFlow puts into the
+    composed SoC (faultflow.project.test_access), which also clears on the chip
+    reset ``reset``, and a setup program per test mode loads the mode's values."""
+
+    controls: tuple[str, ...]
+    reset: ResetSpec
+    jtag: JtagSpec
+
+
+@dataclass(frozen=True)
 class SocSpec:
     """The SoC: its glue's top module and RTL, and the SoC inputs every test holds
     (``hold``, beside the wrapper modes' own)."""
@@ -60,6 +85,8 @@ class SocSpec:
     top: str
     rtl: Path
     hold: tuple[tuple[str, int], ...] = ()
+    dft: DftSpec | None = None
+    test_access: AccessSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -149,6 +176,17 @@ def load_soc_project(path: str | Path) -> SocProject:
         value in (0, 1) for value in raw_hold.values()
     ):
         raise ProjectError("soc.hold must map SoC inputs to 0 or 1")
+    dft = None
+    raw_dft = raw_soc.get("dft")
+    if raw_dft is not None:
+        if not isinstance(raw_dft, dict):
+            raise ProjectError("project.soc.dft must be an object")
+        dft = DftSpec(
+            channels_in=_positive(raw_dft, "channels_in"),
+            channels_out=_positive(raw_dft, "channels_out"),
+        )
+    raw_access = raw_soc.get("test_access")
+    access = None if raw_access is None else _access(raw_access)
     return SocProject(
         name=str(data.get("name", manifest_path.stem)),
         base_config=_resolve(root, data.get("base_config", "config.ofs"), "project"),
@@ -157,6 +195,42 @@ def load_soc_project(path: str | Path) -> SocProject:
             top=soc_top,
             rtl=_resolve(root, _req(raw_soc, "rtl", "project.soc"), "project.soc"),
             hold=tuple(sorted((str(k), int(v)) for k, v in raw_hold.items())),
+            dft=dft,
+            test_access=access,
         ),
         root=root,
     )
+
+
+def _access(raw: Any) -> AccessSpec:
+    where = "project.soc.test_access"
+    try:
+        table = _mapping(raw, where, ("controls", "reset", "jtag"))
+        reset = _reset(table.get("reset"))
+        jtag = _jtag(table.get("jtag"))
+    except ConfigError as exc:
+        raise ProjectError(f"{where}: {exc}") from exc
+    controls = table.get("controls")
+    if (
+        not isinstance(controls, list)
+        or not controls
+        or not all(isinstance(name, str) and name for name in controls)
+        or len(set(controls)) != len(controls)
+    ):
+        raise ProjectError(f"{where}.controls must list SoC inputs, each once")
+    if reset is None:
+        raise ProjectError(f"{where}.reset must name the chip reset: {{port, active}}")
+    if jtag is None:
+        raise ProjectError(f"{where}.jtag must give the TAP's {{tck_max_mhz}}")
+    if reset.port in controls:
+        raise ProjectError(
+            f"{where}: the chip reset {reset.port} clears the TDRs; it can't be one"
+        )
+    return AccessSpec(tuple(controls), reset, jtag)
+
+
+def _positive(raw: dict[str, Any], key: str) -> int:
+    value = _req(raw, key, "project.soc.dft")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ProjectError(f"project.soc.dft.{key} must be a positive integer")
+    return int(value)

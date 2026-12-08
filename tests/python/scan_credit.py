@@ -24,9 +24,10 @@ from faultflow.runner.runner import (
     _positional_bus_bits,
 )
 from faultflow.scan.cell_map import resolve_scan_cell_map
-from faultflow.scan.manifest import manifest_clock_ports
+from faultflow.scan.manifest import manifest_clock_off_states, manifest_clock_ports
 from faultflow.scan.pattern_export import scan_pattern_from_dict
 from faultflow.scan.setup import setup_request
+from faultflow.scan.sharing import shared_scan_inputs
 from faultflow.scan.site_resolution import build_site_key_index, fault_type_to_sa_code
 from faultflow.scan.x_mask import _net_of_name, recorded_x_mask
 
@@ -55,9 +56,8 @@ def credit_not_reproduced(
     (`campaign_type`: "scan_extest" for the real wrapper's EXTEST) credits that
     none of the exported patterns in `patterns_path` detects in the full protocol
     on the scanned netlist. `loc` replays launch-on-capture patterns (two capture
-    pulses); launch-on-shift patterns don't carry their launch shift and can't be
-    replayed from the file. Each pattern is replayed after its own preamble, or
-    `preamble` clock pulses when given."""
+    pulses); a launch-on-shift pattern carries its launch shift. Each pattern is
+    replayed after its own preamble, or `preamble` clock pulses when given."""
     grader = _grader(
         cfg, patterns_path, loc=loc, preamble=preamble, campaign_type=campaign_type
     )
@@ -230,11 +230,19 @@ def _grader(
             faults=specs,
             unsupported_policy=unsupported,
             loc_two_capture=loc,
+            # A launch-on-shift pattern carries its launch shift.
+            los_two_capture=pattern.launch == "los",
+            los_launch_scan_in=pattern.launch_scan_in,
             blackbox_instances=blackboxes,
             unload_mask=mask,
             preamble_cycles=(pattern.preamble_cycles if preamble is None else preamble),
             shift_pi_values=pattern.shift_pi_values,
             setup_cycles=setup_request(pattern.setup),
+            # The clocks idle at their off levels; the pattern's capture set's
+            # alone pulse at its launch and capture.
+            clock_off_states=[bool(v) for v in manifest_clock_off_states(manifest)],
+            active_clock_ports=list(pattern.capture_clocks or []),
+            functional_scan_inputs=shared_scan_inputs(manifest),
         )
         return {
             int(dict(lane)["fault_index"])
@@ -289,6 +297,7 @@ def compressed_credit_not_reproduced(
     cfg: Any,
     patterns_path: Path,
     words_of: Callable[[int, dict[str, Any]], dict[int, list[bool]]] | None = None,
+    campaign_type: str = "scan",
 ) -> dict[str, list[Any]]:
     """Every fault the latest (stuck-at) scan campaign credits must be detected
     by its exported patterns on the COMPRESSED chip itself: the composed
@@ -320,6 +329,17 @@ def compressed_credit_not_reproduced(
     channel = str(compression.get("channel_port", "tdi"))
     width = int(compression["num_channels"])
     warmup = int(compression["warmup"])
+    # Scan on functional pins: the channels are the chip's own pins, and with them
+    # a shared bypass pin is 0 whenever the chains shift.
+    channel_pins = [str(p) for p in compression.get("channel_pins", [])]
+    names = (
+        channel_pins[:width]
+        if channel_pins
+        else [f"{channel}[{k}]" for k in range(width)]
+    )
+    shift_low = dict.fromkeys(names, False) if channel_pins else {}
+    if compression.get("shared_select"):
+        shift_low[str(compression["bypass"]["select"])] = False
     generic = Path(str(manifest["generic_json"]))
     core_module = json.loads(generic.read_text(encoding="utf-8"))["modules"][
         str(manifest["top"])
@@ -344,7 +364,7 @@ def compressed_credit_not_reproduced(
     blackboxes = [f"{CORE_INSTANCE}__{name}" for name in cfg.blackbox_instances]
     conn = sqlite3.connect(cfg.db_path)
     (campaign,) = conn.execute(
-        "SELECT MAX(id) FROM campaigns WHERE campaign_type = 'scan'"
+        "SELECT MAX(id) FROM campaigns WHERE campaign_type = ?", (campaign_type,)
     ).fetchone()
     credited = conn.execute(
         "SELECT fault_site_key, fault_type FROM faults "
@@ -380,11 +400,21 @@ def compressed_credit_not_reproduced(
         cycles: list[list[bool]] = []
         active: list[bool] = []
 
-        def pulse(values: dict[str, bool], fault_active: bool) -> int:
-            """One clock period, its low half (where outputs are sampled)
-            first; returns that cycle's index."""
+        def pulse(
+            values: dict[str, bool],
+            fault_active: bool,
+            clocks: Collection[str] | None = None,
+        ) -> int:
+            """One clock period of `clocks` (all of them by default), its low
+            half (where outputs are sampled) first; returns that cycle's index."""
             for level in (False, True):
-                cycle = {**values, **{clock: level for clock in clock_ports}}
+                cycle = {
+                    **values,
+                    **{
+                        clock: level and (clocks is None or clock in clocks)
+                        for clock in clock_ports
+                    },
+                }
                 cycles.append([bool(cycle.get(name, False)) for name in input_order])
                 active.append(fault_active)
             return len(cycles) - 2
@@ -392,16 +422,27 @@ def compressed_credit_not_reproduced(
         shift = {
             **base,
             **{k: v for k, v in pattern.shift_pi_values.items() if k in inputs},
+            **shift_low,
         }
+        # The test setup program first: each cycle's named inputs (any other at 0),
+        # then the clocks it pulses alone.
+        for step in pattern.setup:
+            given = {name: bool(value) for name, value in step.inputs}
+            for level in (False, True, False) if step.pulse else (False,):
+                on = set(step.pulse) if level else set()
+                row = {**given, **{clock: clock in on for clock in clock_ports}}
+                cycles.append([bool(row.get(name, False)) for name in input_order])
+                active.append(False)
         for _ in range(pattern.preamble_cycles):
             pulse({**shift, scan_enable: False}, False)
         for t in range(warmup + max_chain_length):
             word = {
-                f"{channel}[{k}]": t < len(words[k]) and bool(words[k][t])
-                for k in range(width)
+                name: t < len(words[k]) and bool(words[k][t])
+                for k, name in enumerate(names)
             }
             pulse({**shift, scan_enable: True, **word}, False)
-        capture = pulse({**base, scan_enable: False}, True)
+        # The capture pulses its pattern's capture set alone (all clocks without one).
+        capture = pulse({**base, scan_enable: False}, True, pattern.capture_clocks)
         unloads = [
             pulse({**shift, scan_enable: True}, True) for _ in range(max_chain_length)
         ]
@@ -538,12 +579,125 @@ def soc_credit_not_reproduced(
                 preamble_cycles=pattern.preamble_cycles,
                 shift_pi_values=pattern.shift_pi_values,
                 setup_cycles=setup_request(pattern.setup),
+                clock_off_states=[bool(v) for v in manifest_clock_off_states(manifest)],
+                active_clock_ports=list(pattern.capture_clocks or []),
+                functional_scan_inputs=shared_scan_inputs(manifest),
             )
             found |= {
                 owners[int(dict(lane)["fault_index"])]
                 for batch in result["batches"]
                 for lane in batch["lanes"]
                 if dict(lane)["outcome"] == "pass"
+            }
+        reproduced.append(found)
+    both = reproduced[0] & reproduced[1]
+    return [credited[i] for i in range(len(credited)) if i not in both]
+
+
+def soc_compressed_credit_not_reproduced(
+    block_cfg: Any,
+    soc_cfg: Any,
+    patterns_path: Path,
+    soc_sites: Mapping[str, Collection[str]],
+    environment: Collection[str],
+) -> list[tuple[str, str]]:
+    """For a compressed block's INTEST patterns retargeted onto its SoC
+    (`patterns_path`, access ``block:<instance>``): the (block site key, fault type)
+    of each fault the block's INTEST campaign credits that the tester program they
+    make doesn't detect on the SoC chip itself -- its decompressors, compactors and
+    glue as built -- with the SoC inputs they leave unset (`environment`) all at 0
+    and all at 1, at any of its SoC sites (`soc_sites`: block site key -> the SoC's
+    site keys that stand for it). The fault is active from the launch on (the
+    setup, preamble and load are fault-free, as the block's grade runs them), and
+    each cycle compares what the pattern compares there. A credit with no SoC site is
+    listed."""
+    from faultflow.scan.chip_replay import sim_rows
+    from faultflow.scan.tester_program import chip_of, cycles
+    from faultflow.wrap.serial import for_patterns
+
+    core = _load_core()
+    assert core is not None
+    manifest = json.loads(soc_cfg.scan_manifest_path.read_text(encoding="utf-8"))
+    cell_map = str(resolve_scan_cell_map(soc_cfg))
+    raw = json.loads(patterns_path.read_text(encoding="utf-8"))
+    chip = chip_of(
+        for_patterns(
+            manifest, raw, json.loads(Path(cell_map).read_text(encoding="utf-8"))
+        )
+    )
+    assert chip.json_path is not None
+    unsupported = soc_cfg.simulation.unsupported_cells
+    conn = sqlite3.connect(block_cfg.db_path)
+    (campaign,) = conn.execute(
+        "SELECT MAX(id) FROM campaigns WHERE campaign_type = 'scan'"
+    ).fetchone()
+    credited = [
+        (str(key), str(fault_type))
+        for key, fault_type in conn.execute(
+            "SELECT fault_site_key, fault_type FROM faults "
+            "WHERE campaign_id = ? AND status = 'detected'",
+            (campaign,),
+        ).fetchall()
+    ]
+    conn.close()
+    assert credited, "the block's campaign credits nothing"
+    index = build_site_key_index(core, chip.json_path, cell_map, unsupported, [])
+    # A chip that wraps the SoC (its generated network): the SoC's sites there.
+    renumber: dict[int, int] | None = None
+    if chip.instance_prefix:
+        soc_module = json.loads(Path(str(manifest["generic_json"])).read_text("utf-8"))[
+            "modules"
+        ][str(manifest["top"])]
+        renumber = _core_to_composed_nets(soc_module, dict(chip.module))
+    specs: list[tuple[Any, Any]] = []
+    owners: list[int] = []
+    for number, (key, fault_type) in enumerate(credited):
+        for site in sorted(soc_sites.get(key, ())):
+            chip_site = _composed_site_key(site, renumber) if renumber else site
+            specs.append((index[chip_site], fault_type_to_sa_code(fault_type)))
+            owners.append(number)
+    program = cycles(chip, raw)
+    rows, _, _, _ = sim_rows(chip, program)
+    order = chip.inputs
+    active: list[bool] = []
+    compared: list[frozenset[str]] = []
+    for cycle in program:
+        live = cycle.phase in ("launch", "capture", "unload")
+        seen = frozenset(p for p, v in cycle.expect.items() if v is not None)
+        active += [live] * (2 if cycle.pulse else 1)
+        compared += [seen] + ([frozenset()] if cycle.pulse else [])
+    groups: dict[frozenset[str], list[int]] = {}
+    for row, ports in enumerate(compared):
+        if ports:
+            groups.setdefault(ports, []).append(row)
+    reproduced: list[set[int]] = []
+    for level in (False, True):
+        env = {order.index(name) for name in environment if name in order}
+        leveled = [[level if k in env else v for k, v in enumerate(r)] for r in rows]
+        found: set[int] = set()
+        for ports, sampled in groups.items():
+            remaining = [i for i in range(len(specs)) if owners[i] not in found]
+            if not remaining:
+                break
+            result = core.simulate_sequence_faults(
+                str(chip.json_path),
+                cell_map,
+                list(order),
+                leveled,
+                [r in sampled for r in range(len(leveled))],
+                sorted(ports),
+                [specs[i] for i in remaining],
+                unsupported,
+                [],
+                1,
+                False,
+                False,
+                fault_active=active,
+            )
+            found |= {
+                owners[remaining[i]]
+                for i, first in enumerate(result["first_sample"])
+                if first >= 0
             }
         reproduced.append(found)
     both = reproduced[0] & reproduced[1]

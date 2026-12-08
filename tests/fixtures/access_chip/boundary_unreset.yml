@@ -1,0 +1,6 @@
+# A boundary register on a chip with an output from a flop no reset reaches.
+design:
+  sources: [rtl/unreset_top.v]
+reset: {port: rst_n, active: low}
+jtag: {tck_max_mhz: 10}
+boundary_scan: {clocks: [clk]}

@@ -87,7 +87,9 @@ def test_check_cells_works_after_synth(tmp_path: Path) -> None:
     report = session.check_cells()
 
     assert report["total_cells"] == 2
-    uncovered = [entry["type"] for entry in report["uncovered"]]  # type: ignore[index]
+    entries = report["uncovered"]
+    assert isinstance(entries, list)
+    uncovered = [entry["type"] for entry in entries]
     assert "$scopeinfo" in uncovered
 
 

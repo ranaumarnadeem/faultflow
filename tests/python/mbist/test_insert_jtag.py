@@ -187,11 +187,21 @@ def test_the_icl_and_bsdl_name_ijtag_access(inserted: InsertResult) -> None:
     assert inserted.icl is not None and inserted.bsdl is not None
     icl = inserted.icl.read_text(encoding="utf-8")
     assert "BSDLEntity chip_top;" in icl
-    assert "IJTAG_ACCESS { ScanInterface { warptap_sib_core0_ram_test_mode; } }" in icl
+    # warptap 0.0.7 lists every top-level slot's client interface; before it, the
+    # slot that drives TDO.
+    link = re.search(r"IJTAG_ACCESS\s*\{\s*ScanInterface\s*\{([^}]*)\}", icl)
+    assert link and "warptap_sib_core0_ram_test_mode" in link.group(1)
     bsdl = inserted.bsdl.read_text(encoding="utf-8")
     assert re.search(r'"IJTAG_ACCESS \(1100\)"', bsdl)
     assert '"BYPASS (EXTEST, SAMPLE, PRELOAD)"' in bsdl
     assert "signal is (1.000000e+07, BOTH)" in bsdl  # tck_max_mhz: 10
+
+
+def test_tdo_is_always_driven(inserted: InsertResult) -> None:
+    # The two-valued engine has no Z, so the TAP must not tri-state TDO (warptap's
+    # default from 0.0.7).
+    rtl = inserted.rtl.read_text(encoding="utf-8")
+    assert not re.search(r"\d+'[bh]z\b", rtl)
 
 
 def _pin_path(name: str) -> list[str]:

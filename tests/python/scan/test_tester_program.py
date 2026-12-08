@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from faultflow.scan.errors import ScanError
+from faultflow.scan.setup import setup_from_list
 from faultflow.scan.tester_program import chip_of, cycles
 
 CORE_PORTS = {
@@ -225,6 +226,63 @@ def test_overlapped_each_load_unloads_the_pattern_before(tmp_path: Path) -> None
     assert cycles(chip, [], overlap=True) == []
 
 
+def test_overlapped_a_capture_without_the_decompressors_clock_arms_nothing(
+    tmp_path: Path,
+) -> None:
+    """The decompressor clears its ring on a pulse of its own clock with scan enable
+    low. A capture that pulses another capture set's clock alone leaves it out: that
+    pattern's unload is given alone, a preamble cycle follows, and the next load
+    starts from a cleared ring -- it isn't overlapped with the unload."""
+    from dataclasses import replace
+
+    manifest = _manifest(tmp_path)
+    ports = {name: port for name, port in CORE_PORTS.items() if "scan_in" not in name}
+    ports["tdi"] = {"direction": "input", "bits": list(range(20, 28))}
+    manifest["compression"] = {
+        **_composed(tmp_path, "core_compressed", ports),
+        "architecture": "continuous",
+        "num_channels": 8,
+        "channel_port": "tdi",
+        "warmup": 2,
+        "clock_port": "clk",
+    }
+    chip = chip_of(manifest)
+    assert chip.reseed_clock == "clk"
+    chip = replace(chip, clocks=("clk", "clk2"))
+    channel_seqs = {str(k): [False] * 4 for k in range(8)}
+    base = {**PATTERN, "channel_seqs": channel_seqs, "preamble_cycles": 1}
+    patterns = [
+        {**base, "capture_clocks": ["clk2"]},
+        {**base, "capture_clocks": ["clk"]},
+        {**base, "capture_clocks": ["clk2"]},
+    ]
+    program = cycles(chip, patterns, overlap=True)
+    assert [(c.pattern, c.phase, c.unloading) for c in program] == [
+        (0, "preamble", None),
+        *[(0, "load", None)] * 4,
+        (0, "capture", None),
+        # clk2 alone: no arm. Pattern 0 unloads alone; a preamble re-arms.
+        (0, "unload", 0),
+        (0, "unload", 0),
+        (1, "preamble", None),
+        *[(1, "load", None)] * 4,
+        (1, "capture", None),
+        # clk pulsed: armed. Pattern 2 loads while pattern 1 unloads.
+        (2, "load", 1),
+        (2, "load", 1),
+        (2, "load", None),
+        (2, "load", None),
+        (2, "capture", None),
+        (2, "unload", 2),
+        (2, "unload", 2),
+    ]
+    assert program[-2].clocks is None and program[0].clocks is None
+    # Without a decompressor the same patterns overlap as before.
+    plain = replace(chip, reseed_clock="")
+    overlapped = cycles(plain, patterns, overlap=True)
+    assert [c.phase for c in overlapped].count("preamble") == 1
+
+
 def test_a_pattern_loading_one_chain_shifts_its_length(tmp_path: Path) -> None:
     """shift_length: an EXTEST pattern loads the wrapper chain alone, here chain 1
     (one flop). It shifts once to load and once to unload; chain 0 shifts that
@@ -253,3 +311,95 @@ def test_a_chip_compacted_before_compression_is_refused(tmp_path: Path) -> None:
     manifest["compaction"] = {"enabled": True, "with_decompressor": False}
     with pytest.raises(ScanError, match="run scan-compact again"):
         chip_of(manifest)
+
+
+def _compressed_chip(tmp_path: Path, *, compacted: bool = False) -> Any:
+    """The two-chain core behind a 4-channel decompressor (warm-up 1) on `clk`, and
+    with `compacted` a two-channel compactor too."""
+    manifest = _manifest(tmp_path)
+    ports = {n: p for n, p in CORE_PORTS.items() if "scan_in" not in n}
+    ports["tdi"] = {"direction": "input", "bits": list(range(20, 24))}
+    manifest["compression"] = {
+        **_composed(tmp_path, "core_compressed", ports),
+        "architecture": "continuous",
+        "num_channels": 4,
+        "channel_port": "tdi",
+        "warmup": 1,
+        "clock_port": "clk",
+    }
+    if compacted:
+        out = {n: p for n, p in ports.items() if "scan_out" not in n}
+        out["tdo"] = {"direction": "output", "bits": [30, 31]}
+        manifest["compaction"] = {
+            **_composed(tmp_path, "core_both", {**out, "tdi": ports["tdi"]}),
+            "with_decompressor": True,
+            "channel_port": "tdo",
+            "scan_out_ports": ["scan_out_0", "scan_out_1"],
+            "fanout": [[0], [1]],
+        }
+    return chip_of(manifest)
+
+
+WORDS = {str(k): [bool(t % 2 == k % 2) for t in range(3)] for k in range(4)}
+
+
+def _setup_pattern(*cycles_of_setup: dict[str, Any]) -> dict[str, Any]:
+    return {**PATTERN, "channel_seqs": WORDS, "setup": list(cycles_of_setup)}
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_a_setup_program_on_a_compressed_chip_drives_the_channels_low(
+    tmp_path: Path, compacted: bool
+) -> None:
+    """The program's cycles are the chip's own cycles, first: its inputs as it
+    names them, the scan enable and every channel at 0, its pulse the clocks it
+    names; the decompressor takes no word until the load."""
+    chip = _compressed_chip(tmp_path, compacted=compacted)
+    program = {"inputs": {"d": 1, "rst": 1}, "pulse": ["clk"]}
+    pattern = _setup_pattern(program)
+    for overlap in (False, True):
+        got = cycles(chip, [pattern, pattern], overlap=overlap)
+        setups = [c for c in got if c.phase == "setup"]
+        assert len(setups) == (1 if overlap else 2), overlap
+        assert got[0].phase == "setup"
+        first = setups[0]
+        assert (first.inputs["d"], first.inputs["rst"], first.inputs["scan_en"]) == (
+            1,
+            1,
+            0,
+        )
+        assert [first.inputs[f"tdi[{k}]"] for k in range(4)] == [0] * 4
+        assert first.pulse and first.clocks is None
+        assert not first.expect
+
+
+def test_a_setup_that_shifts_the_chains_is_refused_with_a_decompressor(
+    tmp_path: Path,
+) -> None:
+    """With the scan enable at 1 a pulse shifts the chains, which the decompressor
+    would drive with its ring and the grade of the core with 0s."""
+    from faultflow.scan.tester_program import check_chip_setup
+
+    shifting = {"inputs": {"scan_en": 1}, "pulse": ["clk"]}
+    plain = chip_of(_manifest(tmp_path))
+    check_chip_setup(plain, setup_from_list([shifting]), "test setup")
+    chip = _compressed_chip(tmp_path)
+    with pytest.raises(ScanError, match=r"scan_en at 1.*decompressor"):
+        check_chip_setup(chip, setup_from_list([shifting]), "test setup")
+    with pytest.raises(ScanError, match="decompressor"):
+        cycles(chip, [_setup_pattern(shifting)])
+    # Held up with no pulse, nothing shifts; at 0 it pulses freely.
+    check_chip_setup(
+        chip,
+        setup_from_list([{"inputs": {"scan_en": 1}}, {"pulse": ["clk"]}]),
+        "test setup",
+    )
+
+
+def test_a_setup_naming_a_pin_the_compressed_chip_lacks_is_refused(
+    tmp_path: Path,
+) -> None:
+    """The core's scan-in ports are the decompressor's outputs on this chip."""
+    chip = _compressed_chip(tmp_path)
+    with pytest.raises(ScanError, match="scan_in_0.*not an input of the chip"):
+        cycles(chip, [_setup_pattern({"inputs": {"scan_in_0": 1}})])

@@ -8,6 +8,9 @@ synchronizer.
   JTAG network's TDRs, or from chip pins.
 - With JTAG: each status bit into its READ TDR's synchronizer (pin pi), and the
   chip reset into the control TDRs' clear synchronizer (warptap_chip_reset_sync).
+- With a boundary-scan register: each pin into the cell that captures it (TCK),
+  and the register's update stages and mode into each output's mode mux (not
+  synchronized: static unless a board test drives them).
 
 This is the RTL version: the objects are hierarchical pins of the inserted RTL by
 instance path ("/" between levels), for whoever synthesizes that RTL keeping its
@@ -26,6 +29,10 @@ from faultflow.mbist.shell import CollarPort
 
 # The READ TDR cell that captures through two TCK flops.
 _SYNC_READ_CELL = "bc1_shift_only_sync"
+# A boundary cell's capture pin, by its module.
+_BOUNDARY_CAPTURE = {"bc1_shift_only": "pi", "bc2_output2": "pin"}
+_BOUNDARY_CELL = re.compile(r"^warptap_bsr_\d+$")
+_MODE_MUX = "bsr_mode_mux"
 
 
 @dataclass(frozen=True)
@@ -61,6 +68,16 @@ def crossings(
             found.append(
                 Crossing((CHIP_RESET_SYNC,), "chip_rst_n", "the chip reset, into TCK")
             )
+        for cell, module in sorted(jtag.cells.items()):
+            if _BOUNDARY_CELL.match(cell) and module in _BOUNDARY_CAPTURE:
+                found.append(
+                    Crossing((cell,), _BOUNDARY_CAPTURE[module], "a pin, into TCK")
+                )
+            elif module == _MODE_MUX:
+                for pin in ("test", "mode"):
+                    found.append(
+                        Crossing((cell,), pin, "the boundary register, onto a pin")
+                    )
     return found
 
 

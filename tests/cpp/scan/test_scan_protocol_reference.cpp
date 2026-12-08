@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -89,12 +90,20 @@ void check_against_reference(const std::string& fixture, Mode mode) {
   for (int p = 0; p < 8; ++p) {
     ScanProtocolFaultRequest request;
     request.pattern = pattern(fixture, mode, bits);
+    // A fault-free preamble lengthens the prefix every batch shares.
+    request.pattern.preamble_cycles = p % 3;
     request.faults = faults;
     const auto graded = simulate_scan_protocol_faults(
         test::fixture_path(fixture), test::cell_map_path(), request, "fail");
     const auto reference = simulate_scan_protocol_faults_reference(
         test::fixture_path(fixture), test::cell_map_path(), request, "fail");
     REQUIRE(reference.size() == faults.size());
+    // The fault-free observations the grade returns (and compares every lane
+    // against) are the scalar oracle's for the same pattern.
+    REQUIRE(scan_observations_equal(
+        graded.golden, simulate_scan_pattern(test::fixture_path(fixture),
+                                             test::cell_map_path(), request.pattern,
+                                             "fail")));
     size_t lanes = 0;
     for (const auto& batch : graded.batches) {
       for (const auto& lane : batch.lanes) {
@@ -129,6 +138,37 @@ TEST_CASE("scan protocol grade == scalar oracle, every fault, LOS",
           "[scan][reference][los]") {
   check_against_reference("tiny_scan_chain.json", Mode::LOS);
   check_against_reference("tiny_scan_multichain.json", Mode::LOS);
+}
+
+// The scan golden gate (faultflow/scan/verify.py) replays each candidate's full
+// protocol fault-free. On the bit-parallel engine it must give the scalar
+// oracle's observations exactly: every pattern, every mode, with a preamble.
+TEST_CASE("scan pattern on the bit-parallel engine == the scalar oracle",
+          "[scan][reference]") {
+  for (const std::string fixture :
+       {"tiny_scan_chain.json", "tiny_scan_multichain.json"}) {
+    for (const Mode mode : {Mode::STUCK_AT, Mode::LOC, Mode::LOS}) {
+      Bits bits{11u + static_cast<uint32_t>(mode)};
+      std::vector<ScanPatternResult> seen;
+      for (int p = 0; p < 32; ++p) {
+        ScanPatternRequest request = pattern(fixture, mode, bits);
+        request.preamble_cycles = p % 3;
+        const auto scalar = simulate_scan_pattern(
+            test::fixture_path(fixture), test::cell_map_path(), request, "fail");
+        const auto parallel = simulate_scan_pattern_bit_parallel(
+            test::fixture_path(fixture), test::cell_map_path(), request, "fail");
+        INFO(fixture << " mode " << static_cast<int>(mode) << " pattern " << p);
+        REQUIRE(scan_observations_equal(parallel, scalar));
+        if (std::none_of(seen.begin(), seen.end(), [&](const auto& r) {
+              return scan_observations_equal(r, scalar);
+            })) {
+          seen.push_back(scalar);
+        }
+      }
+      // The patterns exercise more than one response.
+      REQUIRE(seen.size() > 1);
+    }
+  }
 }
 
 TEST_CASE("simulate_batch_samples on chosen nets == the full samples there",

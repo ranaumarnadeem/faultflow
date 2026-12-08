@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Sequence
 from configparser import ConfigParser
 from dataclasses import dataclass
 from pathlib import Path
@@ -94,6 +95,104 @@ def parse_timeout_schedule(value: str, fallback: int) -> list[int]:
     return tiers
 
 
+# The default SAT tiers: conflict caps, so a run gives the same patterns under
+# any load. Measured 2026-11-27/28 on picorv32a (docs/plans/abort_limits.md):
+# the 1,000,000 tier proves redundant the faults every 100,000-capped schedule
+# (the old wall clock's included) leaves aborted.
+DEFAULT_SAT_CONFLICT_SCHEDULE = "10000,100000,1000000"
+
+# The keys that tune the wall-clock schedule; set explicitly, they select it.
+WALL_CLOCK_SAT_KEYS = ("sat_timeout_schedule", "sat_conflict_limit")
+
+
+def parse_conflict_schedule(value: str) -> list[int]:
+    """Parse ``[atpg] sat_conflict_schedule`` into a list of conflict caps.
+
+    A comma-separated list of positive integers, smallest first (e.g.
+    ``"2000,20000,200000"``): each tier stops a SAT solve after that many CaDiCaL
+    conflicts, so where a solve aborts does not depend on machine load. An empty
+    string means "off" (the wall-clock ``sat_timeout_schedule`` applies).
+    """
+    text = value.strip()
+    if not text:
+        return []
+    caps: list[int] = []
+    for token in text.split(","):
+        token = token.strip()
+        try:
+            conflicts = int(token)
+        except ValueError:
+            raise ConfigError(
+                f"sat_conflict_schedule entries must be integers, got {token!r}"
+            )
+        if conflicts < 1:
+            raise ConfigError(
+                f"sat_conflict_schedule entries must be >= 1 conflict, got {conflicts}"
+            )
+        if caps and conflicts <= caps[-1]:
+            # A conflict-capped solve is deterministic: an equal or smaller next
+            # cap can never resolve what the previous one could not.
+            raise ConfigError(
+                "sat_conflict_schedule must be strictly increasing "
+                f"(smallest first): got {conflicts} after {caps[-1]}"
+            )
+        caps.append(conflicts)
+    return caps
+
+
+def resolve_conflict_schedule(
+    current: str, explicit: str | None, wall_keys: Sequence[str]
+) -> str:
+    """The ``sat_conflict_schedule`` a run uses, given what was set explicitly.
+
+    `explicit` is the schedule the user set (None: not set; empty: off) and
+    `wall_keys` the wall-clock keys (WALL_CLOCK_SAT_KEYS) they set. An explicit
+    schedule wins, and a wall-clock key beside a non-empty one is a contradiction;
+    a wall-clock key alone selects the wall clock (an existing config that tunes
+    it runs as it did before the conflict schedule became the default); with
+    neither, `current` stands (the default, or what a loaded config chose).
+    """
+    if explicit is not None:
+        if parse_conflict_schedule(explicit) and wall_keys:
+            raise ConfigError(
+                f"[atpg] {wall_keys[0]} doesn't apply with sat_conflict_schedule "
+                "(each tier is a conflict cap under sat_ceiling_seconds): "
+                "set one or the other"
+            )
+        return explicit.strip()
+    if wall_keys:
+        return ""
+    return current
+
+
+@dataclass(frozen=True)
+class SatTier:
+    """One SAT escalation tier: the CaDiCaL conflict cap and the wall-clock limit
+    (seconds) every solve at this tier runs under."""
+
+    conflicts: int
+    seconds: int
+
+
+def sat_tiers(atpg: AtpgConfig) -> list[SatTier]:
+    """The escalation tiers a progressive ATPG loop solves each fault at.
+
+    With ``sat_conflict_schedule`` (the default) the tiers are its conflict caps,
+    each under the ``sat_ceiling_seconds`` wall-clock backstop: reproducible under
+    any load as long as the backstop never fires. Empty, the wall-clock tiers: the
+    fixed ``sat_conflict_limit`` beside each ``sat_timeout_schedule`` entry.
+    """
+    caps = parse_conflict_schedule(atpg.sat_conflict_schedule)
+    if caps:
+        return [SatTier(conflicts=c, seconds=atpg.sat_ceiling_seconds) for c in caps]
+    return [
+        SatTier(conflicts=atpg.sat_conflict_limit, seconds=s)
+        for s in parse_timeout_schedule(
+            atpg.sat_timeout_schedule, atpg.sat_timeout_seconds
+        )
+    ]
+
+
 def interleave_easy_hard(sorted_items: list, workers: int, easy_reserve: int) -> list:
     """Reorder a sorted fault list for mixed easy/hard parallel submission.
 
@@ -158,11 +257,19 @@ def _optional_int(parser: ConfigParser, section: str, key: str) -> int | None:
     return int(value) if value else None
 
 
-def _channel_port(parser: ConfigParser, section: str, default: str) -> str:
-    name = parser.get(section, "channel_port", fallback=default).strip()
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-        raise ConfigError(f"[{section}] channel_port must be a port name: {name!r}")
+def _port_name(
+    parser: ConfigParser, section: str, key: str, default: str, *, bit: bool = False
+) -> str:
+    """A port's name; with `bit`, a bit of a bus ("name[i]") too."""
+    name = parser.get(section, key, fallback=default).strip()
+    index = r"(\[[0-9]+\])?" if bit else ""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*" + index, name):
+        raise ConfigError(f"[{section}] {key} must be a port name: {name!r}")
     return name
+
+
+def _channel_port(parser: ConfigParser, section: str, default: str) -> str:
+    return _port_name(parser, section, "channel_port", default)
 
 
 def _compression_config(parser: ConfigParser) -> "CompressionConfig":
@@ -174,6 +281,11 @@ def _compression_config(parser: ConfigParser) -> "CompressionConfig":
         channel_port=_channel_port(parser, "compression", "tdi"),
         ring_width=_optional_int(parser, "compression", "ring_width"),
         warmup=_optional_int(parser, "compression", "warmup"),
+        bypass=_bool(parser, "compression", "bypass", False),
+        # A bit of a bus where it is a shared pin ([scan] share_scan_in).
+        bypass_port=_port_name(
+            parser, "compression", "bypass_port", "comp_bypass", bit=True
+        ),
     )
     if cfg.enabled:
         if not 1 <= cfg.channels <= 64:
@@ -200,6 +312,7 @@ def _compaction_config(parser: ConfigParser) -> "CompactionConfig":
         enabled=_bool(parser, "compaction", "enabled", False),
         channels=_int(parser, "compaction", "channels", 8),
         channel_port=_channel_port(parser, "compaction", "tdo"),
+        bypass=_bool(parser, "compaction", "bypass", False),
     )
     if cfg.enabled and cfg.channels <= 0:
         raise ConfigError("[compaction] channels must be positive")
@@ -238,12 +351,12 @@ class SimulationConfig:
     # model set genuinely requires the power-pins variant, this drives VPWR=1 /
     # VGND=0 in the generated testbench and passes -DUSE_POWER_PINS to iverilog.
     verify_use_power_pins: bool = False
-    # Threads used to parallelize fault GRADING (the dominant ATPG cost). 1 keeps
-    # the original serial behaviour; 0 = auto (cpu_count - 2, min 1); N uses N
-    # threads. Each thread owns its SimState over the shared immutable graph; the
-    # detected-set merge and the single SQLite writer stay on the calling thread,
-    # so coverage is bit-identical for any value. See resolve_sim_threads().
-    sim_threads: int = 1
+    # Threads used to parallelize fault GRADING (the dominant ATPG cost). 0 = auto
+    # (cpu_count - 2, min 1; the default); 1 is serial; N uses N threads. Each
+    # thread owns its SimState over the shared immutable graph; the detected-set
+    # merge and the single SQLite writer stay on the calling thread, so coverage
+    # is bit-identical for any value. See resolve_sim_threads().
+    sim_threads: int = 0
 
     @property
     def graph_policy(self) -> str:
@@ -292,6 +405,17 @@ class AtpgConfig:
     # escalates a fault that times out, so easy faults clear fast and long
     # budgets are reserved for hard ones. Parsed by parse_timeout_schedule().
     sat_timeout_schedule: str = "2,10,60"
+    # Reproducible SAT abort limits (the default). A comma-separated list of
+    # CaDiCaL conflict caps replaces the wall-clock schedule above (and
+    # sat_conflict_limit): where a solve stops doesn't depend on machine load, so
+    # a run gives the same patterns every time. Empty selects the wall clock, as
+    # does setting sat_timeout_schedule or sat_conflict_limit in a config
+    # (resolve_conflict_schedule). Parsed by parse_conflict_schedule(); see
+    # sat_tiers().
+    sat_conflict_schedule: str = DEFAULT_SAT_CONFLICT_SCHEDULE
+    # With sat_conflict_schedule, the wall-clock backstop per solve, only against
+    # a pathological solve. A solve it stops depends on load again: the run warns.
+    sat_ceiling_seconds: int = 300
     compaction: str = "reverse"
     # When true, an accepted+verified SAT pattern is fault-simulated against ALL
     # remaining undetected faults this round (dropping fortuitous detections),
@@ -320,7 +444,7 @@ class AtpgConfig:
     # [simulation] sim_threads.
     workers: int = 1
     # Run OT structural reconvergence analysis before ATPG (requires opentest on PATH).
-    # Reconvergent-site faults are sorted last and skip the short timeout tier.
+    # Reconvergent-site faults are sorted last and skip the smallest SAT tier.
     # Ordering only: redundancy is still decided by SAT alone.
     # Falls back silently when opentest is unavailable.
     preflight: bool = True
@@ -351,6 +475,17 @@ class ScanConfig:
     scan_out: str = "scan_out"
     scan_enable: str = "scan_en"
     run_techmap: bool = True
+    # The test-mode input ff.py scan reads a falling-edge flop's clock through
+    # (faultflow.scan.stitch, test-mode clock inversion): 1 in every scan test, 0
+    # in function. Added only where such a flop is scanned; an input of the
+    # design's name is used as is.
+    test_mode_port: str = "scan_test_mode"
+    # Scan on functional pins (faultflow.scan.sharing): input pin bits loading the
+    # chains, output pin bits unloading them (chain 0 first), and an input pin bit as
+    # the scan enable, gated with test_mode_port.
+    share_scan_in: tuple[str, ...] = ()
+    share_scan_out: tuple[str, ...] = ()
+    share_scan_enable: str = ""
     # Flops left out of scan on purpose (instance-name globs) -- a JTAG TAP and its
     # IJTAG network, tested through TCK instead -- and inputs held at a constant in
     # every scan pattern (e.g. trst_n:0 keeping the TAP in reset).
@@ -370,6 +505,12 @@ class ScanConfig:
     # flops on purpose (autombist-generate / mbist-insert --scan-tap). They are
     # tested through TCK by ff.py jtag; scan ATPG grading them is the opt-in.
     scan_test_access: bool = False
+    # The engine the golden gate (faultflow.scan.verify) replays each candidate's
+    # full scan protocol on, fault-free: "bit_parallel" (the default) or "scalar"
+    # (the GoldenRefSim oracle, about 3x slower). Both give the same outputs and
+    # unloads (shown on 20,707 candidates over genericfir_small, boxcar and
+    # picorv32a, stuck-at/LOC/LOS, and the test suite), so results don't change.
+    golden_engine: str = "bit_parallel"
 
 
 @dataclass(frozen=True)
@@ -396,6 +537,10 @@ class CompressionConfig:
     channel_port: str = "tdi"
     ring_width: int | None = None
     warmup: int | None = None
+    # A bypass pin ``bypass_port`` (a new input of the composed chip): while 1, every
+    # chain loads from a plain input port of its own, the decompressor out of the way.
+    bypass: bool = False
+    bypass_port: str = "comp_bypass"
 
     @property
     def effective_ring_width(self) -> int:
@@ -425,15 +570,20 @@ class CompactionConfig:
     enabled: bool = False
     channels: int = 8
     channel_port: str = "tdo"
+    # Every chain's end is also a plain output port (the compactor out of the way),
+    # with ``[compression] bypass`` too.
+    bypass: bool = False
 
 
 @dataclass(frozen=True)
 class ClockSpec:
-    """A declared clock domain (Phase 6, `add_clock` / `[clocks]`).
+    """A declared scan clock (`add_clock` / `[clocks] ports`).
 
-    ``off_state`` is the clock's inactive level (0 for active-high/posedge,
-    1 for a negedge clock); the test protocol returns each clock to its
-    off-state between pulses.
+    ``off_state`` is the level the clock idles at between pulses (0: idles low,
+    pulses high; 1: idles high, pulses low). ``ff.py scan`` records it in the
+    scan manifest; the protocol, the STIL and the tester program apply it. A
+    design with more than one scan clock must declare each
+    (scan/clocks.py: resolve_declared_clocks).
     """
 
     port: str
@@ -773,6 +923,12 @@ def _parse_holds(parser: ConfigParser, section: str) -> tuple[tuple[str, int], .
     return tuple(hold)
 
 
+def _names(parser: ConfigParser, section: str, key: str) -> tuple[str, ...]:
+    """A comma-separated list of names."""
+    text = parser.get(section, key, fallback="")
+    return tuple(name.strip() for name in text.split(",") if name.strip())
+
+
 def _parse_scan(parser: ConfigParser) -> ScanConfig:
     nonscan_cells = tuple(
         glob.strip()
@@ -783,6 +939,12 @@ def _parse_scan(parser: ConfigParser) -> ScanConfig:
     if shift_controls not in {"fail", "warn"}:
         raise ConfigError(
             f"[scan] shift_controls must be fail or warn, got '{shift_controls}'"
+        )
+    golden_engine = parser.get("scan", "golden_engine", fallback="bit_parallel").strip()
+    if golden_engine not in {"bit_parallel", "scalar"}:
+        raise ConfigError(
+            "[scan] golden_engine must be bit_parallel or scalar, "
+            f"got '{golden_engine}'"
         )
     test_setup = _optional_path(parser, "scan", "test_setup")
     if test_setup is not None:
@@ -800,12 +962,20 @@ def _parse_scan(parser: ConfigParser) -> ScanConfig:
         scan_out=parser.get("scan", "scan_out", fallback="scan_out"),
         scan_enable=parser.get("scan", "scan_enable", fallback="scan_en"),
         run_techmap=_bool(parser, "scan", "run_techmap", True),
+        test_mode_port=(
+            parser.get("scan", "test_mode_port", fallback="").strip()
+            or "scan_test_mode"
+        ),
+        share_scan_in=_names(parser, "scan", "share_scan_in"),
+        share_scan_out=_names(parser, "scan", "share_scan_out"),
+        share_scan_enable=parser.get("scan", "share_scan_enable", fallback="").strip(),
         nonscan_cells=nonscan_cells,
         hold=_parse_holds(parser, "scan"),
         shift_controls=shift_controls,
         wrapper_chains=_optional_int(parser, "scan", "wrapper_chains"),
         test_setup=test_setup,
         scan_test_access=_bool(parser, "scan", "scan_test_access", False),
+        golden_engine=golden_engine,
     )
 
 
@@ -1124,7 +1294,7 @@ def load_config(path: str | Path, top: str) -> FaultflowConfig:
         raise ConfigError("fault_model.possible_credit must be a percent, 0 to 100")
 
     try:
-        sim_threads = parser.getint("simulation", "sim_threads", fallback=1)
+        sim_threads = parser.getint("simulation", "sim_threads", fallback=0)
     except ValueError:
         raise ConfigError("sim_threads must be an integer")
     if sim_threads < 0:
@@ -1149,6 +1319,21 @@ def load_config(path: str | Path, top: str) -> FaultflowConfig:
     parse_timeout_schedule(
         atpg_sat_timeout_schedule, _int(parser, "atpg", "sat_timeout_seconds", 10)
     )
+    atpg_sat_conflict_schedule = resolve_conflict_schedule(
+        DEFAULT_SAT_CONFLICT_SCHEDULE,
+        (
+            parser.get("atpg", "sat_conflict_schedule")
+            if parser.has_option("atpg", "sat_conflict_schedule")
+            else None
+        ),
+        [key for key in WALL_CLOCK_SAT_KEYS if parser.has_option("atpg", key)],
+    )
+    atpg_sat_ceiling_seconds = _int(parser, "atpg", "sat_ceiling_seconds", 300)
+    if atpg_sat_ceiling_seconds < 1:
+        raise ConfigError(
+            "[atpg] sat_ceiling_seconds must be >= 1, "
+            f"got {atpg_sat_ceiling_seconds}"
+        )
 
     # Fault model: `model` is canonical; `type` is a back-compat alias (older
     # configs carried `type = stuck_at`). Prefer `model` when both are present.
@@ -1227,6 +1412,8 @@ def load_config(path: str | Path, top: str) -> FaultflowConfig:
             max_rounds=_int(parser, "atpg", "max_rounds", 20),
             sat_timeout_seconds=_int(parser, "atpg", "sat_timeout_seconds", 10),
             sat_timeout_schedule=atpg_sat_timeout_schedule,
+            sat_conflict_schedule=atpg_sat_conflict_schedule,
+            sat_ceiling_seconds=atpg_sat_ceiling_seconds,
             compaction=atpg_compaction,
             fault_drop_sat=_bool(parser, "atpg", "fault_drop_sat", True),
             cone_restrict=_bool(parser, "atpg", "cone_restrict", True),

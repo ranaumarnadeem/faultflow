@@ -80,9 +80,18 @@ def manifest_from_result(
         # (faultflow.scan.clock_gates.clock_path).
         "clock_ports": list(result.clock_ports),
         "clock_paths": dict(result.clock_paths),
+        # The test-mode input falling-edge flops' clocks are turned by
+        # (stitch._TestModeClocks): held at 1 in every scan test.
+        **(
+            {"test_mode_port": result.test_mode_port}
+            if result.test_mode_port is not None
+            else {}
+        ),
         "scan_inputs": result.scan_inputs,
         "scan_outputs": result.scan_outputs,
         "scan_enable": result.scan_enable,
+        # Scan on functional pins (faultflow.scan.sharing).
+        **({"shared": dict(result.shared)} if result.shared else {}),
         "max_chain_length": max((chain.length for chain in result.chains), default=0),
         "min_chain_length": min((chain.length for chain in result.chains), default=0),
         "chains": [

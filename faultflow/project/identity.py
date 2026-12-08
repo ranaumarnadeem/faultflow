@@ -33,8 +33,22 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 SOC = "soc"
+# The prefix of a compressed block's shell cells' names in the block (faultflow.
+# project.composed_block.SHELL_PREFIX): a fault on one is the shell's, neither the
+# block's nor the glue's.
+SHELL_PREFIX = "dft__"
 
 Identity = tuple[str, str]  # (scope: a block's name, or SOC; its site key)
+
+
+def shell_scope(block: str) -> str:
+    """The scope of a compressed block's shell faults: neither the block's own test
+    nor the glue's."""
+    return f"{block}/dft"
+
+
+def is_shell_scope(scope: str) -> bool:
+    return scope.endswith("/dft")
 
 
 class IdentityError(RuntimeError):
@@ -52,6 +66,13 @@ class BlockSites:
     rows: tuple[Mapping[str, Any], ...]
     inputs: frozenset[int]
     remap: Mapping[int, int | str]
+    # Input port nets the composed block has no port for: a compressed block's chains'
+    # scan inputs, which its decompressor drives. Their stems are the shell's, not a
+    # site of the SoC's graybox (faultflow.project.composed_block).
+    shell: frozenset[int] = frozenset()
+    # The nets of the composed block's shell cells: none of the scanned block's, so
+    # the SoC's fault on one is the SoC's own (the glue's).
+    shell_nets: frozenset[int] = frozenset()
 
 
 def stem_key(net: int) -> str:
@@ -67,11 +88,13 @@ def soc_identities(
     blocks: Mapping[str, BlockSites],
     *,
     stubs: Iterable[str] = (),
+    const_scope: str = "",
 ) -> dict[str, list[Identity]]:
     """SoC fault site key -> its identities. `soc_rows`: the C++ core's
     list_site_keys of the SoC netlist the faults were graded on; `blocks`: by
     instance; `stubs`: the cells standing for cores, whose branches have no
-    identity."""
+    identity; `const_scope`: the scope of the constants' stems, when only a
+    compressed block's shell ties anything to one (:func:`shell_scope`)."""
     rows = [dict(row) for row in soc_rows]
     stub_names = set(stubs)
     inverse: dict[str, dict[int, list[int]]] = {}
@@ -79,7 +102,7 @@ def soc_identities(
     for instance, block in blocks.items():
         nets: dict[int, list[int]] = {}
         for block_net, soc_net in block.remap.items():
-            if isinstance(soc_net, int):
+            if isinstance(soc_net, int) and block_net not in block.shell_nets:
                 nets.setdefault(soc_net, []).append(block_net)
         inverse[instance] = nets
         branches[instance] = {
@@ -95,6 +118,13 @@ def soc_identities(
                 return instance, cell[len(prefix) :]
         return None
 
+    # The shell nets of the composed blocks, in the SoC's numbers.
+    shell_of: dict[int, str] = {}
+    for block in blocks.values():
+        for shell_net in block.shell_nets:
+            image = block.remap.get(shell_net)
+            if isinstance(image, int):
+                shell_of[image] = block.name
     result: dict[str, list[Identity]] = {}
     for row in rows:
         key = str(row["site_key"])
@@ -106,6 +136,8 @@ def soc_identities(
                 result[key] = []
             elif owner is None:
                 result[key] = [(SOC, key)]
+            elif owner[1].startswith(SHELL_PREFIX):
+                result[key] = [(shell_scope(blocks[owner[0]].name), key)]
             else:
                 instance, cell = owner
                 pin = str(row["input_pin"])
@@ -134,7 +166,11 @@ def soc_identities(
             readers = []
         # Driven from outside every block (a glue cell, a SoC input), a net with
         # one reader in a block is that block's input pin alone.
-        result[key] = (drivers + readers) or [(SOC, key)]
+        result[key] = (drivers + readers) or (
+            [(shell_scope(shell_of[net]), key)]
+            if net in shell_of
+            else [(const_scope, key)] if net < 0 and const_scope else [(SOC, key)]
+        )
     return result
 
 
@@ -156,7 +192,7 @@ def merged_inputs(
     merged: set[Identity] = set()
     lost: list[str] = []
     for block in blocks.values():
-        for b in sorted(block.inputs):
+        for b in sorted(block.inputs - block.shell):
             soc_net = block.remap.get(b)
             identity = (block.name, stem_key(b))
             if not isinstance(soc_net, int) or identity in found:

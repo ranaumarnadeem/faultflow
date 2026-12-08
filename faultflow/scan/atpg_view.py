@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
 
@@ -9,14 +10,21 @@ from faultflow.coverage.site_key import (
     canonical_site_key,
     stem_site_key,
 )
+from faultflow.scan.capture_sets import (
+    CAPTURE_SELECT_PREFIX,
+    CAPTURE_SETS_ATTR,
+    select_ports,
+)
 from faultflow.scan.errors import ScanError
 from faultflow.scan.manifest import (
     clock_cell_outputs,
     clock_path_cells,
     clock_path_nets,
     manifest_clock_net_ids,
+    manifest_clock_off_states,
     manifest_clock_ports,
 )
+from faultflow.scan.sharing import pin_location
 from faultflow.scan.stitch import (
     CONST_NETS,
     SCAN_CELL_TYPES,
@@ -536,24 +544,81 @@ def _gate_hold_mux(
     enable: int,
     next_id: int,
     index: "_BitIndex | None" = None,
+    tag: str = "ffgate",
 ) -> tuple[int, int]:
     """Model ``enable ? data_in : hold`` -- a gated flop's capture, ``enable`` its
-    clock gate's (the gate's output net, its enable in the view). Returns
-    (mux_out_net, next_id)."""
+    clock gate's (the gate's output net, its enable in the view); or, `tag`
+    "ffcs", a flop's capture in its capture set (faultflow.scan.capture_sets),
+    ``enable`` the set selected. Returns (mux_out_net, next_id)."""
     not_enable, d_on, q_on, out = next_id, next_id + 1, next_id + 2, next_id + 3
     _add_internal_buf_cell(
-        cells, f"$ffgateinv_{instance}", CAPTURE_INV_CELL, enable, not_enable, index
+        cells, f"${tag}inv_{instance}", CAPTURE_INV_CELL, enable, not_enable, index
     )
     _add_internal_gate2_cell(
-        cells, f"$ffgated_{instance}", CAPTURE_AND_CELL, data_in, enable, d_on, index
+        cells, f"${tag}d_{instance}", CAPTURE_AND_CELL, data_in, enable, d_on, index
     )
     _add_internal_gate2_cell(
-        cells, f"$ffgateq_{instance}", CAPTURE_AND_CELL, hold, not_enable, q_on, index
+        cells, f"${tag}q_{instance}", CAPTURE_AND_CELL, hold, not_enable, q_on, index
     )
     _add_internal_gate2_cell(
-        cells, f"$ffgateor_{instance}", CAPTURE_OR_CELL, d_on, q_on, out, index
+        cells, f"${tag}or_{instance}", CAPTURE_OR_CELL, d_on, q_on, out, index
     )
     return out, next_id + 4
+
+
+def _capture_selects(
+    module: dict[str, Any], count: int, next_id: int, index: "_BitIndex"
+) -> tuple[list[int], int]:
+    """The view's capture-set select inputs (faultflow.scan.capture_sets) and, per
+    set, the net that is 1 while it is the one selected: set k < count-1 when
+    __cs_sel_k is 1 and every earlier one 0, the last when all are 0. Returns
+    (selected net per set, next_id)."""
+    cells = module.setdefault("cells", {})
+    taken = [p for p in module.get("ports", {}) if p.startswith(CAPTURE_SELECT_PREFIX)]
+    if taken:
+        raise ScanError(f"the design's port {taken[0]} is a name the view takes")
+    selected: list[int] = []
+    none_before: int | None = None  # 1 while every select input so far is 0
+    for k, port in enumerate(select_ports(count)):
+        bit = next_id
+        next_id += 1
+        _add_port(module, port, "input", bit)
+        if none_before is None:
+            selected.append(bit)
+        else:
+            _add_internal_gate2_cell(
+                cells,
+                f"$cs_sel_{k}",
+                CAPTURE_AND_CELL,
+                none_before,
+                bit,
+                next_id,
+                index,
+            )
+            selected.append(next_id)
+            next_id += 1
+        _add_internal_buf_cell(
+            cells, f"$cs_inv_{k}", CAPTURE_INV_CELL, bit, next_id, index
+        )
+        not_bit = next_id
+        next_id += 1
+        if none_before is None:
+            none_before = not_bit
+        else:
+            _add_internal_gate2_cell(
+                cells,
+                f"$cs_none_{k}",
+                CAPTURE_AND_CELL,
+                none_before,
+                not_bit,
+                next_id,
+                index,
+            )
+            none_before = next_id
+            next_id += 1
+    assert none_before is not None
+    selected.append(none_before)
+    return selected, next_id
 
 
 def _mark_clock_gates(module: dict[str, Any], manifest: dict[str, Any]) -> None:
@@ -718,6 +783,10 @@ def _model_blackboxes_opaque(module: dict[str, Any], instances: Sequence[str]) -
     tie-off -- since the real netlist keeps its fault sites, which need a site
     in the view to be graded; and it marks the blackbox's inputs for
     make_blackbox_transparent to observe.
+
+    A blackbox with no connected pin -- a Yosys $scopeinfo cell a
+    pre-synthesized netlist keeps -- has nothing to tie or observe, nor a net
+    to fault: dropping it is exact, whatever its (empty) port_directions say.
     """
     cells = module.get("cells", {})
     input_bits: list[tuple[str, object]] = []
@@ -725,6 +794,8 @@ def _model_blackboxes_opaque(module: dict[str, Any], instances: Sequence[str]) -
         cell = cells.pop(inst, None)
         if not isinstance(cell, dict):
             raise ScanError(f"blackbox instance {inst!r} not found in the scan view")
+        if not any((cell.get("connections") or {}).values()):
+            continue
         dirs = cell.get("port_directions")
         if not isinstance(dirs, dict) or not dirs:
             raise ScanError(
@@ -816,6 +887,45 @@ def _model_nonscan(module: dict[str, Any], nonscan: NonscanSetup) -> None:
         cells[f"{HOLD_TIE_PREFIX}{port}"] = _tie(value, entry["bits"][0], {})
 
 
+def _tie_shared_enable(module: dict[str, Any], manifest: dict[str, Any]) -> None:
+    """With scan on functional pins (faultflow.scan.sharing) logic reads the scan
+    enable -- the shared pin's own logic, and the muxes on shared scan-out pins --
+    and it is 0 in every capture: the view ties it there as a held input, so ATPG
+    can't assign it. A bus bit's port splits into one port per bit, named as
+    patterns name them. What a compactor would drive the muxes of shared outputs
+    through is tied at 0 too: no capture reads it."""
+    shared = manifest.get("shared")
+    if not shared:
+        return
+    for record in shared.get("channel_outputs", []):
+        name = str(record["input"])
+        port = module["ports"].pop(name, None)
+        if port is not None:
+            module.setdefault("cells", {})[f"{HOLD_TIE_PREFIX}{name}"] = _tie(
+                0, port["bits"][0], {}
+            )
+            module.get("netnames", {}).pop(name, None)
+    pin = str(manifest["scan_enable"])
+    found = pin_location(module, pin)
+    if found is None:
+        return  # read by nothing in the view
+    name, index = found
+    ports = module["ports"]
+    port = ports.pop(name)
+    bits = port["bits"]
+    cells = module.setdefault("cells", {})
+    cells[f"{HOLD_TIE_PREFIX}{pin}"] = _tie(0, bits[index], {})
+    if len(bits) == 1:
+        module.get("netnames", {}).pop(name, None)
+        return
+    for position, bit in enumerate(bits):
+        if position != index:
+            ports[f"{name}[{position}]"] = {
+                "direction": port["direction"],
+                "bits": [bit],
+            }
+
+
 def _clock_read_as_data(module: dict[str, Any], manifest: dict[str, Any]) -> bool:
     """Whether an output port or a cell off the clock paths reads a net on one. The
     view's own cells don't count: they read a gate's output as its enable."""
@@ -834,15 +944,19 @@ def _clock_read_as_data(module: dict[str, Any], manifest: dict[str, Any]) -> boo
 
 
 def _tie_clocks_read_as_data(module: dict[str, Any], manifest: dict[str, Any]) -> None:
-    """A scan clock is 0 whenever logic settles for a capture or an output is
-    strobed: it pulses after the strobe. Left an input of the view, ATPG would find
-    patterns with it at 1 that no scan test can apply, so when something reads one
-    as data its port goes and a tie drives its net, as a held input's does. The hold
-    twin frees that tie: a fault only a clock at 1 could test isn't redundant. A bus
-    with a clock bit stays as the patterns name its bits: one port each."""
+    """A scan clock is at its off level ([clocks] off; 0 unless declared) whenever
+    logic settles for a capture or an output is strobed: it pulses after the strobe.
+    Left an input of the view, ATPG would find patterns with it at the other level
+    that no scan test can apply, so when something reads one as data its port goes
+    and a tie to its off level drives its net, as a held input's does. The hold
+    twin frees that tie: a fault only the other level could test isn't redundant. A
+    bus with a clock bit stays as the patterns name its bits: one port each."""
     if not _clock_read_as_data(module, manifest):
         return
-    clocks = set(manifest_clock_net_ids(manifest))
+    off = dict(
+        zip(manifest_clock_net_ids(manifest), manifest_clock_off_states(manifest))
+    )
+    clocks = set(off)
     ports = module.get("ports", {})
     cells = module.get("cells", {})
     for name, port in list(ports.items()):
@@ -853,7 +967,7 @@ def _tie_clocks_read_as_data(module: dict[str, Any], manifest: dict[str, Any]) -
         for index, bit in enumerate(bits):
             bit_name = name if len(bits) == 1 else f"{name}[{index}]"
             if bit in clocks:
-                cells[f"{HOLD_TIE_PREFIX}{bit_name}"] = _tie(0, bit, {})
+                cells[f"{HOLD_TIE_PREFIX}{bit_name}"] = _tie(off[bit], bit, {})
             else:
                 ports[bit_name] = {"direction": "input", "bits": [bit]}
 
@@ -1026,12 +1140,20 @@ def build_scan_atpg_view(
     active_clock_net: int | None = None,
     blackbox_instances: Sequence[str] = (),
     nonscan: NonscanSetup | None = None,
+    capture_sets: Sequence[Sequence[str]] = (),
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Return (reduced Yosys JSON, pseudo_port_map keyed by FF instance).
 
     When active_clock_net is given, only FFs clocked by that net get a PPO
     observe buffer (per-domain transition view).  All FFs still get a PPI so
     inactive-domain FF state can be controlled as held inputs.
+
+    `capture_sets` (faultflow.scan.capture_sets), when more than one: the view
+    gets the sets' select inputs, and each flop captures only while its set is
+    selected -- its PPO `selected ? D : PPI`, inside its async control (a flop
+    whose clock doesn't pulse is still forced by its clear or preset). Each
+    flop's entry records its set (`capture_set`), the view the sets
+    (CAPTURE_SETS_ATTR). One set, or none, leaves the view as it was.
 
     `blackbox_instances` are modeled opaque (`_model_blackboxes_opaque`), so
     the returned view contains none of them: load it with no blackbox list.
@@ -1073,6 +1195,21 @@ def build_scan_atpg_view(
     source_index = _BitIndex(source_module)
     source_cells = source_module.get("cells", {})
     constant_readers = _constant_readers(source_module)
+
+    # Each scan clock's capture set, and the net selecting each set.
+    set_of_clock_net: dict[int, int] = {}
+    selected_net: list[int] = []
+    if len(capture_sets) > 1:
+        ports = manifest_clock_ports(manifest, module=source_module)
+        net_of_port = dict(zip(ports, manifest_clock_net_ids(manifest)))
+        for k, members in enumerate(capture_sets):
+            for port in members:
+                if port not in net_of_port:
+                    raise ScanError(f"capture set {k}: {port} is not a scan clock")
+                set_of_clock_net[int(net_of_port[port])] = k
+        selected_net, next_id = _capture_selects(
+            module, len(capture_sets), next_id, bit_index
+        )
 
     for record in records:
         instance = str(record["instance"])
@@ -1178,6 +1315,21 @@ def build_scan_atpg_view(
                     next_id=next_id,
                     index=bit_index,
                 )
+            # Its clock pulses only while its capture set is selected; else it
+            # holds what the load left in it.
+            if selected_net:
+                if record_clock_net not in set_of_clock_net:
+                    raise ScanError(f"{instance}: its clock is in no capture set")
+                observe_input, next_id = _gate_hold_mux(
+                    cells,
+                    instance=instance,
+                    data_in=observe_input,
+                    hold=ppi_bit,
+                    enable=selected_net[set_of_clock_net[record_clock_net]],
+                    next_id=next_id,
+                    index=bit_index,
+                    tag="ffcs",
+                )
             # Model the async control on the capture path too, so the PPO (the
             # unloaded captured value) reflects `control_active ? value : D`.
             # Reuses the FF's one control branch net, so a control-line fault
@@ -1242,6 +1394,14 @@ def build_scan_atpg_view(
             "clock_net": record_clock_net,
             "boundary": boundary,
         }
+        if selected_net:
+            pseudo_port_map[instance]["capture_set"] = set_of_clock_net[
+                record_clock_net
+            ]
+            # The net selecting its set: a launch shift (LOS) shifts it only then.
+            pseudo_port_map[instance]["capture_select_net_id"] = selected_net[
+                set_of_clock_net[record_clock_net]
+            ]
 
     _mark_clock_gates(module, manifest)
     _read_clock_cells(module, manifest)
@@ -1249,12 +1409,15 @@ def build_scan_atpg_view(
     _model_blackboxes_opaque(module, blackbox_instances)
     if nonscan is not None:
         _model_nonscan(module, nonscan)
+    _tie_shared_enable(module, manifest)
     _tie_clocks_read_as_data(module, manifest)
     _branch_flop_outputs(module, pseudo_port_map)
 
     attrs = module.setdefault("attributes", {})
     if isinstance(attrs, dict):
         attrs["faultflow_atpg_view_schema_ver"] = ATPG_VIEW_SCHEMA_VER
+        if selected_net:
+            attrs[CAPTURE_SETS_ATTR] = json.dumps([list(s) for s in capture_sets])
 
     return view, pseudo_port_map
 

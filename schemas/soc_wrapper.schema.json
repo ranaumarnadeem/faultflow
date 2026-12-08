@@ -29,6 +29,7 @@
         "extest": {"$ref": "#/$defs/held"}
       }
     },
+    "access": {"$ref": "#/$defs/access"},
     "cells": {
       "type": "array",
       "minItems": 1,
@@ -38,7 +39,7 @@
   "if": {"properties": {"control": {"const": "wsp"}}},
   "then": {
     "required": ["wsp"],
-    "not": {"required": ["holds"]},
+    "not": {"anyOf": [{"required": ["holds"]}, {"required": ["access"]}]},
     "properties": {"blocks": {"items": {"$ref": "#/$defs/wsp_block"}}}
   },
   "else": {
@@ -71,6 +72,47 @@
     "held": {
       "type": "object",
       "additionalProperties": {"enum": [0, 1]}
+    },
+    "access": {
+      "description": "The SoC inputs a TAP drives instead (soc.test_access): each control's nets and value per mode, the setup program that loads them in each mode, and the TAP's ICL and BSDL.",
+      "type": "object",
+      "required": ["reset", "controls", "setups", "icl", "bsdl"],
+      "additionalProperties": false,
+      "properties": {
+        "reset": {
+          "type": "object",
+          "required": ["port", "active_low"],
+          "additionalProperties": false,
+          "properties": {
+            "port": {"type": "string", "minLength": 1},
+            "active_low": {"type": "boolean"}
+          }
+        },
+        "controls": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "object",
+            "required": ["nets", "values"],
+            "additionalProperties": false,
+            "properties": {
+              "nets": {"type": "array", "minItems": 1, "items": {"type": "integer"}},
+              "values": {"$ref": "#/$defs/held"}
+            }
+          }
+        },
+        "setups": {
+          "type": "object",
+          "required": ["functional", "intest", "extest"],
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "object"}
+          }
+        },
+        "icl": {"type": "string"},
+        "bsdl": {"type": "string"}
+      }
     },
     "wsp_block": {
       "type": "object",

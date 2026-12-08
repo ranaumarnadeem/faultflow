@@ -11,7 +11,7 @@ from typing import Any, Mapping, Sequence
 
 from dataclasses import asdict
 
-from faultflow.scan.setup import SetupCycle
+from faultflow.scan.setup import SetupCycle, setup_from_list
 from faultflow.wrap.block import CLOCK_ATTR, CONTROL_ATTR, EXTEST_ATTR, INTEST_ATTR
 from faultflow.pdk.roles import cell_pin
 from faultflow.wrap.cell import (
@@ -159,6 +159,19 @@ def wrapper_record(
     return record
 
 
+def wrapper_clock(manifest: Mapping[str, Any]) -> str | None:
+    """WRCK, the clock port FaultFlow's IEEE 1500 wrapper adds with its WSP, of a
+    scan manifest's wrapper -- a block's (wrapper_record) or a SoC's
+    (faultflow.project.soc_wrapper) -- or None: no wrapper, or one set by mode
+    pins, which runs on a clock of the core's ([wrap] clock)."""
+    wrapper = manifest.get("wrapper")
+    if not isinstance(wrapper, Mapping) or wrapper.get("control") != "wsp":
+        return None
+    if "blocks" in wrapper:
+        return str(wrapper["wsp"]["wrck"])
+    return str(wrapper["clock"]["port"])
+
+
 def mode_holds(manifest: Mapping[str, Any], mode: str) -> dict[str, int]:
     """The inputs a scan test in ``mode`` holds for the wrapper, and their values:
     its mode pins -- or, with a WSP, the WSP's inputs, the same in every mode
@@ -185,10 +198,19 @@ def mode_holds(manifest: Mapping[str, Any], mode: str) -> dict[str, int]:
 
 def mode_setup(manifest: Mapping[str, Any], mode: str) -> tuple[SetupCycle, ...]:
     """The test setup program a scan test in ``mode`` starts with for the
-    wrapper: a WSP's, loading the mode's instruction (faultflow.wrap.wsp_setup);
-    none for mode pins, or without a wrapper."""
+    wrapper: a WSP's, loading the mode's instruction (faultflow.wrap.wsp_setup),
+    or a SoC's TAP's, loading the mode's values into the TDRs behind its mode pins
+    (``access``, faultflow.project.tap_access); none for mode pins, or without a
+    wrapper."""
     wrapper = manifest.get("wrapper")
-    if not isinstance(wrapper, dict) or wrapper.get("control") != "wsp":
+    if not isinstance(wrapper, dict):
+        return ()
+    access = wrapper.get("access")
+    if isinstance(access, dict):
+        if mode not in MODES:
+            raise WrapError(f"no wrapper mode {mode!r}")
+        return setup_from_list(access["setups"][mode], f"the TAP's {mode} program")
+    if wrapper.get("control") != "wsp":
         return ()
     if mode not in MODES:
         raise WrapError(f"no wrapper mode {mode!r}")

@@ -61,6 +61,50 @@ def test_a_bad_v2_project_is_refused(
         load_soc_project(_write(tmp_path, {**_project(), **change}))
 
 
+_ACCESS: dict[str, Any] = {
+    "controls": ["t_intest", "t_extest"],
+    "reset": {"port": "rst_n", "active": "low"},
+    "jtag": {"tck_max_mhz": 10},
+}
+
+
+def _with_access(access: dict[str, Any]) -> dict[str, Any]:
+    data = _project()
+    data["soc"]["test_access"] = access
+    return data
+
+
+def test_the_soc_may_put_its_static_inputs_behind_a_tap(tmp_path: Path) -> None:
+    project = load_soc_project(_write(tmp_path, _with_access(_ACCESS)))
+    access = project.soc.test_access
+    assert access is not None
+    assert access.controls == ("t_intest", "t_extest")
+    assert (access.reset.port, access.reset.active_low) == ("rst_n", True)
+    assert access.jtag.tck_max_mhz == 10.0
+    assert load_soc_project(_write(tmp_path, _project())).soc.test_access is None
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"controls": []}, "controls"),
+        ({"controls": ["a", "a"]}, "controls"),
+        ({"controls": "t_intest"}, "controls"),
+        ({"controls": ["rst_n"]}, "reset"),
+        ({"reset": None}, "reset"),
+        ({"reset": {"port": "rst_n"}}, "reset.active"),
+        ({"jtag": None}, "jtag"),
+        ({"jtag": {}}, "tck_max_mhz"),
+        ({"extra": 1}, "extra"),
+    ],
+)
+def test_a_bad_test_access_is_refused(
+    tmp_path: Path, change: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ProjectError, match=message):
+        load_soc_project(_write(tmp_path, _with_access({**_ACCESS, **change})))
+
+
 def test_a_block_needs_its_soc_instance_once(tmp_path: Path) -> None:
     data = _project()
     del data["blocks"][0]["soc_instance"]

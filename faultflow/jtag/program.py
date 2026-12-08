@@ -1,5 +1,7 @@
 """TCK programs for ``ff.py jtag``: the TMS/TDI/TRST_N to drive each TCK period and the
-TDO each shift should show, in warptap's ``warptap-tck-program`` v1 format.
+TDO each shift should show, in warptap's ``warptap-tck-program`` v1 format -- and v2,
+which a boundary-scan register's program uses: also the chip pins to drive and the
+output pins to check.
 
 A program comes from warptap's ``build_integrity_program`` (the network rebuilt from an
 autoMBIST manifest, or any warptap network) or from a file in the same format, so a
@@ -10,6 +12,7 @@ faultflow only reads the format; it never needs warptap to grade.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -17,6 +20,7 @@ from typing import Any, Mapping
 
 PROGRAM_FORMAT = "warptap-tck-program"
 PROGRAM_VERSION = 1
+PINS_VERSION = 2  # version 1 plus the chip pins to drive and to check
 _COLUMNS = ("tms", "tdi", "trst_n", "shift", "tdo", "care")
 
 
@@ -33,6 +37,24 @@ class TapParams:
     has_idcode: bool
     idcode_value: int
     ijtag_access_opcode: int | None = None
+    has_boundary: bool = False  # a boundary register (EXTEST, SAMPLE/PRELOAD)
+
+
+@dataclass(frozen=True)
+class PinColumn:
+    """A chip pin of a v2 program: ``value`` per TCK period, driven (an input) or
+    what the pin reads before its rising edge where ``care`` is 1 (an output).
+    ``bit`` is the HDL bit number of a vector port, None for a 1-bit port."""
+
+    port: str
+    bit: int | None
+    direction: str  # "input" | "output"
+    value: str
+    care: str = ""  # outputs only
+
+    @property
+    def name(self) -> str:
+        return self.port if self.bit is None else f"{self.port}[{self.bit}]"
 
 
 @dataclass(frozen=True)
@@ -50,6 +72,7 @@ class TckProgram:
     shift: str
     tdo: str
     care: str
+    pins: tuple[PinColumn, ...] = ()
 
     def __len__(self) -> int:
         return len(self.tms)
@@ -73,9 +96,11 @@ class TckProgram:
         }
         if self.tap.ijtag_access_opcode is not None:
             tap["ijtag_access_opcode"] = self.tap.ijtag_access_opcode
-        return {
+        if self.tap.has_boundary:
+            tap["has_boundary"] = True
+        data: dict[str, Any] = {
             "format": PROGRAM_FORMAT,
-            "version": PROGRAM_VERSION,
+            "version": PINS_VERSION if self.pins else PROGRAM_VERSION,
             "tap": tap,
             "tests": [
                 {"name": name, "start": start, "stop": stop}
@@ -83,6 +108,18 @@ class TckProgram:
             ],
             **{column: getattr(self, column) for column in _COLUMNS},
         }
+        if self.pins:
+            data["pins"] = [
+                {
+                    "port": pin.port,
+                    "bit": pin.bit,
+                    "direction": pin.direction,
+                    "value": pin.value,
+                    **({"care": pin.care} if pin.direction == "output" else {}),
+                }
+                for pin in self.pins
+            ]
+        return data
 
     def digest(self) -> str:
         text = json.dumps(self.to_json(), sort_keys=True, separators=(",", ":"))
@@ -90,13 +127,14 @@ class TckProgram:
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> TckProgram:
-        if (
-            data.get("format") != PROGRAM_FORMAT
-            or data.get("version") != PROGRAM_VERSION
+        version = data.get("version")
+        if data.get("format") != PROGRAM_FORMAT or version not in (
+            PROGRAM_VERSION,
+            PINS_VERSION,
         ):
             raise JtagProgramError(
-                f"not a {PROGRAM_FORMAT} v{PROGRAM_VERSION} program "
-                f"(format={data.get('format')!r}, version={data.get('version')!r})"
+                f"not a {PROGRAM_FORMAT} v{PROGRAM_VERSION} or v{PINS_VERSION} program "
+                f"(format={data.get('format')!r}, version={version!r})"
             )
         try:
             columns = {c: str(data[c]) for c in _COLUMNS}
@@ -107,9 +145,20 @@ class TckProgram:
                 has_idcode=bool(tap["has_idcode"]),
                 idcode_value=int(tap["idcode_value"]),
                 ijtag_access_opcode=None if access is None else int(access),
+                has_boundary=bool(tap.get("has_boundary", False)),
             )
             tests = tuple(
                 (str(t["name"]), int(t["start"]), int(t["stop"])) for t in data["tests"]
+            )
+            pins = tuple(
+                PinColumn(
+                    port=str(p["port"]),
+                    bit=None if p["bit"] is None else int(p["bit"]),
+                    direction=str(p["direction"]),
+                    value=str(p["value"]),
+                    care=str(p.get("care", "")),
+                )
+                for p in (data["pins"] if version == PINS_VERSION else ())
             )
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise JtagProgramError(f"malformed TCK program: {exc}") from exc
@@ -134,7 +183,17 @@ class TckProgram:
             c == "1" and s == "0" for c, s in zip(columns["care"], columns["shift"])
         ):
             raise JtagProgramError("TCK program marks a non-shift cycle as care")
-        return cls(tap=params, tests=tests, **columns)
+        names: set[str] = set()
+        for pin in pins:
+            strings = [pin.value] + ([pin.care] if pin.direction == "output" else [])
+            if (
+                pin.direction not in ("input", "output")
+                or pin.name in names
+                or any(len(s) != count or set(s) - {"0", "1"} for s in strings)
+            ):
+                raise JtagProgramError(f"TCK program has a malformed pin {pin.name!r}")
+            names.add(pin.name)
+        return cls(tap=params, tests=tests, pins=pins, **columns)
 
 
 def load_program(path: str | Path) -> TckProgram:
@@ -157,10 +216,15 @@ def program_from_warptap(
     margin: int,
     exhaustive_opcodes: bool,
     ijtag_access_opcode: int | None = None,
+    boundary: Any = None,
+    reset_pins: dict[str, int] | None = None,
 ) -> TckProgram:
     """warptap's integrity program for a network it describes (needs warptap
     importable, with ``warptap.tap_integrity``), reached through IJTAG_ACCESS at
-    ``ijtag_access_opcode``, or EXTEST if None."""
+    ``ijtag_access_opcode``, or EXTEST if None. ``boundary``: the two-state plan of a
+    boundary register on the TAP (a version 2 program; without a network,
+    ``ijtag_access_opcode`` None). ``reset_pins``: the register's pins that reset the
+    chip, each with the level that does."""
     try:
         from warptap.tap_integrity import (  # type: ignore[import-not-found]
             TapConfig,
@@ -177,14 +241,33 @@ def program_from_warptap(
         "has_idcode": has_idcode,
         "idcode_value": idcode_value,
     }
-    if ijtag_access_opcode is not None:
-        if "ijtag_access_opcode" not in {f.name for f in fields(TapConfig)}:
-            raise JtagProgramError(
-                "the installed warptap can't build a program for a network behind "
-                "IJTAG_ACCESS (it predates ijtag_access_opcode); update it, or pass a "
-                "program file"
-            )
+    known = {f.name for f in fields(TapConfig)}
+    # Always given where warptap takes it: its default is IJTAG_ACCESS from 0.0.7,
+    # and a network behind EXTEST needs None.
+    if "ijtag_access_opcode" in known:
         params["ijtag_access_opcode"] = ijtag_access_opcode
+    elif ijtag_access_opcode is not None:
+        raise JtagProgramError(
+            "the installed warptap can't build a program for a network behind "
+            "IJTAG_ACCESS (it predates ijtag_access_opcode); update it, or pass a "
+            "program file"
+        )
+    options: dict[str, Any] = {}
+    if boundary is not None:
+        if "has_boundary" not in known:
+            raise JtagProgramError(
+                "the installed warptap can't build a program for a boundary-scan "
+                "register; update it, or pass a program file"
+            )
+        params["has_boundary"] = True
+        options["boundary"] = boundary
+    if reset_pins:
+        if "reset_pins" not in inspect.signature(build_integrity_program).parameters:
+            raise JtagProgramError(
+                "the installed warptap can't drive a boundary register's reset pin; "
+                "update it, or pass a program file"
+            )
+        options["reset_pins"] = dict(reset_pins)
     try:
         program = build_integrity_program(
             graph,
@@ -192,6 +275,7 @@ def program_from_warptap(
             tap=TapConfig(**params),
             margin=margin,
             exhaustive_opcodes=exhaustive_opcodes,
+            **options,
         )
     except TapIntegrityError as exc:
         raise JtagProgramError(f"warptap can't build the program: {exc}") from exc

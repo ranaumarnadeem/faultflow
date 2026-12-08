@@ -1,6 +1,7 @@
 """``ff.py jtag --verify``: replay the TCK program on the techmapped gate-level netlist
 in Icarus Verilog -- four-state, with the PDK's cell models -- and require TDO to be the
-golden value, never X or Z, at every shift.
+golden value, never X or Z, at every shift, and every output pin a version 2 program
+checks to read what it expects.
 
 An independent check of both the X-isolation proof and the two-valued golden run: every
 flop starts at X here, and each blackboxed cell is a port-only stub whose outputs float.
@@ -32,6 +33,19 @@ def _escaped(name: str) -> str:
 
 def _bit_ref(port: str, index: int, width: int, offset: int) -> str:
     return _escaped(port) if width == 1 else f"{_escaped(port)}[{index + offset}]"
+
+
+def _port_ref(module: Mapping[str, Any], bit: str) -> str:
+    """The Verilog reference of port bit ``bit`` ("name" or "name[i]", i its position
+    in the port)."""
+    ports = module.get("ports", {})
+    if bit in ports:
+        return _escaped(bit)
+    name, index = bit[:-1].rsplit("[", 1)
+    port = ports[name]
+    return _bit_ref(
+        name, int(index), len(port["bits"]), int(port.get("offset", 0) or 0)
+    )
 
 
 def _stubs(module: Mapping[str, Any], blackbox: set[str]) -> str:
@@ -99,12 +113,17 @@ def _testbench(
     decl_text = "\n".join(decls)
     conn_text = ",\n".join(conns)
     hold_text = "\n".join(holds)
-    # The driven inputs are single-bit ports (xcheck.analyze requires it).
-    driven = ", ".join(_escaped(name) for name in columns)
+    driven = ", ".join(_port_ref(module, name) for name in columns)
     last = len(columns)
     tck = _escaped(ports.tck)
-    # Each row: TMS, TDI, TRST_N (and a pulsed chip reset) for the period, then
-    # whether it's a shift (sampled).
+    pins = [bit for _, bit in setup.observe]
+    show = ""
+    if pins:
+        values = ", ".join(_port_ref(module, bit) for bit in pins)
+        formats = "%b" * len(pins)
+        show = f'\n            $display("PINS %0d {formats}", i, {values});'
+    # Each row: TMS, TDI, TRST_N, the program's input pins (and a pulsed chip reset)
+    # for the period, then whether it's a shift (sampled).
     return f"""`timescale 1ns/1ps
 module faultflow_jtag_tb;
 {decl_text}
@@ -122,7 +141,7 @@ module faultflow_jtag_tb;
             #1;
             {{{driven}}} = jtag_rows[i][{last}:1];
             #9;
-            if (jtag_rows[i][0]) $display("TDO %0d %b", i, {_escaped(ports.tdo)});
+            if (jtag_rows[i][0]) $display("TDO %0d %b", i, {_escaped(ports.tdo)});{show}
             {tck} = 1'b1;
             #10;
         end
@@ -244,3 +263,30 @@ def replay_on_gate_level(
                 f"gate-level TDO is {value} at TCK period {period} (test "
                 f"{program.test_of(period)}); the two-valued golden run says {expected}"
             )
+    _check_pins(run.stdout, program, setup)
+
+
+def _check_pins(stdout: str, program: TckProgram, setup: JtagSetup) -> None:
+    """Every output pin the program checks reads what it expects where it cares."""
+    if not setup.observe:
+        return
+    names = [name for name, _ in setup.observe]
+    rows = {
+        int(m.group(1)): m.group(2)
+        for m in re.finditer(r"^PINS (\d+) (\S+)$", stdout, flags=re.MULTILINE)
+    }
+    if len(rows) != len(program):
+        raise JtagVerifyError(
+            f"the gate-level replay sampled the pins in {len(rows)} of "
+            f"{len(program)} periods"
+        )
+    pins = {p.name: p for p in program.pins if p.direction == "output"}
+    for period, values in rows.items():
+        for name, value in zip(names, values):
+            pin = pins[name]
+            if pin.care[period] == "1" and value != pin.value[period]:
+                raise JtagVerifyError(
+                    f"gate-level pin {name} is {value} at TCK period {period} (test "
+                    f"{program.test_of(period)}); the program expects "
+                    f"{pin.value[period]}"
+                )

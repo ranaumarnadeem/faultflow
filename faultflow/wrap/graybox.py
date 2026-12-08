@@ -30,12 +30,18 @@ from typing import Any, Mapping
 
 from faultflow.config import FaultflowConfig
 from faultflow.control_trace import Netlist
+from faultflow.scan.nonscan import NONSCAN_REASON
 from faultflow.wrap.cell import ROLES
 from faultflow.wrap.errors import WrapError
+from faultflow.wrap.serial import plain_extest_manifest
 from faultflow.wrap.wsp import WSP_ATTR
 
 CORE = "__core__"
 CORE_TYPE = "$faultflow_core"
+# A compressed block's shell cells carry this attribute (faultflow.project.
+# composed_block), the head muxes EXTEST passes through the second value.
+DFT_ATTR = "faultflow_dft"
+EXTMUX = "extmux"
 
 
 def with_core(
@@ -79,6 +85,13 @@ def _cores(cells: Mapping[str, Any], wrapper: Mapping[str, Any]) -> dict[str, se
         str(name)
         for name, cell in cells.items()
         if WSP_ATTR in cell.get("attributes", {})
+    }
+    # The muxes a compressed block's EXTEST pin opens its wrapper chain heads
+    # through: on the wrapper chains' path, the SoC's.
+    kept |= {
+        str(name)
+        for name, cell in cells.items()
+        if cell.get("attributes", {}).get(DFT_ATTR) == EXTMUX
     }
     if "blocks" not in wrapper:
         return {CORE: set(cells) - kept}
@@ -178,20 +191,27 @@ def extest_graybox(
         for name, entry in module.get("netnames", {}).items()
         if set(_nets(entry.get("bits"))) <= used
     }
-    return Graybox(data, *_wrapper_manifest(manifest), tuple(sorted(cores)))
+    return Graybox(data, *_wrapper_manifest(manifest, kept), tuple(sorted(cores)))
 
 
 def chip_patterns(
-    patterns: list[dict[str, Any]], chains: Mapping[int, int], shift_length: int
+    patterns: list[dict[str, Any]],
+    chains: Mapping[int, int],
+    shift_length: int,
+    access: str = "",
 ) -> list[dict[str, Any]]:
     """Exported graybox patterns as the chip takes them: each chain's bits under
-    its number on the chip, and the wrapper chains' length to shift."""
+    its number on the chip, and the wrapper chains' length to shift. `access`: how
+    the chip takes them, when not through its own scan ports (the plain ports of a
+    compressed or compacted block, faultflow.wrap.serial.PLAIN)."""
     keyed = ("load_seqs", "expected_unload", "unload_mask", "launch_scan_in")
     chip: list[dict[str, Any]] = []
     for pattern in patterns:
         if pattern.get("load_care") is not None or pattern.get("channel_seqs"):
-            raise WrapError("a compressed pattern can't be one of EXTEST's")
+            raise WrapError("a compressed pattern can't be one of a block's EXTEST")
         converted = dict(pattern)
+        if access:
+            converted["access"] = access
         for key in keyed:
             if isinstance(pattern.get(key), dict):
                 converted[key] = {
@@ -203,14 +223,43 @@ def chip_patterns(
     return chip
 
 
+def is_soc_wrapper(wrapper: Any) -> bool:
+    """Whether a scan manifest's wrapper record is a SoC's (one per block)."""
+    return isinstance(wrapper, Mapping) and "blocks" in wrapper
+
+
 def _wrapper_manifest(
-    manifest: Mapping[str, Any],
+    manifest: Mapping[str, Any], kept: set[str]
 ) -> tuple[dict[str, Any], dict[int, int]]:
     """`manifest` with the wrapper chains alone, numbered from 0, and each one's
-    number on the chip. Of the flops scan left out, the WSP's stay."""
-    for key in ("compression", "compaction"):
-        if isinstance(manifest.get(key), dict) and manifest[key].get("enabled"):
-            raise WrapError(f"EXTEST of a block with scan {key} isn't supported")
+    number on the chip. Of the flops scan left out, the WSP's stay, and those left
+    out by policy that the graybox keeps (`kept`, outside every core: a SoC's TAP).
+
+    With scan compression or compaction the wrapper chains are graded as they are
+    without: loaded and read one by one, through the plain ports the decompressor's
+    heads and the compactor's tails give them (``plain_extest_manifest``), so the
+    graybox's manifest has neither. A wrapper a WSP controls reaches them by WS_EXTEST
+    (its serial path); a block whose chip has no plain port for a chain is refused."""
+    composed = [
+        key
+        for key in ("compression", "compaction")
+        if isinstance(manifest.get(key), dict) and manifest[key].get("enabled")
+    ]
+    wrapper = manifest.get("wrapper")
+    if composed and is_soc_wrapper(wrapper):
+        # A SoC's own decompressor and compactor serve its chains, all of them wrapper
+        # chains EXTEST loads: they stay, the chain numbers are the chip's.
+        if any(c.get("kind") != "wrapper" for c in manifest["chains"]):
+            raise WrapError(
+                "scan compression on a SoC needs every one of its chains to be a "
+                "wrapper chain: the glue's flops are on chains of their own"
+            )
+        composed = []
+    elif composed and not (
+        isinstance(wrapper, dict) and wrapper.get("control") == "wsp"
+    ):
+        plain_extest_manifest(manifest)  # a chain without a plain port raises
+    manifest = {k: v for k, v in manifest.items() if k not in composed}
     chip_chains = sorted(
         (c for c in manifest["chains"] if c.get("kind") == "wrapper"),
         key=lambda chain: int(chain["index"]),
@@ -248,7 +297,14 @@ def _wrapper_manifest(
         "ineligible_ffs": [
             item
             for item in manifest.get("ineligible_ffs", [])
-            if isinstance(item, dict) and item.get("reason") == "wsp"
+            if isinstance(item, dict)
+            and (
+                item.get("reason") == "wsp"
+                or (
+                    item.get("reason") == NONSCAN_REASON
+                    and str(item.get("instance")) in kept
+                )
+            )
         ],
     }
     return graybox, {k: int(c["index"]) for k, c in enumerate(chip_chains)}

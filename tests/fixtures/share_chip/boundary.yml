@@ -1,0 +1,9 @@
+# The chip whose scan shares functional pins, with a boundary-scan register and its
+# test mode as a TDR the test setup program writes.
+design:
+  sources: [rtl/share_top.v]
+reset: {port: rst_n, active: low}
+jtag: {tck_max_mhz: 10}
+boundary_scan: {clocks: [clk]}
+controls:
+  - {port: test_mode, value: 1}

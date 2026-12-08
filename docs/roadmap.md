@@ -15,7 +15,8 @@ Implemented today:
 - Posedge **and** negedge D flip-flops (simulated, not just mapped), asynchronous
   set/reset, scan-chain insertion, and scan SAT ATPG.
 - Native C++ SAT ATPG on CaDiCaL, with cone-of-influence CNF restriction, escalating
-  per-fault timeouts, parallel multi-process solving, equivalence-only fault
+  per-fault conflict caps (reproducible under any load), parallel multi-process
+  solving, equivalence-only fault
   collapsing (never dominance, so coverage is provably unchanged), and both
   reverse-order and dynamic (sim-verified cube-packing) test-set compaction.
 - Two PDKs: SkyWater Sky130 HD (default) and OSU035, driven by JSON cell maps.
@@ -25,8 +26,10 @@ Implemented today:
 - **IEEE 1500 wrapper test modes** (functional / INTEST / EXTEST), a native shiftable
   wrapper boundary register, hierarchical block-to-SoC coverage aggregation, and
   scan-pattern retargeting.
-- **Multi-clock** domain-aware test protocol (per-domain at-speed; cross-domain paths
-  masked).
+- **Multi-clock** scan test: declared clocks with their off levels, one capture set per
+  pattern (a domain, its `[clocks] groups`, and domains no data path joins to it),
+  transition faults only another domain launches `excluded_cross_domain`, and
+  falling-edge flops scanned by test-mode clock inversion.
 - A **DFT rule check** command (`rule_check`) whose structural rule set continues to grow.
 - OpenTestability test-point insertion (`add_tp` / `reject_tp`) and coverage-oracle mode
   (`run -c`).
@@ -82,7 +85,8 @@ Implemented today:
   run on it with every flop powered up unknown; a WSP fault counts when every power-up
   state changes some care bit, not necessarily the same one (multiple observation
   times, decided by SAT). Its synthesis maps a design's latches
-  and `1'bz` drivers onto the library's own cells.
+  and `1'bz` drivers onto the library's own cells. It doesn't yet model launch-on-shift
+  transition faults in a design with several capture sets, which it refuses.
 
 ## Planned
 

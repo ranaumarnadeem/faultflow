@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Collection, Mapping, Sequence
 
 from faultflow.coverage.site_key import SiteProvenance, canonical_site_key
+from faultflow.scan.sharing import pin_bit
 
 
 def build_site_key_index(
@@ -39,6 +41,75 @@ def _compiled_by_stem_yid(rows: list[dict[str, Any]]) -> dict[int, int]:
         for row in rows
         if str(row["kind"]) == "stem"
     }
+
+
+@dataclass(frozen=True)
+class _SharedPath:
+    """The scan path's sites on functional pins (faultflow.scan.sharing)."""
+
+    inputs: frozenset[str] = frozenset()  # shared scan-in pins
+    enable_net: int | None = None  # the core's scan enable, a shared one's gate
+    stems: Mapping[int, str] = field(default_factory=dict)  # net -> exclusion
+    # (consumer, pin) -> exclusion
+    branches: Mapping[tuple[str, str], str] = field(default_factory=dict)
+
+
+def _readers(module: Mapping[str, Any], net: int) -> int:
+    """The places `net` is read: cell input pins and output port bits."""
+    count = 0
+    for cell in module.get("cells", {}).values():
+        directions = cell.get("port_directions", {})
+        for pin, bits in cell.get("connections", {}).items():
+            if directions.get(pin) != "output":
+                count += sum(1 for bit in bits if bit == net)
+    for port in module.get("ports", {}).values():
+        if port.get("direction") == "output":
+            count += sum(1 for bit in port.get("bits", []) if bit == net)
+    return count
+
+
+def _shared_path(module: Mapping[str, Any], manifest: Mapping[str, Any]) -> _SharedPath:
+    shared = manifest.get("shared")
+    if not isinstance(shared, dict):
+        return _SharedPath()
+    cells = module.get("cells", {})
+    stems: dict[int, str] = {}
+    branches: dict[tuple[str, str], str] = {}
+    inputs = frozenset(str(p) for p in shared.get("scan_inputs", []))
+    for chain in manifest.get("chains", []):
+        if str(chain.get("scan_in")) in inputs:
+            stems[pin_bit(module, str(chain["scan_in"]), "input")] = "scan_chain"
+            branches[(str(chain["cells"][0]), "SDI")] = "scan_chain"
+        mux = shared.get("scan_outputs", {}).get(str(chain.get("scan_out")))
+        for pin, bits in cells.get(mux, {}).get("connections", {}).items():
+            if bits == [chain.get("scan_out_net")]:
+                branches[(str(mux), pin)] = "scan_chain"
+    # A decompressor's channel pins: where the chip's logic reads one in more than
+    # one place, the pin's own net is the chain test's too -- a fault on it spoils
+    # the load, which the grade of the core takes as it should be.
+    for pin in shared.get("channel_inputs", []):
+        net = pin_bit(module, str(pin), "input")
+        if _readers(module, net) > 1:
+            stems[net] = "scan_chain"
+    # What a compactor drives the muxes of shared outputs through.
+    for output in shared.get("channel_outputs", []):
+        driven = pin_bit(module, str(output["input"]), "input")
+        stems[driven] = "scan_chain"
+        for pin, bits in cells.get(output["mux"], {}).get("connections", {}).items():
+            if bits == [driven]:
+                branches[(str(output["mux"]), pin)] = "scan_chain"
+    enable_net = None
+    record = shared.get("scan_enable")
+    if record:
+        stems[pin_bit(module, str(record["pin"]), "input")] = "scan_internal"
+        gate = cells[record["gate"]]
+        directions = gate.get("port_directions", {})
+        for pin, bits in gate.get("connections", {}).items():
+            if directions.get(pin) == "output":
+                enable_net = int(bits[0])
+            else:
+                branches[(str(record["gate"]), pin)] = "scan_internal"
+    return _SharedPath(inputs, enable_net, stems, branches)
 
 
 def build_scan_execution_map(
@@ -122,6 +193,10 @@ def build_scan_execution_map(
     # path still.
     raw_serial = manifest.get("serial")
     serial: dict[str, Any] = raw_serial if isinstance(raw_serial, dict) else {}
+    # Scan on functional pins (faultflow.scan.sharing): a shared pin's own net is
+    # the chain test's, as a scan port's is, but the wires from it into the logic
+    # are graded; only those into the scan path are excluded with it.
+    path = _shared_path(module, manifest)
     scan_chain_yids: set[int] = set()
     for name in [
         str(value)
@@ -129,6 +204,7 @@ def build_scan_execution_map(
             *manifest.get("scan_inputs", []),
             *serial.get("parallel_scan_inputs", []),
         ]
+        if str(value) not in path.inputs
     ]:
         port = module.get("ports", {}).get(name, {})
         scan_chain_yids.update(
@@ -138,6 +214,9 @@ def build_scan_execution_map(
     enables = [str(manifest["scan_enable"])]
     if serial.get("parallel_scan_enable"):
         enables.append(str(serial["parallel_scan_enable"]))
+    if path.enable_net is not None:
+        enables = enables[1:]
+        scan_internal_yids.add(path.enable_net)
     for name in enables:
         port = module.get("ports", {}).get(name, {})
         scan_internal_yids.update(
@@ -151,6 +230,13 @@ def build_scan_execution_map(
         kind = str(row["kind"])
         if yid in clock_yids:
             exclusions[key] = "clock"
+            continue
+        if kind == "stem" and yid in path.stems:
+            exclusions[key] = path.stems[yid]
+            continue
+        consumer = (str(row.get("consumer_instance", "")), str(row.get("input_pin")))
+        if kind == "branch" and consumer in path.branches:
+            exclusions[key] = path.branches[consumer]
             continue
         if yid in scan_chain_yids:
             exclusions[key] = "scan_chain"
@@ -225,6 +311,7 @@ def apply_scan_execution_map(
     reset_sites: set[str] | frozenset[str] = frozenset(),
     decoupled_faults: frozenset[tuple[str, str]] = frozenset(),
     wsp_sites: set[str] | frozenset[str] = frozenset(),
+    observed_pin_sites: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     """Write the view site of every fault ATPG grades and the exclusion of every
     fault it doesn't. ``reset_sites`` (both faults of each site: a settled non-scan
@@ -234,7 +321,9 @@ def apply_scan_execution_map(
     site) and ``jtag_faults`` ((site key, "sa0"/"sa1") pairs) are left to JTAG;
     ``decoupled_faults`` (pairs too) to the other IEEE 1500 wrapper test mode
     (faultflow.wrap.sides). Each tags only an uncollapsed fault nothing else
-    excludes, so it is counted once."""
+    excludes, so it is counted once -- but ``observed_pin_sites`` (a boundary
+    register's observation of a clock or reset pin) go to JTAG from the clock or
+    reset category too."""
     conn.execute(
         "UPDATE faults SET atpg_compiled_net_index = NULL WHERE campaign_id = ?",
         (campaign_id,),
@@ -295,6 +384,16 @@ def apply_scan_execution_map(
     conn.executemany(
         jtag_update + " AND lower(fault_type) = ?",
         [(campaign_id, key, fault_type) for key, fault_type in sorted(jtag_faults)],
+    )
+    conn.executemany(
+        """
+        UPDATE faults
+        SET exclusion = 'jtag', excluded = 'jtag', status = 'excluded',
+            atpg_compiled_net_index = NULL
+        WHERE campaign_id = ? AND fault_site_key = ?
+          AND exclusion IN ('none', 'clock', 'reset') AND collapsed_into IS NULL
+        """,
+        [(campaign_id, key) for key in sorted(observed_pin_sites)],
     )
     conn.executemany(
         """

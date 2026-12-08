@@ -58,6 +58,9 @@ def _session_from_config(config_path: Path | None, output_root: Path) -> Project
     )
     session.read_netlist(cfg.netlist, top)
     session.use_lib_cells(profile.name)
+    # The session's config takes its clocks from add_clock's list: start it with
+    # the file's [clocks] ports ([clocks] groups stay on the baseline config).
+    session.declared_clocks = list(cfg.clocks)
     return session
 
 

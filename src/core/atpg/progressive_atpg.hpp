@@ -310,6 +310,8 @@ SolveTransitionResult solve_scan_transition_fault_for_db(
 // and `head_ppi_ports`. Held real PIs = all non-`__ppi_` inputs (derived here).
 // Under compression a head's scan-in bit comes from the decompressor too:
 // `seeded_heads` loads the named head PPIs of the capture frame from the seed.
+// With capture sets, `select_nets` maps a capture PPI port to the Yosys net that
+// is 1 while its flop's set is selected (LosSelect); empty: every flop shifts.
 SolveTransitionResult solve_scan_los_transition_fault_for_db(
     const std::string& json_path, const std::string& cell_map_path,
     const std::string& db_path, int64_t fault_id,
@@ -320,6 +322,7 @@ SolveTransitionResult solve_scan_los_transition_fault_for_db(
     const std::vector<std::string>& blackbox_instances = {},
     bool cone_restrict = true, int64_t net_index_override = -1,
     int seed_width = 0, const SeedRows& seeded_inputs = {},
-    const SeedRows& seeded_heads = {}, const SeedDefs& seed_defs = {});
+    const SeedRows& seeded_heads = {}, const SeedDefs& seed_defs = {},
+    const std::map<std::string, int64_t>& select_nets = {});
 
 }  // namespace faultflow::atpg

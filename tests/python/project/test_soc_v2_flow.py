@@ -99,6 +99,131 @@ def test_the_soc_is_composed_traced_and_recorded(
     assert "$scanff" not in verilog and "sky130_fd_sc_hd__sdfxtp_1" in verilog
 
 
+def _negedge_counter(patch: pytest.MonkeyPatch, *, wired: bool) -> None:
+    """u_b's flops on clk's falling edge, scanned on test mode
+    (stitch._TestModeClocks): its scan_test_mode input driven from SoC input tm when
+    `wired`, left open otherwise."""
+    import soc_v2_fixtures
+
+    patch.setattr(
+        soc_v2_fixtures,
+        "CTR_RTL",
+        soc_v2_fixtures.CTR_RTL.replace("posedge clk", "negedge clk"),
+    )
+    if wired:
+        glue = soc_v2_fixtures.GLUE_RTL.replace(
+            "input wsi,", "input wsi, input tm,"
+        ).replace(
+            ".scan_en(scan_en), .scan_in(si_b),",
+            ".scan_en(scan_en), .scan_test_mode(tm), .scan_in(si_b),",
+        )
+        assert glue.count("tm") > soc_v2_fixtures.GLUE_RTL.count("tm")
+        patch.setattr(soc_v2_fixtures, "GLUE_RTL", glue)
+
+
+@pytest.mark.integration
+def test_a_soc_holds_its_blocks_test_mode_input(
+    tmp_path: Path, flow_tools: None
+) -> None:
+    """A block whose falling-edge flops were scanned on test mode: the SoC drives
+    its test-mode input from a SoC input, which its scan test holds at 1 (there
+    the flops capture on the rising edge) and its manifest records."""
+    from faultflow.service.flow import FlowService
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(tmp_path)
+        _negedge_counter(patch, wired=True)
+        project = load_soc_project(write_soc_v2(tmp_path))
+        base = load_config(project.base_config, project.soc.top)
+        build = build_soc(project, base, tmp_path / "out")
+        FlowService().check_scan(build.cfg)
+        manifest = json.loads(build.cfg.scan_manifest_path.read_text("utf-8"))
+    assert manifest["test_mode_port"] == "tm"
+    assert manifest["clock_ports"] == ["clk"]
+    manifest_validator().validate(manifest)
+
+
+@pytest.mark.integration
+def test_a_soc_refuses_a_blocks_test_mode_input_no_soc_input_drives(
+    tmp_path: Path, flow_tools: None
+) -> None:
+    from faultflow.project.manifest import ProjectError
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(tmp_path)
+        _negedge_counter(patch, wired=False)
+        project = load_soc_project(write_soc_v2(tmp_path))
+        base = load_config(project.base_config, project.soc.top)
+        with pytest.raises(ProjectError, match=r"blkB.*scan_test_mode"):
+            build_soc(project, base, tmp_path / "out")
+
+
+@pytest.mark.integration
+def test_a_project_with_a_test_mode_block_runs_and_replays(
+    tmp_path: Path, flow_tools: None
+) -> None:
+    """Each block's INTEST and the SoC's EXTEST with u_b on test mode: the chip
+    number adds up, and the SoC's patterns replay on its cells, every credit
+    reproduced."""
+    from faultflow.project.soc_flow import run_soc_project, soc_chip_coverage
+    from faultflow.service.flow import FlowService
+    from scan_credit import credit_not_reproduced
+    from scan_replay import replay_on_cells
+
+    patterns = tmp_path / "soc_extest.json"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(tmp_path)
+        _negedge_counter(patch, wired=True)
+        project = load_soc_project(write_soc_v2(tmp_path))
+        base = load_config(project.base_config, project.soc.top)
+        service = FlowService()
+        scopes = run_soc_project(
+            project,
+            base,
+            run_atpg=service.run_atpg,
+            check_scan=service.check_scan,
+            out=tmp_path / "out",
+            soc_patterns=patterns,
+        )
+        chip = soc_chip_coverage(project, scopes)
+        replayed = replay_on_cells(scopes.soc, patterns, tmp_path / "replay")
+        reproduced = credit_not_reproduced(
+            scopes.soc, patterns, campaign_type="scan_extest"
+        )
+    assert chip.guards["handoffs_owned"]
+    assert chip.chip_denominator == sum(s.owned for s in chip.scopes)
+    assert replayed == []
+    assert reproduced == []
+    exported = json.loads(patterns.read_text(encoding="utf-8"))
+    assert all(p["capture_pi_values"]["tm"] is True for p in exported)
+
+
+@pytest.mark.integration
+def test_the_soc_records_its_declared_clocks_off_levels(
+    tmp_path: Path, flow_tools: None
+) -> None:
+    """[clocks] checked against the SoC's scan clocks and its off levels recorded
+    in the SoC's scan manifest, as ff.py scan records a chip's."""
+    import dataclasses
+
+    from faultflow.config import ClockSpec
+    from faultflow.project.manifest import ProjectError
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(tmp_path)
+        project = load_soc_project(write_soc_v2(tmp_path))
+        base = load_config(project.base_config, project.soc.top)
+        wrong = dataclasses.replace(base, clocks=(ClockSpec("nope"),))
+        with pytest.raises(ProjectError, match="nope is not an input"):
+            build_soc(project, wrong, tmp_path / "wrong")
+        declared = dataclasses.replace(base, clocks=(ClockSpec("clk", 1),))
+        build = build_soc(project, declared, tmp_path / "out")
+        manifest = json.loads(build.cfg.scan_manifest_path.read_text("utf-8"))
+    assert manifest["clock_ports"] == ["clk"]
+    assert manifest["clock_off_states"] == [1]
+    manifest_validator().validate(manifest)
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "source,replaced",

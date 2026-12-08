@@ -14,6 +14,7 @@ add_executable(
   scan/test_scan_multiclock_stagger.cpp
   scan/test_scan_setup.cpp
   sim/test_bit_parallel.cpp
+  sim/test_bit_parallel_batches.cpp
   sim/test_sequence_grade.cpp
   sim/test_blackbox_boundary.cpp
   ir/test_parsed_graph.cpp

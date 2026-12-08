@@ -82,7 +82,9 @@ def test_run_atpg_tf_no_longer_raises_unsupported(tmp_path: Path) -> None:
 
 def test_run_atpg_tf_rejects_bad_and_missing_mode(tmp_path: Path) -> None:
     session = _ready_session(tmp_path, _CapturingService())
-    session.run_atpg = lambda **_kw: None  # type: ignore[method-assign]
+    session.run_atpg = lambda **_kw: OperationResult(  # type: ignore[method-assign]
+        "run_atpg", "demo", "ok"
+    )
     bridge = TclBridge(session)
 
     with pytest.raises(ShellError):
