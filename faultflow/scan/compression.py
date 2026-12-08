@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from faultflow.pdk.synth import LibraryArg
 from faultflow.project.assemble import assemble_soc
@@ -131,16 +131,20 @@ def decompressor_wrapper_verilog(
 
     plain_heads = decompressor.extra_ports
     port_decls: list[str] = []
-    port_list: list[str] = passthrough_names + [channel_port] + plain_heads
+    new_channels = [] if decompressor.channel_pins else [channel_port]
+    port_list: list[str] = passthrough_names + new_channels + plain_heads
     for name in passthrough_names:
         port = ports[name]
         direction = port.get("direction", "input")
         port_width = len(port.get("bits", []))
         port_decls.append(_port_decl(name, direction, port_width))
-    port_decls.append(_port_decl(channel_port, "input", decompressor.channel_width))
+    port_decls += [
+        _port_decl(name, "input", decompressor.channel_width) for name in new_channels
+    ]
     port_decls += [_port_decl(name, "input", 1) for name in plain_heads]
 
     wire_decls = [f"  wire {name};" for name in scan_in_ports]
+    wire_decls += decompressor.channel_wires()
     inst_conns = [f"    .{name}({name})" for name in passthrough_names + scan_in_ports]
 
     lines = [
@@ -175,8 +179,9 @@ def _check_ports(
     core_module: str,
 ) -> None:
     """Scan enable and the clock must be ports the wrapper passes through to the
-    core; the channel port must not be one."""
-    if decompressor.scan_enable_port not in passthrough_names:
+    core (the scan enable may be a bit of one, a shared pin); the channel port must
+    not be one."""
+    if decompressor.scan_enable_port.split("[")[0] not in passthrough_names:
         raise ValueError(
             f"scan_enable_port {decompressor.scan_enable_port!r} is not a port of "
             f"{core_module!r} (or is itself one of scan_in_ports)"
@@ -239,10 +244,20 @@ class ContinuousDecompressor:
     # port, and loads from it while either pin is 1.
     bypass_select: str = ""
     bypass_heads: dict[str, str] = field(default_factory=dict)
+    # Scan on functional pins (faultflow.scan.sharing): the chip's own input bits
+    # ("name" or "name[i]") that carry the channels -- channel k on pin k, no
+    # channel port added -- and, with the bypass, chain i's plain head on pin i;
+    # ``shared_select``: the bypass pin is one of the chip's inputs too.
+    channel_pins: tuple[str, ...] = ()
+    shared_select: bool = False
 
     def __post_init__(self) -> None:
         _check_rows(self.phase_shifter_taps, self.scan_in_ports)
         injector_stages(self.polynomial.width, self.num_channels)
+        if self.channel_pins and len(self.channel_pins) < self.num_channels:
+            raise ValueError(
+                f"{len(self.channel_pins)} pin(s) for {self.num_channels} channels"
+            )
         if self.extest_heads and not self.extest_select:
             raise ValueError("EXTEST heads need the EXTEST select port they follow")
         stray = sorted(set(self.extest_heads) - set(self.scan_in_ports))
@@ -343,10 +358,35 @@ class ContinuousDecompressor:
     def extra_ports(self) -> list[str]:
         """The input ports the chip has beside its core's and the channels': each
         chain's plain one (an EXTEST or a bypass head), in scan-in order, then the
-        bypass pin."""
+        bypass pin -- but those that are pins of the core already."""
+        select = [self.bypass_select] if self.bypass_heads else []
         return [
-            *self.plain_ports,
-            *([self.bypass_select] if self.bypass_heads else []),
+            *(p for p in self.plain_ports if p not in self.channel_pins),
+            *([] if self.shared_select else select),
+        ]
+
+    def channel_bits(self) -> list[str]:
+        """The chip's input carrying each channel, as patterns name it."""
+        if self.channel_pins:
+            return list(self.channel_pins[: self.num_channels])
+        if self.num_channels == 1:
+            return [self.channel_port]
+        return [f"{self.channel_port}[{k}]" for k in range(self.num_channels)]
+
+    def channel_wires(self) -> list[str]:
+        """With shared pins, the channel bus as a wire reading them."""
+        if not self.channel_pins:
+            return []
+        width = self.num_channels
+        names = (
+            [self.channel_port]
+            if width == 1
+            else [f"{self.channel_port}[{k}]" for k in range(width)]
+        )
+        declared = "" if width == 1 else f"[{width - 1}:0] "
+        return [
+            f"  wire {declared}{self.channel_port};",
+            *(f"  assign {n} = {p};" for n, p in zip(names, self.channel_bits())),
         ]
 
     def manifest_entry(self) -> dict[str, Any]:
@@ -382,6 +422,9 @@ class ContinuousDecompressor:
                 "select": self.bypass_select,
                 "heads": dict(self.bypass_heads),
             }
+        if self.channel_pins:
+            entry["channel_pins"] = list(self.channel_pins)
+            entry["shared_select"] = self.shared_select
         return entry
 
     @classmethod
@@ -423,6 +466,8 @@ class ContinuousDecompressor:
             extest_heads={str(k): str(v) for k, v in extest.get("heads", {}).items()},
             bypass_select=str(bypass.get("select", "")),
             bypass_heads={str(k): str(v) for k, v in bypass.get("heads", {}).items()},
+            channel_pins=tuple(str(p) for p in compression.get("channel_pins", [])),
+            shared_select=bool(compression.get("shared_select")),
         )
         stated = compression.get("injectors")
         if stated is not None and [int(s) for s in stated] != decompressor.injectors:
@@ -541,6 +586,8 @@ def build_continuous_decompressor(
     extest_heads: Mapping[str, str] | None = None,
     bypass_select: str = "",
     bypass_heads: Mapping[str, str] | None = None,
+    channel_pins: Sequence[str] = (),
+    shared_select: bool = False,
 ) -> ContinuousDecompressor:
     """The continuous decompressor for these scan inputs and channels: a ring of
     ``ring_width`` stages (a curated width, at least ``num_channels``; default
@@ -564,6 +611,8 @@ def build_continuous_decompressor(
         extest_heads=dict(extest_heads or {}),
         bypass_select=bypass_select,
         bypass_heads=dict(bypass_heads or {}),
+        channel_pins=tuple(channel_pins),
+        shared_select=shared_select,
     )
 
 
@@ -585,6 +634,8 @@ def insert_continuous_compression(
     extest_heads: Mapping[str, str] | None = None,
     bypass_select: str = "",
     bypass_heads: Mapping[str, str] | None = None,
+    channel_pins: Sequence[str] = (),
+    shared_select: bool = False,
 ) -> tuple[Path, ContinuousDecompressor]:
     """Insert a continuous-flow decompressor around a frozen, already scan-stitched
     core netlist, composing one flat netlist at ``output_json``: the core is the
@@ -609,6 +660,8 @@ def insert_continuous_compression(
         extest_heads=extest_heads,
         bypass_select=bypass_select,
         bypass_heads=bypass_heads,
+        channel_pins=channel_pins,
+        shared_select=shared_select,
     )
     core_json = json.loads(core_json_path.read_text(encoding="utf-8"))
     wrapper_top = f"{core_top}_compressed"

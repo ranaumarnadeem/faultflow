@@ -260,9 +260,46 @@ the scan-enable pin is 0, so a fault only a 1 on it would test is `hold_unresolv
 shared pin's own net, and the wires from it into the scan path, are tested by the chain
 test like a scan port's; the logic on the pin is graded by scan ATPG.
 
-Pin sharing doesn't combine with scan compression or compaction, an IEEE 1500 wrapper or
-a SoC project. Transition faults with a shared scan input or scan enable need
-`launch = loc`: a launch shift would drive those pins otherwise than the capture does.
+Pin sharing doesn't combine with an IEEE 1500 wrapper or a SoC project. Transition
+faults with a shared scan input or scan enable need `launch = loc`: a launch shift would
+drive those pins otherwise than the capture does.
+
+#### With compression and compaction
+
+With [`[compression]` or `[compaction]`](#compression-and-compaction) enabled, the shared
+pins carry the composed chip's channels, so set those sections before `ff.py scan`:
+
+```ini
+[scan]
+chains = 16
+share_scan_in = d[0], d[1]          # compression channels 0 and 1
+share_scan_out = q[0]               # compaction channel 0
+share_scan_enable = ctl[0]
+
+[compression]
+enabled = true
+channels = 2
+
+[compaction]
+enabled = true
+channels = 1
+```
+
+- Compression: channel *k* comes in on the *k*-th `share_scan_in` pin. No channel port is
+  added, and the pin keeps feeding its logic. In a capture it carries the pattern's value;
+  while the chains shift it is a channel.
+- Compaction: channel *k* comes out on the *k*-th `share_scan_out` pin, through the same
+  mux. `ff.py scan` adds one internal input per pin for it (`scan_shared_so_<k>`), which
+  `ff.py scan-compact` turns into a wire.
+- [Bypass](#bypass): chain *i* loads from the *i*-th `share_scan_in` pin and ends on the
+  *i*-th `share_scan_out` pin, so name one pin per chain on each side. `bypass_port` may
+  name an input pin bit of the chip, which a tester holds at 0 while the chains shift
+  compressed. `[compaction] bypass` without `[compression] bypass` is refused: nothing
+  would choose between a pin's channel and its chain's end.
+
+A `ff.py scan` made without these sections loads the chains through the pins themselves,
+which `scan-compress` and `scan-compact` refuse: run `ff.py scan` again. The chain ends
+and heads are ports of the scanned netlist until both are composed.
 
 ## `[testpoint]`
 
@@ -488,7 +525,7 @@ inserted, and `scan-compress` run afterwards builds it again around its new one.
 | `scan_enable`, `clock` | the design's | `[compression]` only: the scan enable and clock the decompressor uses |
 | `channel_port` | `tdi` / `tdo` | The name of the channel bus. It can't be a port the design already has, and `ff.py jtag` refuses a TAP pin's name. The `.ofs` `mbist-insert -c` writes for a chip with a TAP sets `comp_si` and `comp_so` unless yours sets them |
 | `bypass` | `false` | A bypass for plain scan patterns, see below. `[compression]`: the decompressor's pin and every chain's plain head; `[compaction]`: every chain's plain tail |
-| `bypass_port` | `comp_bypass` | `[compression]` only: the name of the bypass pin, a new input of the chip |
+| `bypass_port` | `comp_bypass` | `[compression]` only: the name of the bypass pin, a new input of the chip -- or, with [scan on functional pins](#scan-on-functional-pins), an input pin bit the chip has |
 
 The decompressor takes a word of `channels` bits on every shift of a load, so a load
 is `channels` x (`warmup` + the longest chain's length) free bits and a compressed design
@@ -521,7 +558,8 @@ while either pin is 1). `scan-compress` and `scan-compact` check the synthesized
 for every value of both pins, and the manifest records the heads, the pin and the tails
 (`compression.bypass`, `compaction.bypass_tails`). Tester programs, STIL and the chip
 replay do not drive the bypass yet: a compressed or compacted pattern holds the pin and
-every plain port at 0.
+every plain port at 0. With [scan on functional pins](#scan-on-functional-pins) the plain
+heads and tails are shared pins instead of new ports.
 
 ### EXTEST of a compressed or compacted block
 

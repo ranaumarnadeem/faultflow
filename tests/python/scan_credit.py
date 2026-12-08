@@ -329,6 +329,17 @@ def compressed_credit_not_reproduced(
     channel = str(compression.get("channel_port", "tdi"))
     width = int(compression["num_channels"])
     warmup = int(compression["warmup"])
+    # Scan on functional pins: the channels are the chip's own pins, and with them
+    # a shared bypass pin is 0 whenever the chains shift.
+    channel_pins = [str(p) for p in compression.get("channel_pins", [])]
+    names = (
+        channel_pins[:width]
+        if channel_pins
+        else [f"{channel}[{k}]" for k in range(width)]
+    )
+    shift_low = dict.fromkeys(names, False) if channel_pins else {}
+    if compression.get("shared_select"):
+        shift_low[str(compression["bypass"]["select"])] = False
     generic = Path(str(manifest["generic_json"]))
     core_module = json.loads(generic.read_text(encoding="utf-8"))["modules"][
         str(manifest["top"])
@@ -411,6 +422,7 @@ def compressed_credit_not_reproduced(
         shift = {
             **base,
             **{k: v for k, v in pattern.shift_pi_values.items() if k in inputs},
+            **shift_low,
         }
         # The test setup program first: each cycle's named inputs (any other at 0),
         # then the clocks it pulses alone.
@@ -425,8 +437,8 @@ def compressed_credit_not_reproduced(
             pulse({**shift, scan_enable: False}, False)
         for t in range(warmup + max_chain_length):
             word = {
-                f"{channel}[{k}]": t < len(words[k]) and bool(words[k][t])
-                for k in range(width)
+                name: t < len(words[k]) and bool(words[k][t])
+                for k, name in enumerate(names)
             }
             pulse({**shift, scan_enable: True, **word}, False)
         # The capture pulses its pattern's capture set alone (all clocks without one).

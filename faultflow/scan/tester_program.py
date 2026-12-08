@@ -106,6 +106,10 @@ class Chip:
     # Scan-in pins that are functional inputs too (faultflow.scan.sharing): a
     # capture drives the pattern's value on them, not 0.
     functional_ins: tuple[str, ...] = ()
+    # Inputs held at 0 while the chains shift, whatever the pattern gives them in
+    # its capture: a decompressor's shared channel pins (but for the words of the
+    # load) and a shared bypass pin.
+    shift_low: tuple[str, ...] = ()
 
     @property
     def inputs(self) -> list[str]:
@@ -246,9 +250,13 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
             for row in compaction["fanout"]
         )
         channel_bits = _bus(str(compaction.get("channel_port", "tdo")), len(fanout))
+        if compaction.get("pins"):  # shown on shared pins (faultflow.scan.sharing)
+            channel_bits = tuple(str(p) for p in compaction["pins"][: len(fanout)])
     channel_ins: tuple[str, ...] = ()
     warmup = 0
     reseed_clock = ""
+    functional_ins = shared_scan_inputs(manifest)
+    shift_low: list[str] = []
     if compression:
         if compression.get("architecture") != "continuous":
             raise ScanError(
@@ -257,6 +265,13 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
             )
         port = str(compression.get("channel_port", "tdi"))
         channel_ins = _bus(port, int(compression["num_channels"]))
+        pins = [str(p) for p in compression.get("channel_pins", [])]
+        if pins:
+            channel_ins = tuple(pins[: int(compression["num_channels"])])
+            functional_ins = [*functional_ins, *pins]
+            shift_low = list(channel_ins)
+            if compression.get("shared_select"):
+                shift_low.append(str(compression["bypass"]["select"]))
         warmup = int(compression["warmup"])
         reseed_clock = str(compression.get("clock_port", ""))
     return Chip(
@@ -279,7 +294,8 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
         clock_off=clock_off,
         reseed_clock=reseed_clock,
         json_path=json_path,
-        functional_ins=tuple(shared_scan_inputs(manifest)),
+        functional_ins=tuple(functional_ins),
+        shift_low=tuple(shift_low),
     )
 
 
@@ -393,6 +409,7 @@ def _preamble_cycle(chip: Chip, first: list[Cycle]) -> Cycle:
     values = dict(load.inputs)
     values[chip.scan_enable] = 0
     values.update(dict.fromkeys(filter(None, chip.scan_ins), 0))
+    values.update(dict.fromkeys(chip.shift_low, 0))
     return Cycle(load.pattern, "preamble", values, {})
 
 
@@ -412,6 +429,7 @@ def _pattern_cycles(
     )
     scan_ins = [pin for pin in chip.scan_ins if pin]
     shift.update(dict.fromkeys(scan_ins, 0))
+    shift.update(dict.fromkeys(chip.shift_low, 0))
     capture.update(
         dict.fromkeys((p for p in scan_ins if p not in chip.functional_ins), 0)
     )
