@@ -1,0 +1,18 @@
+# A memory's BIST, a static control and a boundary-scan register behind one TAP.
+design:
+  sources: [rtl/core.v, rtl/pad_top.v]
+  libs: [macros/input_demo_8x16_scn4m.v]
+reset: {port: rst_n, active: low}
+jtag: {tck_max_mhz: 10}
+boundary_scan: {clocks: [clk]}
+controls:
+  - {port: test_mode, value: 1}
+memory_patterns: ["input_demo_*"]
+memories:
+  - name: core_ram
+    instance: u_core.u_mem
+    autombist_config: mbist/sram_demo.yml
+    algo: march-c
+    tie: {wmask0: 1, csb1: 1, addr1: 0}
+    share_clock: [clk1]
+    unused_outputs: [dout1]

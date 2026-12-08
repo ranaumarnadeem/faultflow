@@ -19,10 +19,10 @@ memories:
     tie: {wmask0: 0xF, csb1: 1, addr1: 0}  # verified against the design's drivers
     share_clock: [clk1]                    # on the same net as the memory's clock
     unused_outputs: [dout1]                # read by nothing
-controls:                                  # instead of memories: static test inputs
-  - {port: test_mode, value: 1}            # behind the TAP, written before the test
-boundary_scan: {clocks: [clk]}             # instead of memories: an IEEE 1149.1
-                                           # register on the chip's pins (or true)
+controls:                                  # static test inputs behind the TAP,
+  - {port: test_mode, value: 1}            # written before the test
+boundary_scan: {clocks: [clk]}             # an IEEE 1149.1 register on the chip's
+                                           # pins (or true)
 ```
 
 Paths are relative to the insertion file. A JSON file needs nothing extra; a YAML
@@ -144,9 +144,9 @@ class MbistSpec:
     memories: tuple[MemorySpec, ...] = ()
     # Steps run one after another; a step's memories run together.
     schedule: tuple[tuple[str, ...], ...] = ()
-    # Static controls put behind the TAP (no memory): see ControlSpec.
+    # Static controls put behind the TAP: see ControlSpec.
     controls: tuple[ControlSpec, ...] = ()
-    # A boundary-scan register on the same TAP (no memory): see BoundarySpec.
+    # A boundary-scan register on the same TAP: see BoundarySpec.
     boundary_scan: BoundarySpec | None = None
 
     def memory_at(self, instance: str) -> MemorySpec | None:
@@ -431,21 +431,11 @@ def load_mbist_spec(path: str | Path) -> MbistSpec:
             "controls need jtag: each control port becomes a TDR behind the TAP "
             "(jtag: {tck_max_mhz: N})"
         )
-    if controls and raw_memories:
-        raise MbistSpecError(
-            "controls and memories in one insertion file aren't supported yet: "
-            "insert the memories, or put the controls behind the TAP, not both"
-        )
     boundary = _boundary_scan(data.get("boundary_scan"))
     if boundary is not None and jtag is None:
         raise MbistSpecError(
             "boundary_scan needs jtag: the register is on a JTAG TAP "
             "(jtag: {tck_max_mhz: N})"
-        )
-    if boundary is not None and raw_memories:
-        raise MbistSpecError(
-            "boundary_scan and memories in one insertion file aren't supported yet: "
-            "insert the memories, or the boundary register, not both"
         )
     memories = tuple(_memory(raw, i, root) for i, raw in enumerate(raw_memories))
     names = tuple(m.name for m in memories)

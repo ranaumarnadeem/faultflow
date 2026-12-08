@@ -35,7 +35,8 @@ jtag: {tck_max_mhz: 20}                    # or false: the test ports become pin
 autombist_cmd: autombist
 memory_patterns: ["*sram*"]                # memory macro types list-memories lists
 schedule: [[core0_ram], [top_ram]]         # steps run in order; default one per step
-# controls: [{port: test_mode, value: 1}]  # no memory: static controls behind the TAP
+# controls: [{port: test_mode, value: 1}]  # static controls behind the TAP
+# boundary_scan: {clocks: [clk]}           # a boundary-scan register on the pins
 memories:
   - name: core0_ram                        # becomes part of port names
     instance: u_core0.u_mem                # as list-memories prints it
@@ -195,9 +196,10 @@ python3 ff.py jtag --top chip_top -c mbist_chip_top/chip_top_mbist.ofs
 
 ## Static controls behind the TAP
 
-A chip with no memory can still have test inputs that stay put during a scan test: a
-test mode, a compression bypass, a mux select. Naming them under `controls` puts each
-behind the TAP, as a WRITE TDR of the IJTAG network, and the chip loses those pins:
+A chip can have test inputs that stay put during a scan test: a test mode, a
+compression bypass, a mux select. Naming them under `controls`, with or without
+`memories`, puts each behind the TAP, as a WRITE TDR of the IJTAG network, and the
+chip loses those pins:
 
 ```yaml
 design: {sources: [rtl/chip.v]}
@@ -208,10 +210,14 @@ controls:
   - {port: sel, value: 0b10}        # a bus: one TDR, as wide as the port
 ```
 
-`controls` needs `jtag` and the chip reset, takes ports of the top that are inputs
-(not the reset, and no wider than the value needs), and can't be combined with
-`memories` yet. The control's net keeps the port's name, driven by the TDR, which is
-0 until written (it clears on TRST and on the chip reset, as every control TDR does).
+`controls` needs `jtag` and the chip reset, and takes ports of the top that are
+inputs (not the reset, and no wider than the value needs). The control's net keeps the
+port's name, driven by the TDR, which is 0 until written (it clears on TRST and on the
+chip reset, as every control TDR does).
+
+With `memories`, their test ports and the controls are TDRs of one network. The setup
+program writes the controls only, leaving every memory's BIST idle for the scan test;
+the BIST program (`<top>_run_mbist.pdl`) is a separate run.
 
 Besides the usual files, it writes:
 
@@ -235,7 +241,8 @@ bits' own nets and their branches into the logic are test access, graded by
 ## Boundary scan
 
 `boundary_scan` puts an IEEE 1149.1 boundary-scan register on the chip's pins, on the
-TAP that `jtag` adds (with `controls`, on the same TAP as their IJTAG network):
+TAP that `jtag` adds. With `memories` or `controls`, their IJTAG network is on the
+same TAP:
 
 ```yaml
 design: {sources: [rtl/chip.v]}
@@ -244,14 +251,14 @@ jtag: {tck_max_mhz: 20}
 boundary_scan: {clocks: [clk]}       # or true; also {exclude: [some_port]}
 ```
 
-Every bit of every input and output gets a cell, except the control ports and the ports
-you `exclude` -- an inout is refused, so exclude it. The clocks you list get an
+Every bit of every input and output of your chip gets a cell, except the control ports
+and the ports you `exclude` -- an inout is refused, so exclude it. The clocks you list get an
 **observe-only** cell (`BC_4`: it captures the pin and drives nothing), and the chip reset
 an input cell, so every pin of the chip is observed, as IEEE 1149.1 asks. If you
 `exclude` the reset, the clocks get no cell either: the test program moves a clock only
 while it holds the chip in reset. A port that
-clocks flops after synthesis but has an ordinary cell is refused: list it under `clocks`.
-It can't be combined with `memories` yet, and needs warptap with clock cells
+clocks flops after synthesis but has an ordinary cell is refused: list it under `clocks`
+(every memory's clock too). It needs warptap with clock cells
 (`build_bsr_plan(observe_clocks=...)`, warptap's `dev` after 0.0.7).
 
 The register is warptap's two-state one: no tri-state buffer (the two-valued engine
@@ -285,8 +292,10 @@ In the flow:
 
 Grading a boundary register needs the chip's outputs to be known during the program,
 since the register captures them: every flop an output comes from must be reset by the
-chip reset (which the program asserts) or held. Otherwise `ff.py jtag` refuses, naming
-an output an unknown value can reach.
+chip reset (which the program asserts) or held, and no memory's read data may reach an
+output through logic alone (a memory is unknown to the two-valued simulator).
+Otherwise `ff.py jtag` refuses, naming the outputs an unknown value can reach and the
+memories it comes from. Register such a path, or `exclude` those outputs.
 
 ---
 

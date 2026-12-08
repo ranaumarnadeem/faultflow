@@ -102,11 +102,11 @@ def flow(
     return out, load_config(ofs, TOP)
 
 
-def scanned_module(cfg: Any) -> dict[str, Any]:
+def scanned_module(cfg: Any, top: str = TOP) -> dict[str, Any]:
     """The netlist the scan campaign's fault sites name."""
     manifest = json.loads(cfg.scan_manifest_path.read_text(encoding="utf-8"))
     data = json.loads(Path(manifest["generic_json"]).read_text(encoding="utf-8"))
-    return dict(data["modules"][TOP])
+    return dict(data["modules"][top])
 
 
 def fault_rows(cfg: Any, out: Path) -> list[tuple[str, str, str, str]]:
@@ -131,11 +131,11 @@ class Sites:
     """Which instance each fault site of the scanned netlist belongs to: a branch to its
     consumer, a stem to its net's driver."""
 
-    def __init__(self, cfg: Any) -> None:
+    def __init__(self, cfg: Any, top: str = TOP) -> None:
         from faultflow.control_trace import Netlist
         from faultflow.scan.cell_map import resolve_scan_cell_map
 
-        self.module = scanned_module(cfg)
+        self.module = scanned_module(cfg, top)
         cell_map = json.loads(
             Path(resolve_scan_cell_map(cfg)).read_text(encoding="utf-8")
         )
@@ -145,13 +145,17 @@ class Sites:
         """``warptap_bsr_3__x`` -> ``warptap_bsr_3``."""
         return cell.split("__", 1)[0]
 
+    def cell(self, site_key: str) -> str:
+        """The cell a site is on: a branch's consumer, a stem's driver ("" for a
+        port's)."""
+        if ":branch:" in site_key:
+            return site_key.split(":branch:", 1)[1].rsplit(":", 1)[0]
+        driver = self.netlist.drivers.get(int(site_key.split(":")[1]))
+        return "" if driver is None else str(driver[0])
+
     def owner(self, site_key: str) -> str | None:
         """The warptap instance a site belongs to, or None (the chip's own)."""
-        if ":branch:" in site_key:
-            consumer = site_key.split(":branch:", 1)[1].rsplit(":", 1)[0]
-        else:
-            driver = self.netlist.drivers.get(int(site_key.split(":")[1]))
-            consumer = "" if driver is None else driver[0]
+        consumer = self.cell(site_key)
         if not consumer.startswith("warptap_"):
             return None
         return self.instance(consumer)

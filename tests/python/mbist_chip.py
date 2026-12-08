@@ -26,10 +26,11 @@ def chip_copy(
     tmp: Path,
     spec_edit: Callable[[str], str] = lambda text: text,
     rtl_edit: Callable[[Path], None] | None = None,
+    insertion: str = "mbist.yml",
 ) -> Path:
-    """The fixture chip in `tmp`, its insertion file running the stand-in for
-    autoMBIST; `spec_edit` and `rtl_edit` change the copy. Returns the
-    insertion file."""
+    """The fixture chip in `tmp`, its insertion file (`insertion`) running the
+    stand-in for autoMBIST; `spec_edit` and `rtl_edit` change the copy. Returns
+    the insertion file."""
     for rel in ("rtl", "macros", "mbist", "sim"):
         shutil.copytree(CHIP / rel, tmp / rel)
     fake = tmp / "fake_autombist.py"
@@ -43,9 +44,9 @@ def chip_copy(
         "shutil.copytree(collar, out / 'input_demo_8x16_scn4m')\n",
         encoding="utf-8",
     )
-    text = (CHIP / "mbist.yml").read_text(encoding="utf-8")
-    text = text.replace("jtag: false", f"jtag: false\nautombist_cmd: python3 {fake}")
-    spec = tmp / "mbist.yml"
+    text = (CHIP / insertion).read_text(encoding="utf-8")
+    text = f"autombist_cmd: python3 {fake}\n{text}"
+    spec = tmp / insertion
     spec.write_text(spec_edit(text), encoding="utf-8")
     if rtl_edit is not None:
         rtl_edit(tmp)
@@ -59,6 +60,23 @@ def chip_copy(
 # a synchronizer's sampling would be a race in simulation.
 TCK_HALF = {"1:8": 40.0, "1:1": 5.0, "8:1": 0.625, "135:1": 0.037}
 
+# The chip under a program: its functional signals and its instance `dut`, wired to
+# clk, rst_n and the TAP's pins.
+CHIP_TOP_DUT = """\
+    reg [4:0] en = 5'b0;
+    reg we = 1'b0;
+    reg [3:0] addr = 4'b0;
+    reg [7:0] wdata = 8'b0;
+    wire [7:0] rdata_core0, rdata_core1, rdata_bank0, rdata_bank1, rdata_top_q;
+    chip_top dut (
+        .clk(clk), .rst_n(rst_n), .en(en), .we(we), .addr(addr), .wdata(wdata),
+        .tck(tck), .tms(tms), .tdi(tdi), .trst_n(trst_n), .tdo(tdo),
+        .rdata_core0(rdata_core0), .rdata_core1(rdata_core1),
+        .rdata_bank0(rdata_bank0), .rdata_bank1(rdata_bank1),
+        .rdata_top_q(rdata_top_q)
+    );
+"""
+
 _PROGRAM_TB = """\
 `timescale 1ns/1ps
 module tb;
@@ -68,22 +86,11 @@ module tb;
     reg rst_n = 1'b1;
     reg trst_n = 1'b1;
     initial begin #1 rst_n = 1'b0; trst_n = 1'b0; end
-    reg [4:0] en = 5'b0;
-    reg we = 1'b0;
-    reg [3:0] addr = 4'b0;
-    reg [7:0] wdata = 8'b0;
-    wire [7:0] rdata_core0, rdata_core1, rdata_bank0, rdata_bank1, rdata_top_q;
     reg tck = 1'b0;
     reg tms = 1'b1;
     reg tdi = 1'b0;
     wire tdo;
-    chip_top dut (
-        .clk(clk), .rst_n(rst_n), .en(en), .we(we), .addr(addr), .wdata(wdata),
-        .tck(tck), .tms(tms), .tdi(tdi), .trst_n(trst_n), .tdo(tdo),
-        .rdata_core0(rdata_core0), .rdata_core1(rdata_core1),
-        .rdata_bank0(rdata_bank0), .rdata_bank1(rdata_bank1),
-        .rdata_top_q(rdata_top_q)
-    );
+@DUT@
 @DEFPARAMS@
 @PROBES@
     integer fd, code, kind, a, b, c, d;
@@ -140,12 +147,14 @@ def play_jtag_program(
     defparams: str = "",
     probes: dict[str, str] | None = None,
     defines: tuple[str, ...] = (),
+    dut: str = CHIP_TOP_DUT,
 ) -> Played:
     """Play a BIST program's vectors (one line each, as mbist-insert writes them)
     against the fixture chip in `sources`: TRST and the chip reset first, then
     every TCK period and clock run, TDO checked where a read says. `probes` maps
     a memory to its collar's instance (RTL only): each controller's BIST length
-    is measured, in clk edges started and not done."""
+    is measured, in clk edges started and not done. `dut` instantiates the chip
+    (CHIP_TOP_DUT's form)."""
     lengths = "\n".join(
         f"    integer len_{m} = 0;\n    always @(posedge clk)\n"
         f"        if ({c}.bist_start === 1'b1 && {c}.bist_done === 1'b0)\n"
@@ -163,7 +172,8 @@ def play_jtag_program(
     work.mkdir(parents=True, exist_ok=True)
     (work / "program.vec").write_text(vectors, encoding="utf-8")
     tb = (
-        _PROGRAM_TB.replace("@DEFPARAMS@", defparams)
+        _PROGRAM_TB.replace("@DUT@", dut)
+        .replace("@DEFPARAMS@", defparams)
         .replace("@PROBES@", lengths)
         .replace("@REPORT@", report)
     )
