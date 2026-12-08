@@ -51,8 +51,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from faultflow.control_trace import (
     Flop,
@@ -292,25 +293,30 @@ def analyze(
             break
 
     x_sources = {flop.q for flop in pending} | {flop.q for flop in unclocked}
-    blackboxed = set(blackbox_instances)
-    for instance in blackboxed & set(net.cells):
+    memories: dict[str, set[int]] = {}  # blackbox instance -> its output nets
+    for instance in sorted(set(blackbox_instances) & set(net.cells)):
         for pin, bits in net.cells[instance].get("connections", {}).items():
             if net.direction(instance, pin, net.entry(instance)) == "output":
-                x_sources.update(b for b in bits if isinstance(b, int))
+                outs = (b for b in bits if isinstance(b, int))
+                memories.setdefault(instance, set()).update(outs)
+    for nets in memories.values():
+        x_sources |= nets
 
     watched = {outputs[ports.tdo]: ports.tdo}
     for _, bit in observe:
         watched.setdefault(outputs[bit], bit)
-    _x_closure(
+    reached_from = partial(
+        _x_reached,
         core,
         str(netlist_path),
         str(cell_map_path),
         unsupported,
         list(blackbox_instances),
-        sorted(x_sources),
-        {flop.q for flop in tap},
-        watched,
+        tap_qs={flop.q for flop in tap},
+        watched=watched,
     )
+    if reached := reached_from(x_sources):
+        raise _unknown_reaches(reached, watched, x_sources, memories, reached_from)
     return JtagSetup(
         ports=ports,
         input_order=tuple(input_names),
@@ -326,34 +332,50 @@ def analyze(
     )
 
 
-def _x_closure(
+def _x_reached(
     core: Any,
     netlist_path: str,
     cell_map_path: str,
     unsupported: str,
     blackbox_instances: list[str],
-    sources: list[int],
+    sources: set[int],
+    *,
     tap_qs: set[int],
     watched: Mapping[int, str],
-) -> None:
-    """Grow the X set through combinational logic and through TAP flops until it stops;
-    raise if it reaches TDO or another watched output (``watched``: net -> name)."""
+) -> set[int]:
+    """The watched outputs (``watched``: net -> name) an unknown on ``sources`` can
+    reach, grown through combinational logic and through TAP flops until it stops."""
     x_nets = set(sources)
     x_flops: set[int] = set()
+    reached: set[int] = set()
     while x_nets:
         reach = core.combinational_reach(
             netlist_path, cell_map_path, sorted(x_nets), unsupported, blackbox_instances
         )
-        reached = sorted(set(reach["observable"]) & set(watched))
-        if reached:
-            raise JtagSetupError(
-                f"an unknown value can reach {watched[reached[0]]}: X sources "
-                f"{sorted(sources)[:8]} (blackbox outputs, flops clocked from logic "
-                "and frozen flops nothing keeps in reset) reach it through logic or "
-                "TAP flops"
-            )
+        reached |= set(reach["observable"]) & set(watched)
         fresh = {q for q, _pin in reach["flop_inputs"] if q in tap_qs} - x_flops
         if not fresh:
-            return
+            break
         x_flops |= fresh
         x_nets = x_nets | fresh
+    return reached
+
+
+def _unknown_reaches(
+    reached: set[int],
+    watched: Mapping[int, str],
+    sources: set[int],
+    memories: Mapping[str, set[int]],
+    reached_from: Callable[[set[int]], set[int]],
+) -> JtagSetupError:
+    """The refusal: the outputs an unknown reaches, TDO first, and the memories
+    (blackboxes) whose own outputs reach one of them."""
+    pins = [name for net, name in watched.items() if net in reached]
+    listed = ", ".join(pins[:8]) + (" ..." if len(pins) > 8 else "")
+    culprits = [name for name, nets in memories.items() if reached_from(nets)]
+    origin = f", from {', '.join(culprits)}" if culprits else ""
+    return JtagSetupError(
+        f"an unknown value can reach {listed}{origin}: X sources "
+        f"{sorted(sources)[:8]} (blackbox outputs, flops clocked from logic and "
+        "frozen flops nothing keeps in reset) reach them through logic or TAP flops"
+    )

@@ -57,13 +57,6 @@ def test_it_reads_the_key(tmp_path: Path, value: Any, expected: Any) -> None:
             {"boundary_scan": {"clocks": ["clk"], "exclude": ["clk"]}},
             "a clock and excl",
         ),
-        (
-            {
-                "boundary_scan": True,
-                "memories": [{"name": "m", "instance": "u", "autombist_config": "rtl"}],
-            },
-            "boundary_scan and memories",
-        ),
     ],
 )
 def test_it_refuses_a_bad_file(
@@ -71,6 +64,24 @@ def test_it_refuses_a_bad_file(
 ) -> None:
     with pytest.raises(MbistSpecError, match=message):
         load_mbist_spec(_spec(tmp_path, extra))
+
+
+def test_one_file_takes_memories_controls_and_the_register(tmp_path: Path) -> None:
+    (tmp_path / "sram.yml").write_text("{}\n", encoding="utf-8")
+    memory = {"name": "m", "instance": "u", "autombist_config": "sram.yml"}
+    spec = load_mbist_spec(
+        _spec(
+            tmp_path,
+            {
+                "boundary_scan": {"clocks": ["clk"]},
+                "controls": [{"port": "test_mode", "value": 1}],
+                "memories": [memory],
+            },
+        )
+    )
+    assert [m.name for m in spec.memories] == ["m"]
+    assert [c.port for c in spec.controls] == ["test_mode"]
+    assert spec.boundary_scan == BoundarySpec(clocks=("clk",))
 
 
 def _insert(tmp_path: Path, extra: dict[str, Any]) -> None:

@@ -45,7 +45,9 @@ from faultflow.mbist.jtag import (
     WARPTAP_MODULES,
     JtagInsertion,
     TestPort,
+    boundary_summary,
     check_names,
+    insert_boundary,
     insert_network,
     write_descriptions,
 )
@@ -115,13 +117,16 @@ class InsertResult:
     jtag: JtagInsertion | None = None
     icl: Path | None = None
     bsdl: Path | None = None
-    pdl: Path | None = None  # the BIST program
-    vectors: Path | None = None  # ... as TCK and clock vectors
+    # The BIST program; without memories, the controls' PDL.
+    pdl: Path | None = None
+    vectors: Path | None = None  # the BIST program as TCK and clock vectors
     program_memories: tuple[ProgramMemory, ...] = ()
     schedule: tuple[tuple[str, ...], ...] = ()
-    # With controls (mbist/access.py): the test setup program that writes them.
+    # With controls (mbist/access.py): the test setup program that writes them,
+    # and the same write as PDL.
     setup: Path | None = None
     controls: tuple[ControlSpec, ...] = ()
+    access_pdl: Path | None = None
 
 
 @dataclass
@@ -463,15 +468,17 @@ def mbist_insert(
     """Insert the collars of the insertion file's memories into the design
     under `top`, writing into `out`: `<top>_mbist.v`, `<top>_mbist.sdc`,
     `manifest.json`, `insertion.json` and, with JTAG, `<top>_mbist.icl` and
-    `<top>_mbist.bsd`. `taken` names cells (a liberty's, say) no module
+    `<top>_mbist.bsd`. The controls become TDRs of the same network and a
+    boundary-scan register sits on the same TAP (mbist/access.py does those
+    without a memory). `taken` names cells (a liberty's, say) no module
     mbist-insert creates may be named after; `cells` are the Liberty files of
     the libraries whose cells the design instantiates."""
-    spec = load_mbist_spec(spec_path)
-    if spec.controls or spec.boundary_scan is not None:
-        from faultflow.mbist.access import access_insert
+    from faultflow.mbist.access import access_insert, control_ports, write_access_files
 
-        return access_insert(spec, top, out=out, taken=taken, cells=cells)
+    spec = load_mbist_spec(spec_path)
     if not spec.memories:
+        if spec.controls or spec.boundary_scan is not None:
+            return access_insert(spec, top, out=out, taken=taken, cells=cells)
         raise InsertError(
             "the insertion file configures no memory, no control and no boundary_scan"
         )
@@ -499,6 +506,8 @@ def mbist_insert(
             parent, cell = locate(modules, top, memory.instance)[-1]
             verify_pins(modules, parent, cell, memory, group.config)
             macro_cells[memory.name] = modules[parent]["cells"][cell]
+    # The design's own ports, before the memories' test ports are added.
+    controls = control_ports(modules[top], spec.controls, spec.reset.port)
 
     added, shells = _build_shells(spec, groups, modules, macro_cells, work)
     added = _plain_names(added, set(modules) | taken_names)
@@ -589,9 +598,20 @@ def mbist_insert(
 
     jtag: JtagInsertion | None = None
     if spec.jtag is not None:
-        jtag = insert_network(
-            design.netlist, top, test_ports, reset=spec.reset, jtag=spec.jtag
-        )
+        ports = [*test_ports, *controls]
+        if spec.boundary_scan is None:
+            jtag = insert_network(
+                design.netlist, top, ports, reset=spec.reset, jtag=spec.jtag
+            )
+        else:
+            jtag = insert_boundary(
+                design.netlist,
+                top,
+                ports,
+                reset=spec.reset,
+                jtag=spec.jtag,
+                boundary=spec.boundary_scan,
+            )
 
     merged = work / f"{top}_mbist.json"
     merged.write_text(json.dumps(design.netlist), encoding="utf-8")
@@ -605,11 +625,15 @@ def mbist_insert(
     _recheck(spec.design, rtl, top, design.problems, copies, work / "recheck", cells)
 
     icl = bsdl = pdl = vectors = None
+    setup: Path | None = None
+    access_pdl: Path | None = None
     if jtag is not None and spec.jtag is not None:
         icl, bsdl = write_descriptions(jtag, spec.jtag, top, out)
         pdl, vectors = write_program(
             jtag, program_memories, spec.schedule, top, out, icl=icl, bsdl=bsdl
         )
+        if spec.controls:
+            setup, access_pdl = write_access_files(jtag, spec, top, out)
     sdc = out / f"{top}_mbist.sdc"
     sdc.write_text(rtl_sdc(rtl.name, crossings(sdc_shells, jtag)), encoding="utf-8")
     manifest = out / "manifest.json"
@@ -658,6 +682,13 @@ def mbist_insert(
             "idcode": jtag.idcode,
             "instruments": [p.name for p in jtag.ports],
         }
+    if spec.controls:
+        summary["controls"] = [
+            {"port": c.port, "value": c.value} for c in spec.controls
+        ]
+        summary["jtag"].update(access_pdl=str(access_pdl), setup=str(setup))
+    if jtag is not None and jtag.boundary is not None:
+        summary["boundary_scan"] = boundary_summary(jtag.boundary)
     report.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return InsertResult(
         rtl=rtl,
@@ -674,6 +705,9 @@ def mbist_insert(
         vectors=vectors,
         program_memories=tuple(program_memories),
         schedule=spec.schedule,
+        setup=setup,
+        controls=spec.controls,
+        access_pdl=access_pdl,
     )
 
 
@@ -834,11 +868,13 @@ def insert_command(
     result = mbist_insert(spec, top, out=out, taken=taken, cells=cells)
     boundary = None if result.jtag is None else result.jtag.boundary
     parts = []
+    if result.memories:
+        parts.append(f"{len(result.memories)} memories")
     if result.controls:
         parts.append(f"{len(result.controls)} controls behind a TAP")
     if boundary is not None:
         parts.append(f"a boundary-scan register of {len(boundary.cells)} cells")
-    what = " and ".join(parts) or f"{len(result.memories)} memories"
+    what = " and ".join(parts)
     lines = [
         f"inserted {what} into {top}: {result.rtl}",
         f"manifest: {result.manifest}",
@@ -869,10 +905,10 @@ def insert_command(
             )
         if result.controls:
             lines.append(
-                f"control program: {result.pdl}; test setup (TCK periods): "
+                f"control program: {result.access_pdl}; test setup (TCK periods): "
                 f"{result.setup}"
             )
-        elif result.memories:
+        if result.memories:
             lines.append(f"BIST program: {result.pdl} (vectors {result.vectors})")
     if result.copies:
         lines.append(

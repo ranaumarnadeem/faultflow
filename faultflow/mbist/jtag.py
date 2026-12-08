@@ -308,6 +308,11 @@ def insert_boundary(
     )
 
 
+def boundary_summary(plan: Any) -> dict[str, Any]:
+    """insertion.json's account of the boundary register."""
+    return {"cells": len(plan.cells), "without_cell": list(plan.skipped_ports)}
+
+
 def _remove_ports(top_module: dict[str, Any], ports: Sequence[TestPort]) -> None:
     """Remove the test ports from the top, keeping their nets under their names.
     warptap detached each control port: its old bits, now driven by the TDR,

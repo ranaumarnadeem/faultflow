@@ -37,6 +37,7 @@ from faultflow.mbist.jtag import (
     WARPTAP_MODULES,
     JtagInsertion,
     TestPort,
+    boundary_summary,
     check_names,
     insert_boundary,
     insert_network,
@@ -253,12 +254,7 @@ def access_insert(
                 **(
                     {}
                     if jtag.boundary is None
-                    else {
-                        "boundary_scan": {
-                            "cells": len(jtag.boundary.cells),
-                            "without_cell": list(jtag.boundary.skipped_ports),
-                        }
-                    }
+                    else {"boundary_scan": boundary_summary(jtag.boundary)}
                 ),
             },
             indent=2,
@@ -280,4 +276,5 @@ def access_insert(
         pdl=pdl,
         setup=setup,
         controls=spec.controls,
+        access_pdl=pdl,
     )

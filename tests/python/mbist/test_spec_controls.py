@@ -64,12 +64,13 @@ def test_a_bad_controls_entry_is_refused(
         load_mbist_spec(_write(tmp_path, **extra))
 
 
-def test_controls_and_memories_are_not_combined_yet(tmp_path: Path) -> None:
+def test_controls_and_memories_share_the_tap(tmp_path: Path) -> None:
     sram = tmp_path / "sram.yml"
     sram.write_text("{}\n")
     memory = {"name": "m", "instance": "u", "autombist_config": "sram.yml"}
-    with pytest.raises(MbistSpecError, match="controls and memories"):
-        load_mbist_spec(_write(tmp_path, memories=[memory]))
+    spec = load_mbist_spec(_write(tmp_path, memories=[memory]))
+    assert [m.name for m in spec.memories] == ["m"]
+    assert [c.port for c in spec.controls] == ["test_mode", "sel"]
 
 
 def test_a_file_without_controls_has_none(tmp_path: Path) -> None:

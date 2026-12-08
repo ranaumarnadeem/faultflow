@@ -189,6 +189,27 @@ def test_a_blackbox_output_reaching_tdo_is_refused(tmp_path, require_cpp_core):
         _analyze(tmp_path, design, unsupported="blackbox", blackbox_instances=["mem"])
 
 
+def test_the_refusal_names_the_pins_and_the_memory(tmp_path, require_cpp_core):
+    """A memory's output reaching a pin the program checks through logic alone: the
+    pins it reaches and the memory it comes from are named."""
+    design = _design(g1=_cell("buf_1", A=14, X=12))
+    design["modules"][TOP]["cells"]["u_ram"] = {
+        "type": "fake_mem",
+        "port_directions": {"A": "input", "Y": "output"},
+        "connections": {"A": [3], "Y": [14]},
+    }
+    with pytest.raises(
+        JtagSetupError, match=r"unknown value can reach out\b.*from u_ram"
+    ):
+        _analyze(
+            tmp_path,
+            design,
+            unsupported="blackbox",
+            blackbox_instances=["u_ram"],
+            observe=[("out", "out")],
+        )
+
+
 # --- the controlling-value rule, the chip reset's pulse, flops known by induction ---
 
 CHIP_PORTS = {"tck": 2, "tms": 3, "tdi": 4, "trst_n": 5, "clk": 6, "rst_n": 7}
