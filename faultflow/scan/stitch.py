@@ -21,6 +21,7 @@ from faultflow.scan.clock_gates import (
 )
 from faultflow.scan.errors import ScanError
 from faultflow.scan.sharing import (
+    MUX_INPUT,
     SE_GATE,
     SHARED_ATTR,
     TAIL_MUX,
@@ -1073,16 +1074,22 @@ def _build_plan(
     scan_inputs, scan_outputs = scan_port_names(
         chain_count, scan_in_base, scan_out_base
     )
+    heads = sharing.heads(chain_count)
+    tails = sharing.tails(chain_count)
     added = [
-        *([] if sharing.scan_inputs else scan_inputs),
-        *([] if sharing.scan_outputs else scan_outputs),
+        *([] if heads else scan_inputs),
+        *([] if tails else scan_outputs),
         *([] if sharing.scan_enable else [scan_enable]),
+        *(
+            MUX_INPUT.format(index=index)
+            for index in range(len(sharing.channel_outputs(chain_count)))
+        ),
     ]
     _check_names_free(module, added)
-    if sharing.scan_inputs:
-        scan_inputs = list(sharing.scan_inputs[:chain_count])
-    if sharing.scan_outputs:
-        scan_outputs = list(sharing.scan_outputs[:chain_count])
+    if heads:
+        scan_inputs = list(heads)
+    if tails:
+        scan_outputs = list(tails)
 
     records: list[ScanCellRecord] = []
     chains: list[ScanChainRecord] = []
@@ -1281,9 +1288,9 @@ def _plan(
         )
     next_id = _next_net_id(module)
     scan_in_bits = [next_id + index for index in range(chain_count)]
-    if sharing.scan_inputs:
+    if sharing.heads(chain_count):
         scan_in_bits = [
-            pin_bit(module, pin, "input") for pin in sharing.scan_inputs[:chain_count]
+            pin_bit(module, pin, "input") for pin in sharing.heads(chain_count)
         ]
     scan_enable_bit = next_id + chain_count
     plan = _build_plan(
@@ -1547,7 +1554,8 @@ def stitch_scan_json(
         holds,
         sharing,
     )
-    if not sharing.scan_inputs:
+    heads = sharing.heads(len(plan.chains))
+    if not heads:
         for chain in plan.chains:
             _add_port(stitched_module, chain.scan_in, "input", chain.scan_in_net)
     if not sharing.scan_enable:
@@ -1570,8 +1578,10 @@ def stitch_scan_json(
             scan_enable_bit,
             mux_next_id,
         )
-    if sharing.scan_inputs:
+    if heads:
         shared["scan_inputs"] = list(plan.scan_inputs)
+    if channel_ins := sharing.channel_inputs(len(plan.chains)):
+        shared["channel_inputs"] = list(channel_ins)
     turns: dict[str, _ClockTurn] = {}
     for record in plan.cells:
         ff = by_instance[record.instance]
@@ -1652,19 +1662,38 @@ def stitch_scan_json(
             "connections": connections,
         }
 
-    if sharing.scan_outputs:
+    if sharing.tails(len(plan.chains)):
         shared["scan_outputs"] = {}
         for chain in plan.chains:
             shared["scan_outputs"][chain.scan_out], mux_next_id = _splice_tail_mux(
                 stitched_module,
                 cell_map,
-                chain,
+                chain.scan_out,
+                chain.index,
+                chain.scan_out_net,
                 scan_enable_bit,
                 mux_next_id,
             )
     else:
         for chain in plan.chains:
             _add_port(stitched_module, chain.scan_out, "output", chain.scan_out_net)
+    for index, pin in enumerate(sharing.channel_outputs(len(plan.chains))):
+        # What a compactor's wrapper shows on the pin while the chains shift.
+        name = MUX_INPUT.format(index=index)
+        driven, mux_next_id = mux_next_id, mux_next_id + 1
+        _add_port(stitched_module, name, "input", driven)
+        mux, mux_next_id = _splice_tail_mux(
+            stitched_module,
+            cell_map,
+            pin,
+            index,
+            driven,
+            scan_enable_bit,
+            mux_next_id,
+        )
+        shared.setdefault("channel_outputs", []).append(
+            {"pin": pin, "mux": mux, "input": name}
+        )
     gate_pins = _open_clock_gates(stitched_module, cell_map, plan, scan_enable_bit)
     try:
         link_wsp(
@@ -1781,18 +1810,20 @@ def _gate_scan_enable(
 def _splice_tail_mux(
     module: dict[str, Any],
     cell_map: dict[str, Any],
-    chain: ScanChainRecord,
+    pin: str,
+    number: int,
+    unload_net: int,
     core_enable: int,
     next_id: int,
 ) -> tuple[str, int]:
-    """Unload ``chain`` through the output pin its scan_out names: a mux passing the
-    chain's last Q while the scan enable is on, the pin's logic otherwise -- on the
-    core side of its boundary-scan mode mux where there is one. The mux's name and the
-    next free net id."""
-    found = pin_location(module, chain.scan_out)
+    """Unload through the output pin ``pin``: mux ``number`` passes ``unload_net``
+    (a chain's last Q, or what a compactor drives) while the scan enable is on, the
+    pin's logic otherwise -- on the core side of its boundary-scan mode mux where
+    there is one. The mux's name and the next free net id."""
+    found = pin_location(module, pin)
     assert found is not None  # check_sharing resolved it
     port, index = found
-    name = TAIL_MUX.format(index=chain.index)
+    name = TAIL_MUX.format(index=number)
     muxed = next_id
     next_id += 1
     before = module.get("netnames", {}).get(f"{port}_pre_bsr")
@@ -1800,20 +1831,18 @@ def _splice_tail_mux(
         core = before["bits"][index]
         readers = mode_mux_readers(module, core)
         if not readers:
-            raise ScanError(
-                f"{chain.scan_out}: no boundary-scan mode mux reads its core side"
-            )
+            raise ScanError(f"{pin}: no boundary-scan mode mux reads its core side")
         _role(
             module,
             cell_map,
             name,
             "mux2",
             "scan_out",
-            {"a0": core, "a1": chain.scan_out_net, "s": core_enable},
+            {"a0": core, "a1": unload_net, "s": core_enable},
             muxed,
         )
-        for cell, pin, position in readers:
-            module["cells"][cell]["connections"][pin][position] = muxed
+        for cell, cell_pin, position in readers:
+            module["cells"][cell]["connections"][cell_pin][position] = muxed
         return name, next_id
     core = module["ports"][port]["bits"][index]
     _role(
@@ -1822,7 +1851,7 @@ def _splice_tail_mux(
         name,
         "mux2",
         "scan_out",
-        {"a0": core, "a1": chain.scan_out_net, "s": core_enable},
+        {"a0": core, "a1": unload_net, "s": core_enable},
         muxed,
     )
     module["ports"][port]["bits"][index] = muxed

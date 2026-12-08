@@ -886,9 +886,19 @@ def _tie_shared_enable(module: dict[str, Any], manifest: dict[str, Any]) -> None
     enable -- the shared pin's own logic, and the muxes on shared scan-out pins --
     and it is 0 in every capture: the view ties it there as a held input, so ATPG
     can't assign it. A bus bit's port splits into one port per bit, named as
-    patterns name them."""
-    if not manifest.get("shared"):
+    patterns name them. What a compactor would drive the muxes of shared outputs
+    through is tied at 0 too: no capture reads it."""
+    shared = manifest.get("shared")
+    if not shared:
         return
+    for record in shared.get("channel_outputs", []):
+        name = str(record["input"])
+        port = module["ports"].pop(name, None)
+        if port is not None:
+            module.setdefault("cells", {})[f"{HOLD_TIE_PREFIX}{name}"] = _tie(
+                0, port["bits"][0], {}
+            )
+            module.get("netnames", {}).pop(name, None)
     pin = str(manifest["scan_enable"])
     found = pin_location(module, pin)
     if found is None:

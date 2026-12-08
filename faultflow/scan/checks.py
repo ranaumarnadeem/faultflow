@@ -201,6 +201,34 @@ def _validate_chains(
             seen.add(instance)
 
 
+def _check_channel_muxes(
+    module: dict[str, Any], shared: Mapping[str, Any], se_net: int
+) -> None:
+    """The muxes a compactor drives shared outputs through (stitch): each reads its
+    input and the core's scan enable."""
+    cells = module.get("cells", {})
+    record = shared.get("scan_enable")
+    if record:  # the core's scan enable is the gate's output
+        gate = cells.get(record["gate"], {})
+        se_net = next(
+            (
+                int(bits[0])
+                for pin, bits in gate.get("connections", {}).items()
+                if gate.get("port_directions", {}).get(pin) == "output"
+            ),
+            se_net,
+        )
+    for output in shared.get("channel_outputs", []):
+        driven = _port_bit(module, str(output["input"]), "input")
+        read = cells.get(output["mux"], {}).get("connections", {}).values()
+        nets = [bit for bits in read for bit in bits]
+        if driven not in nets or se_net not in nets:
+            raise ScanError(
+                f"the mux on {output['pin']} doesn't read what a compactor drives "
+                "while the chains shift"
+            )
+
+
 def _shared_cells(
     module: dict[str, Any],
     shared: Mapping[str, Any],
@@ -282,6 +310,7 @@ def check_scan_structure(
         raw_shared = manifest.get("shared")
         shared: dict[str, Any] = raw_shared if isinstance(raw_shared, dict) else {}
         tails: dict[int, int] = {}  # shared scan-out pin's net -> what it unloads
+        _check_channel_muxes(module, shared, se_net)
         if netlist is None and shared:
             se_net, tails = _shared_cells(module, shared, chains, se_net)
         ff_in, ff_out, ff_clocks, ff_names = _collect_chain_cells(

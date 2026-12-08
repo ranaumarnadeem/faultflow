@@ -118,30 +118,44 @@ class _Checker:
             for index, bit in enumerate(port.get("bits", [])):
                 if isinstance(bit, int):
                     self.port_net[bit] = (str(name), index)
+        # Each input bit by the name patterns give it: a one-bit port's name, or
+        # "name[i]" -- a shared pin (faultflow.scan.sharing) is a bit of a bus.
+        named: dict[str, int] = {}
+        for net, (name, index) in self.port_net.items():
+            named[f"{name}[{index}]"] = net
+            if len(ports[name].get("bits", [])) == 1:
+                named[name] = net
         extest_ports = [
             *([decompressor.extest_select] if decompressor.extest_heads else []),
+            *([decompressor.bypass_select] if decompressor.bypass_heads else []),
             *decompressor.extra_ports,
+            *decompressor.plain_ports,
         ]
         for required in (
-            decompressor.channel_port,
+            *decompressor.channel_bits(),
             decompressor.scan_enable_port,
             decompressor.clock_port,
             *extest_ports,
         ):
-            if required not in ports:
+            if required not in named:
                 raise _Fail(f"the chip has no input port {required!r}")
-        self.extest_ports = set(extest_ports)
+        self.channel_nets = [named[name] for name in decompressor.channel_bits()]
+        self.enable_net = named[decompressor.scan_enable_port]
+        # The inputs a decompressor may read.
+        self.readable = {
+            *self.channel_nets,
+            self.enable_net,
+            *(named[name] for name in extest_ports),
+        }
         # The EXTEST and bypass pins' nets, and each plain port's net, in
         # ``plain_ports`` order.
         self.select_net: int | None = None
         self.bypass_net: int | None = None
-        self.plain_nets: list[int] = []
-        by_name = {name: net for net, (name, _) in self.port_net.items()}
         if decompressor.extest_heads:
-            self.select_net = by_name[decompressor.extest_select]
+            self.select_net = named[decompressor.extest_select]
         if decompressor.bypass_heads:
-            self.bypass_net = by_name[decompressor.bypass_select]
-        self.plain_nets = [by_name[name] for name in decompressor.plain_ports]
+            self.bypass_net = named[decompressor.bypass_select]
+        self.plain_nets = [named[name] for name in decompressor.plain_ports]
         netnames = module.get("netnames", {})
         self.scan_ins: list[int] = []
         for name in decompressor.scan_in_ports:
@@ -171,14 +185,7 @@ class _Checker:
                 name = self.port_net[net][0]
                 if name == self.decompressor.clock_port:
                     raise _Fail(f"the decompressor reads the clock {name!r} as data")
-                if (
-                    name
-                    not in (
-                        self.decompressor.channel_port,
-                        self.decompressor.scan_enable_port,
-                    )
-                    and name not in self.extest_ports
-                ):
+                if net not in self.readable:
                     raise _Fail(f"the decompressor reads the input port {name!r}")
                 continue
             driver = self.netlist.drivers.get(net)
@@ -308,23 +315,11 @@ class _Checker:
         state = {
             name: Value.of((1 << (base + i), 0)) for i, name in enumerate(self.flops)
         }
-        channel_bits = [
-            net
-            for net, (name, _index) in sorted(
-                self.port_net.items(), key=lambda item: item[1][1]
-            )
-            if name == self.decompressor.channel_port
-        ]
-        scan_enable = next(
-            net
-            for net, (name, _index) in self.port_net.items()
-            if name == self.decompressor.scan_enable_port
-        )
         rows: list[list[Form]] = []
         for cycle in range(shifts + 1):
             shift = cycle - 1  # cycle 0: the preamble
-            values: dict[int, Value] = {scan_enable: Value((), int(shift >= 0))}
-            for c, net in enumerate(channel_bits):
+            values: dict[int, Value] = {self.enable_net: Value((), int(shift >= 0))}
+            for c, net in enumerate(self.channel_nets):
                 values[net] = (
                     Value.of((1 << (shift * channels + c), 0))
                     if shift >= 0
@@ -335,6 +330,8 @@ class _Checker:
             if self.bypass_net is not None:
                 values[self.bypass_net] = Value((), bypass)
             for h, net in enumerate(self.plain_nets):
+                if net in self.channel_nets:
+                    continue  # a pin that is a channel too: its variable already
                 values[net] = (
                     Value.of((1 << self.plain_variable(shifts, shift, h), 0))
                     if shift >= 0
@@ -364,6 +361,15 @@ class _Checker:
         `shifts`: after the channels' and the flops' power-up ones."""
         first = shifts * self.decompressor.num_channels + len(self.flops)
         return first + max(shift, 0) * len(self.plain_nets) + head
+
+    def head_variable(self, shifts: int, shift: int, head: int) -> int:
+        """What head `head`'s plain port holds at shift `shift`: its own variable,
+        or its channel's where the pin is one (shared pins)."""
+        net = self.plain_nets[head]
+        if net in self.channel_nets:
+            channel = self.channel_nets.index(net)
+            return shift * self.decompressor.num_channels + channel
+        return self.plain_variable(shifts, shift, head)
 
     def _next(self, name: str, current: Value, values: dict[int, Value]) -> Value:
         entry = self.netlist.entry(name) or {}
@@ -440,7 +446,7 @@ def check_continuous_decompressor(
             for t in range(shifts):
                 mask, const = rows[t][chain]
                 if plain:
-                    want = 1 << checker.plain_variable(shifts, t, head_of[port])
+                    want = 1 << checker.head_variable(shifts, t, head_of[port])
                     if const or mask != want:
                         errors.append(
                             f"{port} at shift {t}{where} isn't its plain port "

@@ -257,9 +257,13 @@ def _optional_int(parser: ConfigParser, section: str, key: str) -> int | None:
     return int(value) if value else None
 
 
-def _port_name(parser: ConfigParser, section: str, key: str, default: str) -> str:
+def _port_name(
+    parser: ConfigParser, section: str, key: str, default: str, *, bit: bool = False
+) -> str:
+    """A port's name; with `bit`, a bit of a bus ("name[i]") too."""
     name = parser.get(section, key, fallback=default).strip()
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+    index = r"(\[[0-9]+\])?" if bit else ""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*" + index, name):
         raise ConfigError(f"[{section}] {key} must be a port name: {name!r}")
     return name
 
@@ -278,7 +282,10 @@ def _compression_config(parser: ConfigParser) -> "CompressionConfig":
         ring_width=_optional_int(parser, "compression", "ring_width"),
         warmup=_optional_int(parser, "compression", "warmup"),
         bypass=_bool(parser, "compression", "bypass", False),
-        bypass_port=_port_name(parser, "compression", "bypass_port", "comp_bypass"),
+        # A bit of a bus where it is a shared pin ([scan] share_scan_in).
+        bypass_port=_port_name(
+            parser, "compression", "bypass_port", "comp_bypass", bit=True
+        ),
     )
     if cfg.enabled:
         if not 1 <= cfg.channels <= 64:

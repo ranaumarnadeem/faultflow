@@ -103,7 +103,12 @@ from faultflow.scan.nonscan import (
     scan_clock_off,
 )
 from faultflow.scan.setup import SetupCycle, check_setup, load_setup, setup_hash
-from faultflow.scan.sharing import PinSharing, shared_scan_inputs
+from faultflow.scan.sharing import (
+    pin_bit,
+    pin_location,
+    pin_sharing,
+    shared_scan_inputs,
+)
 from faultflow.scan.stil import write_stil
 from faultflow.scan.tester_program import check_chip_setup, chip_of, cycles
 from faultflow.scan.shift_controls import (
@@ -893,11 +898,10 @@ class Runner:
         so_base = self.cfg.scan.scan_out if scan_out is None else scan_out
         se_name = self.cfg.scan.scan_enable if scan_enable is None else scan_enable
         do_techmap = self.cfg.scan.run_techmap if run_techmap is None else run_techmap
-        sharing = PinSharing(
-            self.cfg.scan.share_scan_in,
-            self.cfg.scan.share_scan_out,
-            self.cfg.scan.share_scan_enable,
-        )
+        try:
+            sharing = pin_sharing(self.cfg)
+        except ScanError as exc:
+            raise RunnerError(str(exc)) from exc
 
         if dry_run:
             # The wrapped netlist only in a scratch file: a dry run writes nothing.
@@ -1168,10 +1172,13 @@ class Runner:
         latest = manifest.get("latest_check")
         if not isinstance(latest, dict) or latest.get("status") != "PASS":
             raise RunnerError("run scan-check successfully before scan-compress")
-        if manifest.get("shared"):
+        raw_shared = manifest.get("shared")
+        shared: dict[str, Any] = raw_shared if isinstance(raw_shared, dict) else {}
+        if shared.get("scan_inputs"):
             raise RunnerError(
-                "scan compression doesn't combine with scan on functional pins "
-                "([scan] share_scan_in, share_scan_out, share_scan_enable) yet"
+                "ff.py scan loaded the chains through the shared pins themselves "
+                "([scan] share_scan_in, with no [compression] then): run ff.py scan "
+                "again"
             )
 
         raw_scan_in_ports = manifest.get("scan_inputs", [])
@@ -1180,6 +1187,7 @@ class Runner:
             if isinstance(raw_scan_in_ports, list)
             else []
         )
+        channel_pins = [str(pin) for pin in shared.get("channel_inputs", [])]
         clock_port = self.cfg.compression.clock or self._default_clock_port(
             manifest, generic_json
         )
@@ -1211,6 +1219,27 @@ class Runner:
             if bypass_select
             else {}
         )
+        shared_select = False
+        if channel_pins:
+            wanted = self.cfg.compression.channels
+            if bypass_select:
+                wanted = max(wanted, len(scan_in_ports))
+            if len(channel_pins) < wanted:
+                raise RunnerError(
+                    f"ff.py scan shared {len(channel_pins)} input pin(s), the "
+                    f"compression needs {wanted}: run ff.py scan again"
+                )
+            if bypass_select:
+                # Chain i's plain head is pin i, and the bypass pin may be a pin too.
+                bypass_heads = dict(zip(scan_in_ports, channel_pins))
+                shared_select = self._shared_bypass_pin(
+                    manifest, generic_json, bypass_select, channel_pins
+                )
+        if "[" in bypass_select and not shared_select:
+            raise RunnerError(
+                f"[compression] bypass_port: {bypass_select} names a bit of a bus, "
+                "which only a pin of the chip can be, with [scan] share_scan_in"
+            )
         try:
             _, decompressor = insert_continuous_compression(
                 generic_json,
@@ -1229,6 +1258,8 @@ class Runner:
                 extest_heads=extest_heads,
                 bypass_select=bypass_select,
                 bypass_heads=bypass_heads,
+                channel_pins=channel_pins,
+                shared_select=shared_select,
             )
         except (ScanError, ValueError) as exc:
             raise RunnerError(str(exc)) from exc
@@ -1298,6 +1329,34 @@ class Runner:
             + compacted
         )
 
+    def _shared_bypass_pin(
+        self,
+        manifest: dict[str, Any],
+        generic_json: Path,
+        bypass_port: str,
+        channel_pins: list[str],
+    ) -> bool:
+        """Whether [compression] bypass_port names an input pin of the chip, which
+        then chooses the bypass; False for a pin of its own."""
+        data = json.loads(generic_json.read_text(encoding="utf-8"))
+        module = data["modules"][str(manifest["top"])]
+        if pin_location(module, bypass_port) is None:
+            return False
+        try:
+            net = pin_bit(module, bypass_port, "input")
+        except ScanError as exc:
+            raise RunnerError(f"[compression] bypass_port: {exc}") from exc
+        taken = [*channel_pins, str(manifest["scan_enable"])]
+        if manifest.get("test_mode_port"):
+            taken.append(str(manifest["test_mode_port"]))
+        clocks = set(manifest_clock_net_ids(manifest))
+        if bypass_port in taken or net in clocks:
+            raise RunnerError(
+                f"[compression] bypass_port: {bypass_port} is a clock or already "
+                "carries the scan path"
+            )
+        return True
+
     def scan_compact(self) -> str:
         """Insert the static XOR-tree space compactor
         (``faultflow.scan.compaction.insert_compaction``) around the already
@@ -1350,11 +1409,15 @@ class Runner:
         if liberty is None or not liberty.exists():
             raise RunnerError(f"liberty file not found: {liberty}")
         generic_json = Path(str(manifest["generic_json"]))
-        if manifest.get("shared"):
+        raw_shared = manifest.get("shared")
+        shared: dict[str, Any] = raw_shared if isinstance(raw_shared, dict) else {}
+        if shared.get("scan_outputs"):
             raise RunnerError(
-                "scan compaction doesn't combine with scan on functional pins "
-                "([scan] share_scan_in, share_scan_out, share_scan_enable) yet"
+                "ff.py scan unloaded the chains through the shared pins themselves "
+                "([scan] share_scan_out, with no [compaction] then): run ff.py scan "
+                "again"
             )
+        muxed = list(shared.get("channel_outputs", []))
         raw_scan_out_ports = manifest.get("scan_outputs", [])
         scan_out_ports = (
             [str(p) for p in raw_scan_out_ports]
@@ -1382,12 +1445,23 @@ class Runner:
         _, _, extest_tails = plain_extest_ports(manifest)
         # With the bypass (the decompressor's pin, or [compaction] bypass alone),
         # every chain's end is a plain output too.
+        bypassed = decompressor is not None and bool(decompressor.bypass_heads)
         bypass_tails = (
             {name: extest_tails.get(name, f"{name}_byp") for name in scan_out_ports}
-            if self.cfg.compaction.bypass
-            or (decompressor is not None and decompressor.bypass_heads)
+            if self.cfg.compaction.bypass or bypassed
             else {}
         )
+        mux_inputs = [str(record["input"]) for record in muxed]
+        if muxed:
+            # The shared pins show the compactor's channels, and with the
+            # decompressor's bypass chain i's end on pin i, by its pin.
+            wanted = max(channels, len(scan_out_ports)) if bypassed else channels
+            if len(muxed) < wanted:
+                raise RunnerError(
+                    f"ff.py scan shared {len(muxed)} output pin(s), the compaction "
+                    f"needs {wanted}: run ff.py scan again"
+                )
+            bypass_tails = {}
         try:
             _, compaction_map = insert_compaction(
                 generic_json,
@@ -1401,6 +1475,7 @@ class Runner:
                 decompressor=decompressor,
                 extest_tails=extest_tails,
                 bypass_tails=bypass_tails,
+                mux_inputs=mux_inputs,
             )
         except (ScanError, ValueError) as exc:
             raise RunnerError(str(exc)) from exc
@@ -1427,6 +1502,9 @@ class Runner:
             compaction_entry["extest_tails"] = dict(compaction_map.extest_tails)
         if compaction_map.bypass_tails:
             compaction_entry["bypass_tails"] = dict(compaction_map.bypass_tails)
+        if muxed:
+            compaction_entry["pins"] = [str(record["pin"]) for record in muxed]
+            compaction_entry["mux_inputs"] = mux_inputs
         manifest["compaction"] = compaction_entry
         structural = check_compaction_structure(manifest, Path(self.cfg.cell_lib))
         errors = list(structural.errors)
@@ -2045,10 +2123,14 @@ class Runner:
         # test mode off must be enough to keep the chains from shifting. Where the
         # test mode is a net a setup program sets (a TDR), the shared scan enable is
         # held at 0 instead, since the random vectors may toggle the TAP.
-        shared = manifest.get("shared")
-        enable = shared.get("scan_enable") if isinstance(shared, dict) else None
+        raw_shared = manifest.get("shared")
+        shared: dict[str, Any] = raw_shared if isinstance(raw_shared, dict) else {}
+        enable = shared.get("scan_enable")
         functional = set(shared_scan_inputs(manifest))
         scan_extra = {name: False for name in scan_inputs if name not in functional}
+        # What a compactor drives shared outputs' muxes through: unused in function.
+        for record in shared.get("channel_outputs", []):
+            scan_extra[str(record["input"])] = False
         if not enable or not enable["test_mode_is_input"]:
             scan_extra[str(manifest["scan_enable"])] = False
         else:
@@ -3516,10 +3598,11 @@ class Runner:
             )
         raw_shared = manifest.get("shared")
         shared: dict[str, Any] = raw_shared if isinstance(raw_shared, dict) else {}
+        driven = ("scan_inputs", "channel_inputs", "scan_enable")
         if (
             self.cfg.fault_model.model == "transition"
             and self.cfg.fault_model.launch == "los"
-            and (shared.get("scan_inputs") or shared.get("scan_enable"))
+            and any(shared.get(key) for key in driven)
         ):
             # The launch shift drives the shared pins with the launch bits and 1,
             # not the values they hold in the capture, which the two-frame view

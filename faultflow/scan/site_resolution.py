@@ -54,6 +54,20 @@ class _SharedPath:
     branches: Mapping[tuple[str, str], str] = field(default_factory=dict)
 
 
+def _readers(module: Mapping[str, Any], net: int) -> int:
+    """The places `net` is read: cell input pins and output port bits."""
+    count = 0
+    for cell in module.get("cells", {}).values():
+        directions = cell.get("port_directions", {})
+        for pin, bits in cell.get("connections", {}).items():
+            if directions.get(pin) != "output":
+                count += sum(1 for bit in bits if bit == net)
+    for port in module.get("ports", {}).values():
+        if port.get("direction") == "output":
+            count += sum(1 for bit in port.get("bits", []) if bit == net)
+    return count
+
+
 def _shared_path(module: Mapping[str, Any], manifest: Mapping[str, Any]) -> _SharedPath:
     shared = manifest.get("shared")
     if not isinstance(shared, dict):
@@ -70,6 +84,20 @@ def _shared_path(module: Mapping[str, Any], manifest: Mapping[str, Any]) -> _Sha
         for pin, bits in cells.get(mux, {}).get("connections", {}).items():
             if bits == [chain.get("scan_out_net")]:
                 branches[(str(mux), pin)] = "scan_chain"
+    # A decompressor's channel pins: where the chip's logic reads one in more than
+    # one place, the pin's own net is the chain test's too -- a fault on it spoils
+    # the load, which the grade of the core takes as it should be.
+    for pin in shared.get("channel_inputs", []):
+        net = pin_bit(module, str(pin), "input")
+        if _readers(module, net) > 1:
+            stems[net] = "scan_chain"
+    # What a compactor drives the muxes of shared outputs through.
+    for output in shared.get("channel_outputs", []):
+        driven = pin_bit(module, str(output["input"]), "input")
+        stems[driven] = "scan_chain"
+        for pin, bits in cells.get(output["mux"], {}).get("connections", {}).items():
+            if bits == [driven]:
+                branches[(str(output["mux"]), pin)] = "scan_chain"
     enable_net = None
     record = shared.get("scan_enable")
     if record:
