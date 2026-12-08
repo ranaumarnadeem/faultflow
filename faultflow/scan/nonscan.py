@@ -81,7 +81,7 @@ from faultflow.coverage.site_key import SiteProvenance, canonical_site_key
 from faultflow.scan.errors import ScanError
 from faultflow.scan.manifest import manifest_clock_net_ids, manifest_clock_off_states
 from faultflow.scan.setup import SetupCycle, check_setup
-from faultflow.scan.setup_sim import SetupSimulator, changed_by
+from faultflow.scan.setup_sim import FaultReplay, SetupSimulator
 from faultflow.scan.stitch import PARSED_CONST_NETS
 
 NONSCAN_REASON = "nonscan_policy"
@@ -445,6 +445,7 @@ def _setup_faults(
             if isinstance(bit, int):
                 readers.setdefault(bit, set()).add((cone_flop.instance, pin))
     faults: set[tuple[str, str]] = set()
+    replay = FaultReplay(sim, program.cycles, program.clock_off, held)
     for net in sorted(known_nets):
         driver = netlist.drivers.get(net)
         sites: list[tuple[str | None, str | None]] = []
@@ -466,10 +467,7 @@ def _setup_faults(
                     input_pin=str(reader_pin),
                 )
             for stuck in (0, 1):
-                fault = (net, reader, reader_pin, stuck)
-                if changed_by(
-                    sim, program.cycles, program.clock_off, held, programmed, fault
-                ):
+                if replay.changes((net, reader, reader_pin, stuck), programmed):
                     faults.add((canonical_site_key(where), f"sa{stuck}"))
     return faults
 
