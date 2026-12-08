@@ -63,6 +63,10 @@ struct ScanPatternRequest {
   // and unsampled, like the load: faults that change what it loads aren't
   // credited (faultflow/scan/nonscan.py). Empty: none.
   std::vector<SetupCycle> setup_cycles;
+  // Scan inputs that are functional inputs too (scan on functional pins): the
+  // launch and capture drive them from capture_pi_values instead of 0. Empty:
+  // every scan input is 0 there.
+  std::vector<std::string> functional_scan_inputs;
 };
 
 // Returns true if clock i should be pulsed during the launch/capture window.

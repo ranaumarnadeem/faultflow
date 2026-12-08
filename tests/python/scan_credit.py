@@ -27,6 +27,7 @@ from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.manifest import manifest_clock_off_states, manifest_clock_ports
 from faultflow.scan.pattern_export import scan_pattern_from_dict
 from faultflow.scan.setup import setup_request
+from faultflow.scan.sharing import shared_scan_inputs
 from faultflow.scan.site_resolution import build_site_key_index, fault_type_to_sa_code
 from faultflow.scan.x_mask import _net_of_name, recorded_x_mask
 
@@ -55,9 +56,8 @@ def credit_not_reproduced(
     (`campaign_type`: "scan_extest" for the real wrapper's EXTEST) credits that
     none of the exported patterns in `patterns_path` detects in the full protocol
     on the scanned netlist. `loc` replays launch-on-capture patterns (two capture
-    pulses); launch-on-shift patterns don't carry their launch shift and can't be
-    replayed from the file. Each pattern is replayed after its own preamble, or
-    `preamble` clock pulses when given."""
+    pulses); a launch-on-shift pattern carries its launch shift. Each pattern is
+    replayed after its own preamble, or `preamble` clock pulses when given."""
     grader = _grader(
         cfg, patterns_path, loc=loc, preamble=preamble, campaign_type=campaign_type
     )
@@ -230,6 +230,9 @@ def _grader(
             faults=specs,
             unsupported_policy=unsupported,
             loc_two_capture=loc,
+            # A launch-on-shift pattern carries its launch shift.
+            los_two_capture=pattern.launch == "los",
+            los_launch_scan_in=pattern.launch_scan_in,
             blackbox_instances=blackboxes,
             unload_mask=mask,
             preamble_cycles=(pattern.preamble_cycles if preamble is None else preamble),
@@ -239,6 +242,7 @@ def _grader(
             # alone pulse at its launch and capture.
             clock_off_states=[bool(v) for v in manifest_clock_off_states(manifest)],
             active_clock_ports=list(pattern.capture_clocks or []),
+            functional_scan_inputs=shared_scan_inputs(manifest),
         )
         return {
             int(dict(lane)["fault_index"])
@@ -565,6 +569,7 @@ def soc_credit_not_reproduced(
                 setup_cycles=setup_request(pattern.setup),
                 clock_off_states=[bool(v) for v in manifest_clock_off_states(manifest)],
                 active_clock_ports=list(pattern.capture_clocks or []),
+                functional_scan_inputs=shared_scan_inputs(manifest),
             )
             found |= {
                 owners[int(dict(lane)["fault_index"])]

@@ -91,6 +91,7 @@ from faultflow.scan.nonscan import (
     settled_sites,
 )
 from faultflow.scan.setup import SetupCycle, setup_request
+from faultflow.scan.sharing import shared_scan_inputs
 from faultflow.scan.shift_controls import reset_holds
 from faultflow.scan.ring_generator import SeedProgram, continuous_seed_program
 from faultflow.scan.verify import reduced_protocol_matches
@@ -516,6 +517,7 @@ def _protocol_fault_sim_kwargs(
         "scan_enable_port": str(ctx.manifest["scan_enable"]),
         "scan_input_ports": [str(name) for name in scan_inputs],
         "scan_output_ports": [str(name) for name in scan_outputs],
+        "functional_scan_inputs": shared_scan_inputs(ctx.manifest),
         # No credit where a blackbox output's unknown value lands: its functional
         # outputs aren't compared, nor its unload bits (pattern.unload_mask).
         "functional_output_ports": _observed_outputs(ctx),

@@ -492,6 +492,12 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
     the scan manifest (chains, wrappers) and the sky130 Verilog."""
     if base.liberty is None:
         raise ProjectError("the SoC glue needs [design] liberty to synthesize")
+    scan = base.scan
+    if scan.share_scan_in or scan.share_scan_out or scan.share_scan_enable:
+        raise ProjectError(
+            "[scan] pin sharing (share_scan_in, share_scan_out, share_scan_enable) "
+            "isn't supported in a SoC project"
+        )
     cfg = soc_scope(project, base, out)
     cfg.ensure_workspace()
     access = project.soc.test_access

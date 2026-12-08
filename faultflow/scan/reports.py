@@ -90,6 +90,8 @@ def manifest_from_result(
         "scan_inputs": result.scan_inputs,
         "scan_outputs": result.scan_outputs,
         "scan_enable": result.scan_enable,
+        # Scan on functional pins (faultflow.scan.sharing).
+        **({"shared": dict(result.shared)} if result.shared else {}),
         "max_chain_length": max((chain.length for chain in result.chains), default=0),
         "min_chain_length": min((chain.length for chain in result.chains), default=0),
         "chains": [

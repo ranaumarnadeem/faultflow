@@ -20,6 +20,16 @@ from faultflow.scan.clock_gates import (
     path_cells,
 )
 from faultflow.scan.errors import ScanError
+from faultflow.scan.sharing import (
+    SE_GATE,
+    SHARED_ATTR,
+    TAIL_MUX,
+    PinSharing,
+    check_sharing,
+    mode_mux_readers,
+    pin_bit,
+    pin_location,
+)
 
 SCAN_CELL_TYPE = "$scanff_faultflow"
 YOSYS_SCAN_CELL_TYPE = "\\$scanff_faultflow"
@@ -175,8 +185,12 @@ class ScanStitchResult(ScanPlan):
     clock_ports: list[str] = dataclasses.field(default_factory=list)
     clock_paths: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
     # The test-mode input a falling-edge flop's clock is turned by
-    # (_TestModeClocks), held at 1 in every scan test; None: no such flop.
+    # (_TestModeClocks) or the shared scan enable is gated with, held at 1 in every
+    # scan test; None: neither.
     test_mode_port: str | None = None
+    # Scan on functional pins (faultflow.scan.sharing): what the manifest's
+    # ``shared`` block records; empty without it.
+    shared: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 def _clock_paths(flops: Sequence["_EligibleFF"]) -> dict[str, dict[str, Any]]:
@@ -750,6 +764,9 @@ class _TestModeClocks:
         self.cell_map = cell_map
         self.port = port
         self.port_net: int | None = None
+        # False when the test mode is a net of the design (a test-access TDR's),
+        # which a test setup program sets, not an input the test holds.
+        self.is_port = True
         self.roles: dict[str, Any] = {}
         self.complement: dict[str, int] = {}  # by library: INV(test mode)
 
@@ -787,7 +804,16 @@ class _TestModeClocks:
     def _test_mode(self, next_id: int) -> tuple[int, int]:
         if self.port_net is None:
             port = (self.module.get("ports") or {}).get(self.port)
-            if port is None:
+            net = (self.module.get("netnames") or {}).get(self.port)
+            if port is None and net is not None:
+                bits = net.get("bits") or []
+                if len(bits) != 1 or not isinstance(bits[0], int):
+                    raise ScanError(
+                        f"[scan] test_mode_port {self.port} is a net of the design "
+                        "that isn't one bit"
+                    )
+                self.port_net, self.is_port = int(bits[0]), False
+            elif port is None:
                 self.port_net = next_id
                 next_id += 1
                 _add_port(self.module, self.port, "input", self.port_net)
@@ -817,6 +843,11 @@ class _TestModeClocks:
             self._add(name, "inv", ff.library, {"a": pin_net}, out)
             return _ClockTurn(out, (name,), (out,)), next_id + 1
         test_mode, next_id = self._test_mode(next_id)
+        if not self.is_port:
+            raise ScanError(
+                f"{ff.instance} captures on a falling edge, which test mode turns: "
+                f"[scan] test_mode_port must be an input, and {self.port} is a net"
+            )
         other = test_mode
         if ff.negedge:
             if ff.library not in self.complement:
@@ -991,6 +1022,7 @@ def _build_plan(
     scan_enable_bit: int,
     scan_in_bits: list[int],
     allow_empty: bool = False,
+    sharing: PinSharing = PinSharing(),
 ) -> ScanPlan:
     if not eligible and allow_empty:
         _check_names_free(module, [scan_enable])
@@ -1041,7 +1073,16 @@ def _build_plan(
     scan_inputs, scan_outputs = scan_port_names(
         chain_count, scan_in_base, scan_out_base
     )
-    _check_names_free(module, [*scan_inputs, *scan_outputs, scan_enable])
+    added = [
+        *([] if sharing.scan_inputs else scan_inputs),
+        *([] if sharing.scan_outputs else scan_outputs),
+        *([] if sharing.scan_enable else [scan_enable]),
+    ]
+    _check_names_free(module, added)
+    if sharing.scan_inputs:
+        scan_inputs = list(sharing.scan_inputs[:chain_count])
+    if sharing.scan_outputs:
+        scan_outputs = list(sharing.scan_outputs[:chain_count])
 
     records: list[ScanCellRecord] = []
     chains: list[ScanChainRecord] = []
@@ -1212,19 +1253,38 @@ def _plan(
     nonscan_cells: Sequence[str],
     wrapper_chains: int | None,
     holds: Mapping[str, int] | None = None,
+    sharing: PinSharing = PinSharing(),
 ) -> tuple[ScanPlan, list[_EligibleFF], int, int]:
     """The scan plan of ``module`` -- its core flops on the requested chains, an IEEE
     1500 wrapper's on chains of their own -- every eligible flop, the scan enable's
-    net, and the first net id the plan leaves free."""
+    net, and the first net id the plan leaves free. ``sharing``: the pins the scan
+    path shares; the scan enable's net is then the core's, which stitching drives."""
     eligible, ineligible = _collect_ffs(module, cell_map, nonscan_cells, holds)
     core, wrapper = _split_wrapper(eligible)
+    if sharing and wrapper:
+        raise ScanError(
+            "[scan] pin sharing (share_scan_in, share_scan_out, share_scan_enable) "
+            "doesn't combine with an IEEE 1500 wrapper's chains"
+        )
     chain_count = (
         _chain_count_from_options(_domain_sizes(core), scan_chains, max_chain_length)
         if core or not wrapper
         else 0
     )
+    if sharing:
+        check_sharing(
+            module,
+            sharing,
+            chain_count,
+            {net for ff in eligible for net in (ff.clock_net, ff.pin_clock_net)},
+            {ff.async_net for ff in eligible if ff.async_kind},
+        )
     next_id = _next_net_id(module)
     scan_in_bits = [next_id + index for index in range(chain_count)]
+    if sharing.scan_inputs:
+        scan_in_bits = [
+            pin_bit(module, pin, "input") for pin in sharing.scan_inputs[:chain_count]
+        ]
     scan_enable_bit = next_id + chain_count
     plan = _build_plan(
         top=top,
@@ -1239,6 +1299,7 @@ def _plan(
         scan_enable_bit=scan_enable_bit,
         scan_in_bits=scan_in_bits,
         allow_empty=bool(wrapper),
+        sharing=sharing,
     )
     count = wrapper_chain_count(
         len(wrapper),
@@ -1297,6 +1358,7 @@ def plan_scan_json(
     *,
     wrapper_chains: int | None = None,
     holds: Mapping[str, int] | None = None,
+    sharing: PinSharing = PinSharing(),
 ) -> ScanPlan:
     data = _load_json(netlist_json)
     cell_map = _load_json(cell_map_json)
@@ -1309,10 +1371,11 @@ def plan_scan_json(
         max_chain_length,
         scan_in_base,
         scan_out_base,
-        scan_enable,
+        sharing.scan_enable or scan_enable,
         nonscan_cells,
         wrapper_chains,
         holds,
+        sharing,
     )
     return plan
 
@@ -1450,6 +1513,7 @@ def stitch_scan_json(
     wrapper_chains: int | None = None,
     holds: Mapping[str, int] | None = None,
     test_mode_port: str = DEFAULT_TEST_MODE_PORT,
+    sharing: PinSharing = PinSharing(),
 ) -> ScanStitchResult:
     """``netlist_json`` scanned into ``output_json``: its core flops on the requested
     chains; an IEEE 1500 wrapper's flops (faultflow.wrap) on chains of their own,
@@ -1457,7 +1521,8 @@ def stitch_scan_json(
     each no longer than the longest core chain. A wrapper an IEEE 1500 WSP controls
     gets its serial instructions' path through those chains
     (faultflow.wrap.wsp.link_wsp). A flop capturing on its clock's falling edge is
-    scanned on test mode (_TestModeClocks, input ``test_mode_port``)."""
+    scanned on test mode (_TestModeClocks, input ``test_mode_port``). ``sharing``:
+    scan on functional pins (faultflow.scan.sharing)."""
     from faultflow.wrap.errors import WrapError  # wrap imports scan
     from faultflow.pdk.roles import library_roles
     from faultflow.wrap.wsp import link_wsp, wsp_of
@@ -1476,14 +1541,17 @@ def stitch_scan_json(
         max_chain_length,
         scan_in_base,
         scan_out_base,
-        scan_enable,
+        sharing.scan_enable or scan_enable,
         nonscan_cells,
         wrapper_chains,
         holds,
+        sharing,
     )
-    for chain in plan.chains:
-        _add_port(stitched_module, chain.scan_in, "input", chain.scan_in_net)
-    _add_port(stitched_module, plan.scan_enable, "input", scan_enable_bit)
+    if not sharing.scan_inputs:
+        for chain in plan.chains:
+            _add_port(stitched_module, chain.scan_in, "input", chain.scan_in_net)
+    if not sharing.scan_enable:
+        _add_port(stitched_module, plan.scan_enable, "input", scan_enable_bit)
 
     cells = stitched_module["cells"]
     by_instance = {ff.instance: ff for ff in eligible}
@@ -1492,6 +1560,18 @@ def stitch_scan_json(
     # touch thousands of FFs on real designs).
     mux_next_id = free_id
     test_clocks = _TestModeClocks(stitched_module, cell_map, test_mode_port)
+    shared: dict[str, Any] = {}
+    if sharing.scan_enable:
+        shared["scan_enable"], mux_next_id = _gate_scan_enable(
+            stitched_module,
+            cell_map,
+            test_clocks,
+            sharing.scan_enable,
+            scan_enable_bit,
+            mux_next_id,
+        )
+    if sharing.scan_inputs:
+        shared["scan_inputs"] = list(plan.scan_inputs)
     turns: dict[str, _ClockTurn] = {}
     for record in plan.cells:
         ff = by_instance[record.instance]
@@ -1572,8 +1652,19 @@ def stitch_scan_json(
             "connections": connections,
         }
 
-    for chain in plan.chains:
-        _add_port(stitched_module, chain.scan_out, "output", chain.scan_out_net)
+    if sharing.scan_outputs:
+        shared["scan_outputs"] = {}
+        for chain in plan.chains:
+            shared["scan_outputs"][chain.scan_out], mux_next_id = _splice_tail_mux(
+                stitched_module,
+                cell_map,
+                chain,
+                scan_enable_bit,
+                mux_next_id,
+            )
+    else:
+        for chain in plan.chains:
+            _add_port(stitched_module, chain.scan_out, "output", chain.scan_out_net)
     gate_pins = _open_clock_gates(stitched_module, cell_map, plan, scan_enable_bit)
     try:
         link_wsp(
@@ -1630,8 +1721,114 @@ def stitch_scan_json(
                 if ff.instance in scanned
             ]
         ),
-        test_mode_port=test_mode_port if test_clocks.used else None,
+        test_mode_port=(
+            test_mode_port if test_clocks.used and test_clocks.is_port else None
+        ),
+        shared=shared,
     )
+
+
+def _role(
+    module: dict[str, Any],
+    cell_map: dict[str, Any],
+    name: str,
+    role: str,
+    tag: str,
+    inputs: dict[str, int | str],
+    out: int,
+) -> None:
+    """Add the library's ``role`` cell ``name`` for pin sharing."""
+    from faultflow.pdk.roles import PdkError, library_roles, role_cell
+
+    try:
+        module["cells"][name] = role_cell(
+            library_roles(cell_map), role, {SHARED_ATTR: tag}, inputs, {"out": out}
+        )
+    except PdkError as exc:
+        raise ScanError(f"pin sharing needs the library's {role}: {exc}") from exc
+
+
+def _gate_scan_enable(
+    module: dict[str, Any],
+    cell_map: dict[str, Any],
+    test_clocks: _TestModeClocks,
+    pin: str,
+    core_net: int,
+    next_id: int,
+) -> tuple[dict[str, Any], int]:
+    """The shared scan enable: the core's (``core_net``) is the pin AND the test
+    mode. What the manifest records, and the next free net id."""
+    pin_net = pin_bit(module, pin, "input")
+    test_mode, next_id = test_clocks._test_mode(next_id)
+    _role(
+        module,
+        cell_map,
+        SE_GATE,
+        "and2",
+        "scan_enable",
+        {"a": test_mode, "b": pin_net},
+        core_net,
+    )
+    record = {
+        "pin": pin,
+        "gate": SE_GATE,
+        "test_mode": test_clocks.port,
+        "test_mode_is_input": test_clocks.is_port,
+    }
+    return record, next_id
+
+
+def _splice_tail_mux(
+    module: dict[str, Any],
+    cell_map: dict[str, Any],
+    chain: ScanChainRecord,
+    core_enable: int,
+    next_id: int,
+) -> tuple[str, int]:
+    """Unload ``chain`` through the output pin its scan_out names: a mux passing the
+    chain's last Q while the scan enable is on, the pin's logic otherwise -- on the
+    core side of its boundary-scan mode mux where there is one. The mux's name and the
+    next free net id."""
+    found = pin_location(module, chain.scan_out)
+    assert found is not None  # check_sharing resolved it
+    port, index = found
+    name = TAIL_MUX.format(index=chain.index)
+    muxed = next_id
+    next_id += 1
+    before = module.get("netnames", {}).get(f"{port}_pre_bsr")
+    if before is not None:  # a boundary register: mux what its mode mux reads
+        core = before["bits"][index]
+        readers = mode_mux_readers(module, core)
+        if not readers:
+            raise ScanError(
+                f"{chain.scan_out}: no boundary-scan mode mux reads its core side"
+            )
+        _role(
+            module,
+            cell_map,
+            name,
+            "mux2",
+            "scan_out",
+            {"a0": core, "a1": chain.scan_out_net, "s": core_enable},
+            muxed,
+        )
+        for cell, pin, position in readers:
+            module["cells"][cell]["connections"][pin][position] = muxed
+        return name, next_id
+    core = module["ports"][port]["bits"][index]
+    _role(
+        module,
+        cell_map,
+        name,
+        "mux2",
+        "scan_out",
+        {"a0": core, "a1": chain.scan_out_net, "s": core_enable},
+        muxed,
+    )
+    module["ports"][port]["bits"][index] = muxed
+    if port in module.get("netnames", {}):
+        module["netnames"][port]["bits"] = list(module["ports"][port]["bits"])
+    return name, next_id
 
 
 def _open_clock_gates(

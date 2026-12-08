@@ -118,6 +118,28 @@ TEST_CASE("a setup program runs fault-free", "[scan][setup]") {
   REQUIRE(lanes.at(1).outcome == ScanProtocolFaultOutcome::PASS);
 }
 
+TEST_CASE("a functional scan input keeps the capture's value",
+          "[scan][shared][reference]") {
+  // D0 listed as a scan input: 0 in the capture, unless it is a functional input
+  // too (scan on functional pins).
+  ScanPatternRequest request = capture_request();
+  request.setup_cycles = load_then_update();
+  request.scan_input_ports = {"D0"};
+  const auto forced = simulate_scan_pattern(
+      test::fixture_path("tiny_scan_setup.json"), test::cell_map_path(), request,
+      "fail");
+  REQUIRE(forced.unload_seqs.at(0) == std::vector<bool>{false});
+  request.functional_scan_inputs = {"D0"};
+  const auto kept = simulate_scan_pattern(
+      test::fixture_path("tiny_scan_setup.json"), test::cell_map_path(), request,
+      "fail");
+  REQUIRE(kept.unload_seqs.at(0) == std::vector<bool>{true});
+  REQUIRE(scan_observations_equal(
+      simulate_scan_pattern_bit_parallel(test::fixture_path("tiny_scan_setup.json"),
+                                         test::cell_map_path(), request, "fail"),
+      kept));
+}
+
 TEST_CASE("a setup program can only pulse a scan clock", "[scan][setup]") {
   const auto error_of = [](const ScanPatternRequest& request) -> std::string {
     try {

@@ -8,6 +8,7 @@ from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.manifest import manifest_clock_off_states, manifest_clock_ports
 from faultflow.scan.protocol import ScanPattern
 from faultflow.scan.setup import setup_request
+from faultflow.scan.sharing import shared_scan_inputs
 
 
 def reduced_protocol_matches(
@@ -103,6 +104,7 @@ def verify_golden_scan_protocol(
             preamble_cycles=pattern.preamble_cycles,
             shift_pi_values=pattern.shift_pi_values,
             setup_cycles=setup_request(pattern.setup),
+            functional_scan_inputs=shared_scan_inputs(manifest),
         )
     )
     real_po_values = dict(result.get("real_po_values", {}))

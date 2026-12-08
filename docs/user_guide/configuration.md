@@ -217,7 +217,10 @@ scan-in, scan-enable or async set/reset. The report lists the cells
 | `scan_in` | `scan_in` | Scan input port base name |
 | `scan_out` | `scan_out` | Scan output port base name |
 | `scan_enable` | `scan_en` | Scan enable port name |
-| `test_mode_port` | `scan_test_mode` | Test-mode input a falling-edge flop (a negedge cell, or one behind an inverted clock) is scanned on: its rising-edge scan cell reads its clock through an XOR with it, so it captures on the falling edge in function (0) and on the rising edge in every scan test, which holds it at 1. Added only where such a flop is scanned; an input of the design by that name is used as is |
+| `test_mode_port` | `scan_test_mode` | Test-mode input a falling-edge flop (a negedge cell, or one behind an inverted clock) is scanned on: its rising-edge scan cell reads its clock through an XOR with it, so it captures on the falling edge in function (0) and on the rising edge in every scan test, which holds it at 1. Added only where such a flop is scanned; an input of the design by that name is used as is. With `share_scan_enable` it also gates the scan enable (see below) |
+| `share_scan_in` | (none) | Input pin bits the chains load through, chain 0 first (`ctl[0], ctl[1]`): [scan on functional pins](#scan-on-functional-pins) |
+| `share_scan_out` | (none) | Output pin bits the chains unload through, chain 0 first |
+| `share_scan_enable` | (none) | The input pin bit that is the scan enable, gated with `test_mode_port` |
 | `run_techmap` | `true` | Run the Sky130 scan-cell techmap after stitching |
 | `golden_engine` | `bit_parallel` | The engine the golden gate replays each scan ATPG candidate on: the full scan protocol on the scanned netlist, fault-free, whose outputs and unloads must match what the reduced ATPG view expects. `bit_parallel` or `scalar` (the scalar reference simulator, about 3x slower). Both give the same replay, so coverage and patterns don't change |
 | `nonscan_cells` | (none) | Instance-name globs, e.g. `u_tap__*, u_sib_*`: flip-flops left out of scan on purpose, like a JTAG TAP and its IJTAG network that `ff.py jtag` tests through TCK. Each must hold still for the whole scan test: either a `hold` input keeps its clear or preset active, and the scan view ties its output at the value that forces, or the `test_setup` program loads it and it holds that value through the test (its clock held, its enable held off, or its D tracing back to that value, its own output through a mux a held input selects, say: a *programmed* flop, tied at that value), or its clock is held and nothing free can reset it, and its output is unknown, masked like an unknown blackbox output, or it *settles*: a scan clock clocks it, the holds keep its clear and preset inactive, and its D traces to holds, constants and other settled flops (a reset synchronizer with `rst_n` held inactive). A settled flop is tied at the value it settles to, every pattern starts with the pulses that settle it (`preamble_cycles`), and its own faults are `excluded_reset`. One that changes but that nothing sees -- its output reaches no output port and no cell but gates and other such flops, through gates the holds and the programmed and settled flops don't block -- is *isolated*: unknown, like a held clock's (an IEEE 1500 WSP's bypass register in WS_EXTEST, behind the WSO mux its instruction deselects). Anything else is an error. The other non-scan flops' faults, and those only they see, are `excluded_jtag`; a glob selects settled flops or others, not both |
@@ -225,6 +228,41 @@ scan-in, scan-enable or async set/reset. The report lists the cells
 | `test_setup` | (none) | A test setup program (JSON, see below): the cycles a tester applies before every scan pattern to put the chip in its test mode, a test-mode register loaded through ports of its own, say. Each cycle sets every input (0 if it doesn't name it) and may pulse scan clocks; FaultFlow grades every pattern after it, fault-free, and the non-scan flops it leaves at a value they hold are *programmed* (`nonscan_cells`). A stuck-at that would change what it loads into one is `excluded_jtag`, like those that would let one go during the test. With scan compression or compaction the program is the same: it names the composed chip's pins and, with a decompressor, never pulses a clock with the scan enable at 1 |
 | `scan_test_access` | `false` | The test instruments' flops (a JTAG TAP, the IJTAG network: a flop clocked from `[jtag] tck`, an instance of a JTAG category of the `[autombist]` manifest, a `warptap_*` cell) are scan flops on purpose. They are tested through TCK by `ff.py jtag`, so without this key `ff.py scan` and `scan-check` refuse one on a scan chain: keep them out with `nonscan_cells` and `hold`. Set by `--scan-tap` / `-scan_tap`; `ff.py scan` then records them in the scan manifest (`test_access_scanned`) |
 | `shift_controls` | `fail` | What `scan-check` does with a scan flop whose asynchronous clear or preset isn't held inactive while the chains shift: fail (`fail`), or pass with a warning (`warn`), for resets you have checked yourself. On a real chip a scan flop's clear and preset act during shift too, but FaultFlow's simulation turns them off, so that flop's patterns wouldn't unload what FaultFlow expects. Held inactive means traced through buffers, inverters, gates a held input sets, muxes a held select steers and any other cell whose held inputs fix its output, to constants, held inputs and settled, forced or programmed `nonscan_cells` flops. The held inputs are scan enable (at 1), `hold`, and any input that reaches a scan flop's clear or preset through buffers and inverters alone, which the scan test holds inactive by itself (`rst_n`, or `rst` through an inverter). A scanned reset synchronizer, or a reset from an input the patterns set, isn't held: list the synchronizer's flops in `nonscan_cells`, hold the input, or gate the reset in the RTL with scan enable or a held test-mode input |
+
+### Scan on functional pins
+
+By default `ff.py scan` adds scan-in, scan-out and scan-enable ports. `share_scan_in`,
+`share_scan_out` and `share_scan_enable` put them on pins the chip already has:
+
+```ini
+[scan]
+chains = 2
+share_scan_in = ctl[0], ctl[1]
+share_scan_out = q[0], q[1]
+share_scan_enable = ctl[2]
+test_mode_port = test_mode      # optional: the test mode the scan enable needs
+```
+
+- A chain loads through its input pin, which keeps feeding its logic too.
+- It unloads through its output pin: a 2:1 mux shows the chain's end while the scan
+  enable is on, and the logic's value otherwise. With a boundary-scan register
+  ([MBIST insertion](mbist.md#boundary-scan)) the mux is on the core side of the pin's
+  mode mux, so a board test still drives the pin.
+- The core's scan enable is the `share_scan_enable` pin AND the test mode, so in
+  function (test mode 0) the chains never shift. `test_mode_port` names an input, which
+  every scan test holds at 1, or a net a [test setup
+  program](#the-test-setup-program-scan-test_setup) sets -- a control behind the TAP
+  from `mbist-insert`. Without it a `scan_test_mode` input is added.
+
+Name at least one pin per chain; a clock, or a clear or preset of scan flops, can't be
+shared. In a capture a shared input carries the pattern's value like any other input, and
+the scan-enable pin is 0, so a fault only a 1 on it would test is `hold_unresolved`. A
+shared pin's own net, and the wires from it into the scan path, are tested by the chain
+test like a scan port's; the logic on the pin is graded by scan ATPG.
+
+Pin sharing doesn't combine with scan compression or compaction, an IEEE 1500 wrapper or
+a SoC project. Transition faults with a shared scan input or scan enable need
+`launch = loc`: a launch shift would drive those pins otherwise than the capture does.
 
 ## `[testpoint]`
 

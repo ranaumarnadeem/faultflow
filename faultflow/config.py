@@ -455,6 +455,12 @@ class ScanConfig:
     # in function. Added only where such a flop is scanned; an input of the
     # design's name is used as is.
     test_mode_port: str = "scan_test_mode"
+    # Scan on functional pins (faultflow.scan.sharing): input pin bits loading the
+    # chains, output pin bits unloading them (chain 0 first), and an input pin bit as
+    # the scan enable, gated with test_mode_port.
+    share_scan_in: tuple[str, ...] = ()
+    share_scan_out: tuple[str, ...] = ()
+    share_scan_enable: str = ""
     # Flops left out of scan on purpose (instance-name globs) -- a JTAG TAP and its
     # IJTAG network, tested through TCK instead -- and inputs held at a constant in
     # every scan pattern (e.g. trst_n:0 keeping the TAP in reset).
@@ -892,6 +898,12 @@ def _parse_holds(parser: ConfigParser, section: str) -> tuple[tuple[str, int], .
     return tuple(hold)
 
 
+def _names(parser: ConfigParser, section: str, key: str) -> tuple[str, ...]:
+    """A comma-separated list of names."""
+    text = parser.get(section, key, fallback="")
+    return tuple(name.strip() for name in text.split(",") if name.strip())
+
+
 def _parse_scan(parser: ConfigParser) -> ScanConfig:
     nonscan_cells = tuple(
         glob.strip()
@@ -929,6 +941,9 @@ def _parse_scan(parser: ConfigParser) -> ScanConfig:
             parser.get("scan", "test_mode_port", fallback="").strip()
             or "scan_test_mode"
         ),
+        share_scan_in=_names(parser, "scan", "share_scan_in"),
+        share_scan_out=_names(parser, "scan", "share_scan_out"),
+        share_scan_enable=parser.get("scan", "share_scan_enable", fallback="").strip(),
         nonscan_cells=nonscan_cells,
         hold=_parse_holds(parser, "scan"),
         shift_controls=shift_controls,
