@@ -1,4 +1,4 @@
-# The access chip with a boundary-scan register on its pins (clock and reset left off).
+# The access chip with a boundary-scan register on its pins.
 design:
   sources: [rtl/access_core.v, rtl/access_top.v]
 reset: {port: rst_n, active: low}

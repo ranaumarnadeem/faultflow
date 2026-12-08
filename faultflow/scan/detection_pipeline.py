@@ -10,7 +10,7 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field, replace
 from multiprocessing import get_context
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from faultflow.atpg import VectorSet
 from faultflow.config import (
@@ -84,7 +84,12 @@ from faultflow.scan.compression import (
     build_continuous_decompressor,
 )
 from faultflow.scan.errors import ScanError
-from faultflow.scan.nonscan import NonscanSetup, jtag_sites, settled_sites
+from faultflow.scan.nonscan import (
+    NonscanSetup,
+    jtag_sites,
+    observed_pin_sites,
+    settled_sites,
+)
 from faultflow.scan.setup import SetupCycle, setup_request
 from faultflow.scan.shift_controls import reset_holds
 from faultflow.scan.ring_generator import SeedProgram, continuous_seed_program
@@ -557,6 +562,30 @@ def _launch_known(ctx: ScanPipelineContext, row: _FaultRow) -> bool:
     unknown, so whether its Q makes a transition is too, and no test may be
     credited with one."""
     return ctx.q_stem_to_ppo.get(row.fault_site_key) not in ctx.x_mask.launch_ppo_ports
+
+
+def _boundary_pin_sites(
+    cfg: FaultflowConfig,
+    site_rows: Sequence[Any],
+    module: Mapping[str, Any],
+    cell_map: Path,
+) -> set[str]:
+    """A boundary register's observation of the clock and reset pins (see
+    :func:`faultflow.scan.nonscan.observed_pin_sites`)."""
+    if cfg.autombist_manifest is None:
+        return set()
+    from faultflow.integrations.autombist import (
+        load_autombist_manifest,
+        observed_clock_reset_pins,
+    )
+
+    access = load_autombist_manifest(cfg.autombist_manifest).test_access
+    return observed_pin_sites(
+        [dict(row) for row in site_rows],
+        module,
+        json.loads(cell_map.read_text(encoding="utf-8")),
+        observed_clock_reset_pins(access),
+    )
 
 
 def _observed_outputs(ctx: ScanPipelineContext) -> list[str]:
@@ -2015,6 +2044,7 @@ def run_progressive_scan_atpg(
     # view ties in reset. A settled flop's own faults are reset faults.
     jtag_keys: set[str] = set()
     reset_keys: set[str] = set()
+    pin_keys: set[str] = set()
     if scan_ctx.nonscan is not None:
         top_name = str(scan_ctx.manifest.get("top", cfg.top))
         _, generic_module = _top_module(
@@ -2052,6 +2082,9 @@ def run_progressive_scan_atpg(
                 manifest_wrapper,
             )
         reset_keys = settled_sites(site_rows, scan_ctx.nonscan)
+        pin_keys = _boundary_pin_sites(
+            cfg, site_rows, generic_module, Path(generic_cell_map)
+        )
         log.info(
             "non-scan: %d fault sites left to JTAG (excluded_jtag), %d of settled "
             "flops (excluded_reset); %d-pulse preamble",
@@ -2118,6 +2151,7 @@ def run_progressive_scan_atpg(
             reset_sites=reset_keys,
             decoupled_faults=decoupled_faults,
             wsp_sites=wsp_keys,
+            observed_pin_sites=pin_keys,
         )
         released = mark_blackbox_unresolved(conn, campaign_id, release)
     if scan_ctx.wrapper_scope is not None:

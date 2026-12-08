@@ -172,6 +172,12 @@ def manifest_program(access: AutombistTestAccess, jtag: JtagConfig) -> TckProgra
         plan = None if access.boundary is None else boundary_plan(access.boundary)
     except AutombistJtagError as exc:
         raise JtagError(f"{exc}; or pass --program") from exc
+    reset = chip_reset_of(access)
+    reset_pins = None
+    if reset is not None and access.boundary is not None:
+        cells = access.boundary.cells
+        if any(c.port == reset.port and c.function == "input" for c in cells):
+            reset_pins = {reset.port: reset.active}
     return program_from_warptap(
         graph,
         root,
@@ -182,6 +188,7 @@ def manifest_program(access: AutombistTestAccess, jtag: JtagConfig) -> TckProgra
         exhaustive_opcodes=jtag.exhaustive_opcodes,
         ijtag_access_opcode=opcode,
         boundary=plan,
+        reset_pins=reset_pins,
     )
 
 
@@ -255,7 +262,24 @@ def _build_setup(
         chip_reset=chip_reset_of(access),
         drive=drive,
         observe=observe,
+        clocks=_clock_pins(access, drive),
     )
+
+
+def _clock_pins(
+    access: AutombistTestAccess | None, drive: list[tuple[str, str]]
+) -> list[str]:
+    """The port bits of the clock pins the program drives (those with a boundary
+    register's clock cell)."""
+    if access is None or access.boundary is None:
+        return []
+    bits = dict(drive)
+    names = [
+        c.port if c.bit is None else f"{c.port}[{c.bit}]"
+        for c in access.boundary.cells
+        if c.function == "clock"
+    ]
+    return [bits[name] for name in names if name in bits]
 
 
 def _instruction(opcode: int | None, ir_width: int) -> str:

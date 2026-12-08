@@ -225,6 +225,7 @@ def apply_scan_execution_map(
     reset_sites: set[str] | frozenset[str] = frozenset(),
     decoupled_faults: frozenset[tuple[str, str]] = frozenset(),
     wsp_sites: set[str] | frozenset[str] = frozenset(),
+    observed_pin_sites: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     """Write the view site of every fault ATPG grades and the exclusion of every
     fault it doesn't. ``reset_sites`` (both faults of each site: a settled non-scan
@@ -234,7 +235,9 @@ def apply_scan_execution_map(
     site) and ``jtag_faults`` ((site key, "sa0"/"sa1") pairs) are left to JTAG;
     ``decoupled_faults`` (pairs too) to the other IEEE 1500 wrapper test mode
     (faultflow.wrap.sides). Each tags only an uncollapsed fault nothing else
-    excludes, so it is counted once."""
+    excludes, so it is counted once -- but ``observed_pin_sites`` (a boundary
+    register's observation of a clock or reset pin) go to JTAG from the clock or
+    reset category too."""
     conn.execute(
         "UPDATE faults SET atpg_compiled_net_index = NULL WHERE campaign_id = ?",
         (campaign_id,),
@@ -295,6 +298,16 @@ def apply_scan_execution_map(
     conn.executemany(
         jtag_update + " AND lower(fault_type) = ?",
         [(campaign_id, key, fault_type) for key, fault_type in sorted(jtag_faults)],
+    )
+    conn.executemany(
+        """
+        UPDATE faults
+        SET exclusion = 'jtag', excluded = 'jtag', status = 'excluded',
+            atpg_compiled_net_index = NULL
+        WHERE campaign_id = ? AND fault_site_key = ?
+          AND exclusion IN ('none', 'clock', 'reset') AND collapsed_into IS NULL
+        """,
+        [(campaign_id, key) for key in sorted(observed_pin_sites)],
     )
     conn.executemany(
         """

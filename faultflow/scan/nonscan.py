@@ -710,6 +710,34 @@ def _bit_net(bit: Any) -> int | None:
     return PARSED_CONST_NETS.get(bit) if isinstance(bit, str) else None
 
 
+def observed_pin_sites(
+    generic_rows: Sequence[Mapping[str, Any]],
+    module: Mapping[str, Any],
+    cell_map: Mapping[str, Any],
+    pins: Sequence[tuple[str, str]],
+) -> set[str]:
+    """``pins``: (input port bit, instance of its boundary cell) for the chip's clocks
+    and reset, which a boundary register observes. A branch into such a cell from its
+    pin (through buffers and inverters) is the register's: left to JTAG, not the
+    clock's or reset's."""
+    if not pins:
+        return set()
+    netlist = Netlist(module, cell_map)
+    wanted = {instance: port for port, instance in pins}
+    sites: set[str] = set()
+    for row in generic_rows:
+        if str(row["kind"]) != "branch":
+            continue
+        consumer = str(row.get("consumer_instance", ""))
+        port = wanted.get(consumer.split("__", 1)[0])
+        if port is None or consumer not in netlist.cells:
+            continue
+        net = int(row["yosys_net_id"])
+        if netlist.trace(net, consumer, str(row.get("input_pin", ""))).port == port:
+            sites.add(str(row["site_key"]))
+    return sites
+
+
 def jtag_sites(
     generic_rows: Sequence[Mapping[str, Any]],
     module: Mapping[str, Any],

@@ -87,8 +87,14 @@ def _insert(tmp_path: Path, extra: dict[str, Any]) -> None:
     ("value", "message"),
     [
         ({"clocks": ["nope"]}, "doesn't have"),
+        ({"clocks": ["clk", "rst_n"]}, "chip reset"),
         (
-            {"exclude": ["clk", "test_mode", "sel", "a", "b", "d", "y", "z", "q"]},
+            {
+                "exclude": [
+                    *("clk", "rst_n", "test_mode", "sel", "a", "b", "d", "y"),
+                    *("z", "q"),
+                ]
+            },
             "no pin to scan",
         ),
     ],
@@ -136,7 +142,7 @@ def test_the_bsdl_declares_no_control_pin(tmp_path: Path) -> None:
     assert declared == chip | {"tck", "tms", "tdi", "trst_n", "tdo"}
     assert "test_mode" not in bsdl and not re.search(r"\bsel\b", bsdl)
     report = json.loads((out / "insertion.json").read_text(encoding="utf-8"))
-    assert report["boundary_scan"]["without_cell"] == ["clk", "rst_n"]
+    assert report["boundary_scan"]["without_cell"] == []
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     register = manifest["test_access"]["boundary_register"]
     assert {p["name"] for p in register["ports"]} == chip
@@ -148,7 +154,7 @@ def test_a_boundary_register_alone_writes_no_icl_or_setup(tmp_path: Path) -> Non
     report = json.loads((out / "insertion.json").read_text(encoding="utf-8"))
     assert report["jtag"]["icl"] is None and report["jtag"]["setup"] is None
     assert report["jtag"]["network_instruction"] == "none"
-    assert report["boundary_scan"]["without_cell"] == ["clk", "rst_n"]
+    assert report["boundary_scan"]["without_cell"] == []
     assert not list(out.glob("*.icl"))
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     access = manifest["test_access"]

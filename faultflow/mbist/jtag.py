@@ -196,10 +196,11 @@ def _boundary_warptap() -> tuple[Any, Any]:
     _require_warptap()
     plan = importlib.import_module("warptap.bsr_plan")
     insert = importlib.import_module("warptap.bsr_insert")
-    if "output_style" not in inspect.signature(plan.build_bsr_plan).parameters:
+    if "observe_clocks" not in inspect.signature(plan.build_bsr_plan).parameters:
         raise InsertError(
-            "boundary_scan needs warptap with two-state boundary registers "
-            "(build_bsr_plan(output_style=...)); the installed one predates them"
+            "boundary_scan needs warptap with two-state boundary registers and cells "
+            "on clock pins (build_bsr_plan(observe_clocks=...)); the installed one "
+            "predates them"
         )
     return plan, insert
 
@@ -216,7 +217,9 @@ def insert_boundary(
     """Put a TAP with a boundary-scan register into `top` (Yosys JSON, edited in
     place), and for `ports` (control ports) an IJTAG network on the same TAP; then
     remove those ports. Every other input and output bit of the top gets a cell,
-    except the chip reset and `boundary`'s clocks and excluded ports."""
+    except `boundary`'s excluded ports: its clocks an observe-only BC_4 cell, the
+    chip reset an input cell. With the reset excluded the clocks get none: the test
+    program moves a clock only while it holds the chip in reset."""
     bsr_plan, bsr_insert = _boundary_warptap()
     from warptap.netlist import Netlist  # type: ignore[import-not-found]
     from warptap.sib_plan import build_sib_plan  # type: ignore[import-not-found]
@@ -235,20 +238,28 @@ def insert_boundary(
         raise InsertError(
             f"boundary_scan names port(s) {unknown} the top {top} doesn't have"
         )
+    if reset.port in boundary.clocks:
+        raise InsertError(
+            f"boundary_scan lists the chip reset {reset.port} as a clock: leave it "
+            "out of clocks (it gets an input cell)"
+        )
+    reset_has_cell = reset.port not in boundary.exclude
     wrapped = Netlist.from_json(netlist)
     try:
         plan = bsr_plan.build_bsr_plan(
             wrapped.module(top),
             clock_ports=frozenset(boundary.clocks),
-            excluded_ports=frozenset({reset.port, *boundary.exclude, *controls}),
+            excluded_ports=frozenset({*boundary.exclude, *controls}),
             output_style="two_state",
+            observe_clocks=reset_has_cell,
         )
     except ValueError as exc:
         raise InsertError(f"cannot plan the boundary register: {exc}") from exc
     if not plan.cells:
+        clocks = "" if reset_has_cell else ", or a clock (none: the reset is excluded)"
         raise InsertError(
-            "boundary_scan leaves no pin to scan: every port of the top is the chip "
-            "reset, a control, a clock or excluded"
+            "boundary_scan leaves no pin to scan: every port of the top is a control "
+            f"or excluded{clocks}"
         )
     graph, root = build_sib_plan(instrument_specs(ports), top_name=top)
     idcode = jtag.idcode if jtag.idcode is not None else IDCODE_VALUE

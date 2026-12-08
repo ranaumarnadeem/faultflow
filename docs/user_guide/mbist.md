@@ -244,11 +244,15 @@ jtag: {tck_max_mhz: 20}
 boundary_scan: {clocks: [clk]}       # or true; also {exclude: [some_port]}
 ```
 
-Every bit of every input and output gets a cell, except the chip reset, the control
-ports, the clocks you list and the ports you `exclude` -- an inout is refused, so
-exclude it. A port that clocks flops after synthesis but has a cell is refused too:
-list it under `clocks`. It can't be combined with `memories` yet, and needs warptap
-with two-state boundary registers (warptap's `dev` after 0.0.7).
+Every bit of every input and output gets a cell, except the control ports and the ports
+you `exclude` -- an inout is refused, so exclude it. The clocks you list get an
+**observe-only** cell (`BC_4`: it captures the pin and drives nothing), and the chip reset
+an input cell, so every pin of the chip is observed, as IEEE 1149.1 asks. If you
+`exclude` the reset, the clocks get no cell either: the test program moves a clock only
+while it holds the chip in reset. A port that
+clocks flops after synthesis but has an ordinary cell is refused: list it under `clocks`.
+It can't be combined with `memories` yet, and needs warptap with clock cells
+(`build_bsr_plan(observe_clocks=...)`, warptap's `dev` after 0.0.7).
 
 The register is warptap's two-state one: no tri-state buffer (the two-valued engine
 holds none), so TDO is driven low outside the shift states, which the BSDL states. Each
@@ -272,10 +276,16 @@ In the flow:
   TRST_N and TDO, it drives the chip's input pins and says what each output pin must
   read while EXTEST drives it. The golden gate and `--verify` check the pins too, and
   a fault is detected at TDO or at a checked pin.
+- The wire from the clock or reset pin into its cell is the register's: `ff.py jtag`
+  grades it. The pins themselves stay the clock's and the reset's.
+- The program asserts the chip reset through every TRST, and samples the reset at both
+  levels and each clock at 0 and 1 in its last boundary test, holding the reset while a
+  clock moves. `ff.py jtag` refuses a program that moves a clock with the reset released,
+  since the chip would then be clocked with values the grade doesn't track.
 
 Grading a boundary register needs the chip's outputs to be known during the program,
 since the register captures them: every flop an output comes from must be reset by the
-chip reset (which the program pulses) or held. Otherwise `ff.py jtag` refuses, naming
+chip reset (which the program asserts) or held. Otherwise `ff.py jtag` refuses, naming
 an output an unknown value can reach.
 
 ---

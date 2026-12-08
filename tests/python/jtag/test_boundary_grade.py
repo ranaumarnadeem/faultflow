@@ -87,7 +87,7 @@ def test_the_program_is_version_2_and_the_bsdl_lists_the_register(
         bsdl.split("BOUNDARY_LENGTH of access_top : entity is ")[1].split(";")[0]
     )
     inputs = 1 + 1 + 4 if network else 1 + 2 + 1 + 1 + 4  # a, b, d (+ test_mode, sel)
-    assert length == inputs + 6
+    assert length == 2 + inputs + 6  # clk and rst_n too
     assert bsdl.count("(BC_2,") == 6 and bsdl.count(", output2, X)") == 6
     assert ("IJTAG_ACCESS (1100)" in bsdl) == network
 

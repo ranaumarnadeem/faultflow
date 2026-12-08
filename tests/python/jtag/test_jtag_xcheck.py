@@ -343,6 +343,41 @@ def test_a_clock_a_held_input_gates_off_is_frozen(tmp_path, require_cpp_core):
     assert "c0" in setup.frozen_known
 
 
+def test_a_driven_clock_the_program_moves_under_reset_leaves_flops_known(
+    tmp_path, require_cpp_core
+):
+    """A boundary register's clock cell: the program drives clk, only under rst_n."""
+    setup = _analyze(
+        tmp_path,
+        _shell(),
+        chip_reset=ChipReset("rst_n", 0),
+        drive=[("clk", "clk")],
+        clocks=["clk"],
+    )
+    assert setup.frozen_known == ("s0", "s1", "c0")
+    assert setup.still_clocks == ("clk",)
+    assert "clk" not in setup.holds
+
+
+def test_a_reset_that_reads_a_driven_clock_holds_nothing(tmp_path, require_cpp_core):
+    """c0's clear is s1 | clk: it holds c0 with clk at 0, and releases it when the
+    program raises clk -- c0 is unknown."""
+    design = _shell(
+        g0=_cell("or2_1", A=21, B=6, X=30),
+        c0=_cell("dfrtp_1", CLK=6, D=3, RESET_B=30, Q=22),
+    )
+    held = _analyze(tmp_path, design, chip_reset=ChipReset("rst_n", 0))
+    assert "c0" in held.frozen_known  # clk is a held input here
+    with pytest.raises(JtagSetupError, match="unknown value can reach tdo"):
+        _analyze(
+            tmp_path,
+            design,
+            chip_reset=ChipReset("rst_n", 0),
+            drive=[("clk", "clk")],
+            clocks=["clk"],
+        )
+
+
 @pytest.mark.parametrize(
     ("reset", "holds", "match"),
     [

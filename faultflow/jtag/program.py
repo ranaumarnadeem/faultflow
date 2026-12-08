@@ -12,6 +12,7 @@ faultflow only reads the format; it never needs warptap to grade.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -216,12 +217,14 @@ def program_from_warptap(
     exhaustive_opcodes: bool,
     ijtag_access_opcode: int | None = None,
     boundary: Any = None,
+    reset_pins: dict[str, int] | None = None,
 ) -> TckProgram:
     """warptap's integrity program for a network it describes (needs warptap
     importable, with ``warptap.tap_integrity``), reached through IJTAG_ACCESS at
     ``ijtag_access_opcode``, or EXTEST if None. ``boundary``: the two-state plan of a
     boundary register on the TAP (a version 2 program; without a network,
-    ``ijtag_access_opcode`` None)."""
+    ``ijtag_access_opcode`` None). ``reset_pins``: the register's pins that reset the
+    chip, each with the level that does."""
     try:
         from warptap.tap_integrity import (  # type: ignore[import-not-found]
             TapConfig,
@@ -258,6 +261,13 @@ def program_from_warptap(
             )
         params["has_boundary"] = True
         options["boundary"] = boundary
+    if reset_pins:
+        if "reset_pins" not in inspect.signature(build_integrity_program).parameters:
+            raise JtagProgramError(
+                "the installed warptap can't drive a boundary register's reset pin; "
+                "update it, or pass a program file"
+            )
+        options["reset_pins"] = dict(reset_pins)
     try:
         program = build_integrity_program(
             graph,
