@@ -932,7 +932,11 @@ def _synthesize_for_flow(
     cells = nonscan_globs([m.instance for m in result.memories], jtag_globs)
     clock_ports, domains = _clock_domains(chip.composed_json, chip.top, cell_lib, cells)
     if result.jtag is not None and result.jtag.boundary is not None:
-        scanned = {cell.port_name for cell in result.jtag.boundary.cells}
+        scanned = {
+            cell.port_name
+            for cell in result.jtag.boundary.cells
+            if cell.function.value != "clock"
+        }
         clocked = sorted(scanned & set(clock_ports))
         if clocked:
             raise InsertError(

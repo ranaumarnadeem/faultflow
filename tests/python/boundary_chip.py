@@ -35,13 +35,14 @@ MODE_MUX = re.compile(r"^warptap_bsr_\d+_mode$")
 
 
 def skip_unless_boundary_warptap() -> None:
-    """Skip unless warptap can build a two-state boundary register."""
+    """Skip unless warptap can build a two-state boundary register with cells on its
+    clocks."""
     skip_unless_warptap("warptap.tap_integrity")
     from warptap.bsr_plan import build_bsr_plan  # type: ignore[import-not-found]
 
-    if "output_style" in inspect.signature(build_bsr_plan).parameters:
+    if "observe_clocks" in inspect.signature(build_bsr_plan).parameters:
         return
-    message = "needs warptap with two-state boundary registers"
+    message = "needs warptap with two-state boundary registers and clock cells"
     if os.environ.get("FAULTFLOW_REQUIRE_BOUNDARY") == "1":
         pytest.fail(message)
     pytest.skip(message)

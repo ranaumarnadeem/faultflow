@@ -579,7 +579,8 @@ version 2: it also drives the chip's inputs and names what each output pin reads
 periods it checks. Those inputs aren't held, the proof covers the checked outputs as
 well as TDO (they come from known state or `jtag` refuses), the golden gate checks
 them, and a fault that differs from the fault-free machine on a checked pin is detected
-there, as at TDO.
+there, as at TDO. A clock pin the register observes moves only while the program holds
+the chip reset asserted around it; a program that moves one otherwise is refused.
 
 The TAP and the network run non-scan by default (`[scan] nonscan_cells`): the faults
 scan left to JTAG (`excluded_jtag`) are graded too, and the `combined` block counts every

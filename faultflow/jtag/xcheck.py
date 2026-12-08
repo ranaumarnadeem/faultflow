@@ -38,6 +38,13 @@ A version 2 program (a boundary-scan register) also drives chip inputs (``drive`
 checks chip outputs (``observe``): the driven inputs are no holds, a flop one clocks or
 resets is no frozen known flop, and the X closure must reach no observed output either
 -- so the chip's outputs, which the register captures, must come from known state.
+
+``clocks`` are the driven pins that are the chip's clocks (the register's clock cells).
+The program moves one only while it asserts the chip reset (:mod:`faultflow.jtag.grade`
+refuses a program that doesn't), so it is classified as a clock held at 0: an edge can
+only reach a flop the reset holds at its known value, or one that is an X source
+anyway. A clear or preset that reads such a clock holds nothing. The chip reset may be a
+driven pin too (the register observes it); the program asserts it through every TRST.
 """
 
 from __future__ import annotations
@@ -94,6 +101,8 @@ class JtagSetup:
     # A version 2 program's pins: its pin name -> the netlist's port bit name.
     drive: tuple[tuple[str, str], ...] = ()
     observe: tuple[tuple[str, str], ...] = ()
+    # The driven clocks, which the program moves only under the chip reset.
+    still_clocks: tuple[str, ...] = ()
 
 
 def _known_value(
@@ -137,10 +146,12 @@ def analyze(
     chip_reset: ChipReset | None = None,
     drive: Sequence[tuple[str, str]] = (),
     observe: Sequence[tuple[str, str]] = (),
+    clocks: Sequence[str] = (),
 ) -> JtagSetup:
     """Classify every flop, settle the holds, and prove TDO (and every observed
     output) X-free -- or raise :class:`JtagSetupError` naming what breaks it.
-    ``drive``/``observe``: the program's pins, (pin name, port bit)."""
+    ``drive``/``observe``: the program's pins, (pin name, port bit); ``clocks``: the
+    driven bits that are clocks (see the module docstring)."""
     data = json.loads(Path(netlist_path).read_text(encoding="utf-8"))
     module = data["modules"][top]
     cell_map = json.loads(Path(cell_map_path).read_text(encoding="utf-8"))
@@ -184,15 +195,21 @@ def analyze(
             raise JtagSetupError(
                 f"the chip reset {chip_reset.port} is a TAP port the program drives"
             )
-        if chip_reset.port in pins:
-            raise JtagSetupError(
-                f"the chip reset {chip_reset.port} is a pin the program drives"
-            )
         if chip_reset.port in holds:
             raise JtagSetupError(
                 f"the TCK program pulses the chip reset {chip_reset.port} and then "
                 "holds it inactive; it can't be held"
             )
+
+    if clocks and chip_reset is None:
+        raise JtagSetupError(
+            f"the TCK program drives the clock {clocks[0]}: it needs a chip reset to "
+            "hold the chip while the clock moves"
+        )
+    if absent := sorted(set(clocks) - set(pins)):
+        raise JtagSetupError(f"the clock {absent[0]} is no pin the program drives")
+    # What moves while flops can be clocked: a driven clock doesn't.
+    moving = driven - set(clocks)
 
     try:
         flops = net.flops()
@@ -203,7 +220,7 @@ def analyze(
     for flop in flops:
         if flop.clock.port == ports.tck:
             tap.append(flop)
-        elif flop.clock.port is not None and flop.clock.port in driven:
+        elif flop.clock.port is not None and flop.clock.port in moving:
             raise JtagSetupError(
                 f"flop {flop.instance}'s clock is neither {ports.tck} nor a held input "
                 "(traced through buffers and inverters)"
@@ -213,16 +230,15 @@ def analyze(
 
     # Default holds: 0, or the level that forces a frozen flop's reset.
     settled: dict[str, int] = {
-        name: 0 for name in input_names if name not in driven and name != pulsed_port
+        name: 0 for name in input_names if name not in moving and name != pulsed_port
     }
     for flop in others:
         if flop.clock.const is None and flop.clock.port not in settled:
             continue
         for control in flop.controls:
-            if control.trace.port is not None and control.trace.port in settled:
-                settled[control.trace.port] = control.active ^ int(
-                    control.trace.inverted
-                )
+            port = control.trace.port
+            if port is not None and port in settled and port not in clocks:
+                settled[port] = control.active ^ int(control.trace.inverted)
                 break
     settled.update({name: int(value) & 1 for name, value in holds.items()})
 
@@ -253,9 +269,10 @@ def analyze(
             reset_faults |= release_faults(found)
 
     # Known frozen flops, by induction: reset by the holds, the chip reset or a flop
-    # already known.
-    pulsed = dict(settled)
-    released = dict(settled)
+    # already known. A driven clock moves under the chip reset, so a control reading
+    # it holds nothing.
+    pulsed = {name: v for name, v in settled.items() if name not in clocks}
+    released = dict(pulsed)
     if chip_reset is not None:
         pulsed[chip_reset.port] = chip_reset.active
         released[chip_reset.port] = 1 - chip_reset.active
@@ -297,7 +314,7 @@ def analyze(
     return JtagSetup(
         ports=ports,
         input_order=tuple(input_names),
-        holds=settled,
+        holds={n: v for n, v in settled.items() if n not in clocks},
         tap_flops=tuple(f.instance for f in tap),
         frozen_known=tuple(f.instance for f in frozen if f.q in known_q),
         x_sources=tuple(sorted(x_sources)),
@@ -305,6 +322,7 @@ def analyze(
         pulse=chip_reset,
         drive=tuple(drive),
         observe=tuple(observe),
+        still_clocks=tuple(clocks),
     )
 
 

@@ -400,7 +400,7 @@ def _boundary(raw: Any, instances: set[str], where: str) -> AutombistBoundary | 
     for number, cell in enumerate(cells):
         if cell.cell_number != number:
             raise AutombistManifestError(f"{at}.cells must be numbered in chain order")
-        if cell.function not in ("input", "output2") or cell.port not in names:
+        if cell.function not in ("input", "clock", "output2") or cell.port not in names:
             raise AutombistManifestError(f"{at}.cells[{number}] names no port or role")
         if cell.instance not in instances:
             raise AutombistManifestError(
@@ -410,6 +410,29 @@ def _boundary(raw: Any, instances: set[str], where: str) -> AutombistBoundary | 
     if not cells:
         raise AutombistManifestError(f"{at}.cells is empty")
     return AutombistBoundary(cells=cells, ports=ports, skipped_ports=skipped)
+
+
+def observed_clock_reset_pins(
+    access: AutombistTestAccess | None,
+) -> list[tuple[str, str]]:
+    """(input port bit, boundary cell instance) of each clock cell and of the chip
+    reset's cell in the manifest's boundary register."""
+    if access is None or access.boundary is None:
+        return []
+    ports = {p.name: p for p in access.boundary.ports}
+    found = []
+    for cell in access.boundary.cells:
+        if cell.function != "clock" and cell.port != access.chip_reset:
+            continue
+        port = ports[cell.port]
+        position = 0
+        if cell.bit is not None:
+            position = cell.bit - port.offset
+            if port.upto:
+                position = port.width - 1 - position
+        name = cell.port if port.width == 1 else f"{cell.port}[{position}]"
+        found.append((name, cell.instance))
+    return found
 
 
 def _chip_reset(raw: Any, where: str) -> tuple[str | None, bool]:

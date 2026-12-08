@@ -87,8 +87,39 @@ def driven_columns(program: TckProgram, setup: JtagSetup) -> dict[str, str]:
                 f"{pulse.port} is pulsed during that lead-in"
             )
         active, inactive = str(pulse.active), str(1 - pulse.active)
-        columns[pulse.port] = active * lead + inactive * (len(program) - lead)
+        if pulse.port not in columns:
+            columns[pulse.port] = active * lead + inactive * (len(program) - lead)
+        elif any(
+            columns[pulse.port][k] != active
+            for k in range(len(program))
+            if program.trst_n[k] == "0"
+        ):
+            # The program drives the chip reset itself: a boundary cell observes it.
+            raise JtagGradeError(
+                f"the TCK program drives the chip reset {pulse.port} but doesn't "
+                "assert it through its TRST"
+            )
+    _check_still_clocks(columns, setup, len(program))
     return columns
+
+
+def _check_still_clocks(columns: dict[str, str], setup: JtagSetup, length: int) -> None:
+    """A driven clock may differ from 0 only while the chip reset is asserted, from
+    the period before to the period after: no edge reaches a flop the reset isn't
+    holding (:mod:`faultflow.jtag.xcheck`)."""
+    pulse = setup.pulse
+    for clock in setup.still_clocks:
+        for k in range(length):
+            if columns[clock][k] == "0":
+                continue
+            around = range(max(k - 1, 0), min(k + 2, length))
+            if pulse is None or any(
+                columns[pulse.port][i] != str(pulse.active) for i in around
+            ):
+                raise JtagGradeError(
+                    f"the TCK program moves the clock {clock} in period {k} without "
+                    "holding the chip reset asserted around it"
+                )
 
 
 def sim_cycles(
