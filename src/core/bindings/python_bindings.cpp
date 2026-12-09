@@ -1335,7 +1335,8 @@ py::dict simulate_sequence_faults_x_py(
     const std::vector<std::vector<bool>>& unknown, bool initial_unknown,
     const std::string& unsupported_policy,
     const std::vector<std::string>& blackbox_instances, int sim_threads,
-    bool reference, bool initial_ff_value, const std::vector<bool>& fault_active) {
+    bool reference, bool initial_ff_value, const std::vector<bool>& fault_active,
+    const std::vector<int>& unknown_nets) {
   XSequenceGradeRequest request;
   request.base.input_order = input_order;
   request.base.cycles = cycles;
@@ -1347,6 +1348,7 @@ py::dict simulate_sequence_faults_x_py(
     request.base.faults.push_back(SequenceFaultSpec{net_index, fault_type});
   }
   request.unknown = unknown;
+  request.unknown_nets = unknown_nets;
   request.initial_unknown = initial_unknown;
   XSequenceGradeResult result;
   {
@@ -1381,7 +1383,8 @@ py::dict simulate_sequence_faults_mot_x_py(
     const std::string& unsupported_policy,
     const std::vector<std::string>& blackbox_instances, int sim_threads,
     double seconds_per_fault, int64_t max_variables, bool witness,
-    bool initial_ff_value, const std::vector<bool>& fault_active) {
+    bool initial_ff_value, const std::vector<bool>& fault_active,
+    const std::vector<int>& unknown_nets) {
   XMotRequest request;
   SequenceGradeRequest& base = request.sequence.base;
   base.input_order = input_order;
@@ -1394,6 +1397,7 @@ py::dict simulate_sequence_faults_mot_x_py(
     base.faults.push_back(SequenceFaultSpec{net_index, fault_type});
   }
   request.sequence.unknown = unknown;
+  request.sequence.unknown_nets = unknown_nets;
   request.sequence.initial_unknown = initial_unknown;
   request.compare = compare;
   request.seconds_per_fault = seconds_per_fault;
@@ -2190,7 +2194,8 @@ PYBIND11_MODULE(_faultflow_core, m) {
         py::arg("blackbox_instances") = std::vector<std::string>{},
         py::arg("sim_threads") = 1, py::arg("reference") = false,
         py::arg("initial_ff_value") = false,
-        py::arg("fault_active") = std::vector<bool>{});
+        py::arg("fault_active") = std::vector<bool>{},
+        py::arg("unknown_nets") = std::vector<int>{});
   m.def("simulate_sequence_faults_mot_x", &faultflow::simulate_sequence_faults_mot_x_py,
         py::arg("json_path"), py::arg("cell_map_path"), py::arg("input_order"),
         py::arg("cycles"), py::arg("sample"), py::arg("observe_outputs"),
@@ -2201,7 +2206,8 @@ PYBIND11_MODULE(_faultflow_core, m) {
         py::arg("sim_threads") = 1, py::arg("seconds_per_fault") = 60.0,
         py::arg("max_variables") = int64_t{4000000}, py::arg("witness") = false,
         py::arg("initial_ff_value") = false,
-        py::arg("fault_active") = std::vector<bool>{});
+        py::arg("fault_active") = std::vector<bool>{},
+        py::arg("unknown_nets") = std::vector<int>{});
   m.def("unknown_cell_instances", &faultflow::unknown_cell_instances_py,
         py::arg("json_path"), py::arg("cell_map_path"),
         py::arg("unsupported_policy") = "fail",

@@ -618,6 +618,13 @@ def _jtag_lines(jtag: dict[str, Any], combined: dict[str, Any]) -> list[str]:
         f"  fault_coverage_%:    {percent(combined['fault_coverage_percent'])}",
         f"  test_coverage_%:     {percent(combined['test_coverage_percent'])}",
     ]
+    if "possible" in jtag:
+        lines.insert(3, f"  possible:            {jtag['possible']}")
+    if "possible" in combined:
+        lines.append(
+            f"  possible:            {combined['possible']}  (credited "
+            f"{combined['possible_credit_percent']:g}% each)"
+        )
     return lines
 
 

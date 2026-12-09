@@ -106,3 +106,29 @@ def test_power_up_unknown_and_unknown_inputs(require_cpp_core: None) -> None:
     assert result["golden"][5] == [None]
     assert result["first_definite"] == [-1]
     assert result["first_possible"] == [0]
+
+
+@pytest.mark.unit
+def test_unknown_nets_are_unknown_in_every_cycle(require_cpp_core: None) -> None:
+    """``unknown_nets`` (an unknown blackbox's outputs, say) are unknown whatever the
+    cycles give them: as an unknown flag in every row."""
+    import _faultflow_core as core  # type: ignore[import-not-found]
+
+    cycles, sample = _shift(2)
+    (module,) = json.loads(FIXTURE.read_text(encoding="utf-8"))["modules"].values()
+    (din,) = module["ports"]["DIN"]["bits"]
+    args: tuple[Any, ...] = (
+        str(FIXTURE),
+        str(CELL_MAP),
+        INPUTS,
+        cycles,
+        sample,
+        ["DOUT"],
+        [],
+    )
+    flagged = core.simulate_sequence_faults_x(
+        *args, unknown=[[False, False, True] for _ in cycles]
+    )
+    named = core.simulate_sequence_faults_x(*args, unknown_nets=[din])
+    assert named["golden"] == flagged["golden"]
+    assert named["golden"] != core.simulate_sequence_faults_x(*args)["golden"]

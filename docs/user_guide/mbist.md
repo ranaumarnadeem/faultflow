@@ -295,7 +295,15 @@ since the register captures them: every flop an output comes from must be reset 
 chip reset (which the program asserts) or held, and no memory's read data may reach an
 output through logic alone (a memory is unknown to the two-valued simulator).
 Otherwise `ff.py jtag` refuses, naming the outputs an unknown value can reach and the
-memories it comes from. Register such a path, or `exclude` those outputs.
+memories it comes from. Register such a path, or `exclude` those outputs -- or grade
+the chip on the X engine.
+
+With `[simulation] engine = x` an output may be unknown, and so may a memory's read
+data: `ff.py jtag` then needs a known TDO only where the program compares it, credits
+no fault where the fault-free chip is unknown, and decides a fault that only possibly
+differs over multiple observation times (detected if every value of the unknowns shows
+it somewhere, perhaps at a different bit for each). What stays possible is reported as
+`possible` and credited at `[fault_model] possible_credit`.
 
 ---
 

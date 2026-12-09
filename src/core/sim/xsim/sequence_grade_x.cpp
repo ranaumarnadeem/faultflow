@@ -48,7 +48,7 @@ TestVector sequence_vector_x(const ParsedGraph& parsed, const CompiledSimGraph& 
     TestCycle cycle;
     cycle.sample_outputs = base.sample[c];
     cycle.fault_active = base.fault_active.empty() || base.fault_active[c];
-    std::set<int> unknown;
+    std::set<int> unknown(request.unknown_nets.begin(), request.unknown_nets.end());
     for (size_t i = 0; i < input_yids.size(); ++i) {
       cycle.inputs[input_yids[i]] = values[i];
       if (!request.unknown.empty()) {

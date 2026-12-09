@@ -134,6 +134,55 @@ def test_each_test_counts_the_faults_it_grades_and_what_it_detected(
 
 
 @pytest.mark.unit
+def test_possible_detections_are_counted_and_credited(tmp_path: Path) -> None:
+    """The X engine: scan's possible detections and JTAG's count once each, at the
+    possible credit, where no test detects the fault."""
+    with connect(tmp_path / "db.sqlite") as conn:
+        init_schema(conn)
+        campaign = _campaign(conn)
+        ids = _ids(conn, campaign)
+        # Scan possibly detected fault 2; JTAG possibly detected it and fault 5.
+        conn.execute("UPDATE faults SET status = 'possible' WHERE id = ?", (ids[2],))
+        _jtag_run(conn, campaign, [ids[4], ids[8]])
+        conn.executemany(
+            "INSERT INTO jtag_possible(run_id, fault_id) "
+            "VALUES ((SELECT MAX(id) FROM jtag_runs), ?)",
+            [(ids[2],), (ids[5],)],
+        )
+        conn.commit()
+        conn.row_factory = sqlite3.Row
+        blocks = jtag_store.report_blocks(
+            conn,
+            campaign,
+            summary(conn, campaign_id=campaign, possible_credit=50.0),
+        )
+    assert blocks is not None
+    jtag, combined = blocks
+    assert jtag["possible"] == 2 and jtag["detected"] == 2
+    # Faults 1 (scan), 4 and 8 (jtag) detected; 3 and 9 redundant; 2 and 5 possible.
+    assert combined["detected"] == 3 and combined["denominator"] == 5
+    assert combined["possible"] == 2 and combined["possible_credit_percent"] == 50.0
+    assert combined["fault_coverage_percent"] == pytest.approx(100.0 * 4 / 7)
+    assert combined["test_coverage_percent"] == pytest.approx(100.0 * 4 / 5)
+
+
+@pytest.mark.unit
+def test_without_possible_detections_the_blocks_say_nothing_of_them(
+    tmp_path: Path,
+) -> None:
+    with connect(tmp_path / "db.sqlite") as conn:
+        init_schema(conn)
+        campaign = _campaign(conn)
+        _jtag_run(conn, campaign, [_ids(conn, campaign)[4]])
+        conn.row_factory = sqlite3.Row
+        blocks = jtag_store.report_blocks(
+            conn, campaign, summary(conn, campaign_id=campaign)
+        )
+    assert blocks is not None
+    assert not any("possible" in key for block in blocks for key in block)
+
+
+@pytest.mark.unit
 def test_a_test_not_run_is_unknown_not_zero_and_there_is_no_combined_number(
     tmp_path: Path,
 ) -> None:

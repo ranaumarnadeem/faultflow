@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from faultflow.config import FaultflowConfig
 from faultflow.jtag.grade import driven_columns
@@ -156,7 +156,7 @@ def verify_on_gate_level(
     manifest: Mapping[str, Any],
     program: TckProgram,
     setup: JtagSetup,
-    golden: list[int],
+    golden: Sequence[int | None],
 ) -> None:
     sky = manifest.get("sky130_verilog")
     if not isinstance(sky, str) or not Path(sky).exists():
@@ -190,7 +190,7 @@ def replay_on_gate_level(
     top: str,
     program: TckProgram,
     setup: JtagSetup,
-    golden: list[int],
+    golden: Sequence[int | None],
     *,
     models: Path,
     blackbox: set[str],
@@ -258,6 +258,8 @@ def replay_on_gate_level(
             f"{len(periods)}:\n{run.stdout[-1000:]}{run.stderr[-1000:]}"
         )
     for (period, value), expected in zip(seen, golden):
+        if expected is None:
+            continue  # unknown (the X engine, at a don't-care bit): compared nowhere
         if value not in ("0", "1") or int(value) != expected:
             raise JtagVerifyError(
                 f"gate-level TDO is {value} at TCK period {period} (test "

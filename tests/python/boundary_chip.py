@@ -81,10 +81,13 @@ def shared_flow(
 
 
 def flow(
-    tmp_path_factory: pytest.TempPathFactory, insertion: str, steps=STEPS
+    tmp_path_factory: pytest.TempPathFactory,
+    insertion: str,
+    steps=STEPS,
+    extra: str = "",
 ) -> tuple[Path, Any]:
     """Insert ``insertion`` (a file of the access chip) and run ``steps``; returns the
-    output directory and the chip's config."""
+    output directory and the chip's config. ``extra``: more of its base config."""
     from faultflow.mbist.insert import insert_command
 
     skip_unless_tools()
@@ -92,7 +95,8 @@ def flow(
     shutil.copytree(CHIP, tmp / "chip")
     base = tmp / "chip.ofs"
     base.write_text(
-        f"[design]\ncell_lib = {CELL_MAP}\nliberty = {LIBERTY}\n\n[scan]\nchains = 2\n",
+        f"[design]\ncell_lib = {CELL_MAP}\nliberty = {LIBERTY}\n\n[scan]\nchains = 2\n"
+        f"{extra}",
         encoding="utf-8",
     )
     out = tmp / "out"

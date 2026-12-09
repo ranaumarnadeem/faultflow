@@ -24,6 +24,9 @@ struct XSequenceGradeRequest {
   bool initial_unknown = true;
   // Per cycle, per input_order entry: unknown that cycle. Empty: nothing is.
   std::vector<std::vector<bool>> unknown;
+  // Nets unknown in every cycle (Yosys ids): an unknown blackbox's outputs, which
+  // are no input in input_order.
+  std::vector<int> unknown_nets;
 };
 
 struct XSequenceGradeResult {

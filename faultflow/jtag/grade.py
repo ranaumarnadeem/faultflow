@@ -20,6 +20,13 @@ rising edge. The golden gate holds the netlist to the expected pins there (known
 as expected), and a fault that definitely differs from the fault-free machine on a
 checked pin is detected there as well -- only where the program checks the pin, as a
 tester would.
+
+With ``unknowns`` ([simulation] engine = x), a value of the chip may be unknown: a
+flop nothing resets, an unknown blackbox's outputs. The golden gate then requires a
+known TDO only at a care bit, no fault is credited where the fault-free machine is
+unknown, and a fault that only possibly differs is decided over multiple observation
+times (every completion of the unknowns differs at some compared bit: detected);
+what stays possible is reported as possible.
 """
 
 from __future__ import annotations
@@ -50,6 +57,7 @@ class JtagGrade:
         int, tuple[str, int]
     ]  # fault id -> (test, TCK period) first detecting
     reset_path: tuple[int, ...]  # fault ids left ungraded: they can keep a flop unreset
+    possible: tuple[int, ...] = ()  # fault ids only possibly detected (unknowns)
 
 
 def trst_lead_in(program: TckProgram) -> int:
@@ -183,11 +191,13 @@ def _simulate(
     reference: bool,
     strobe: str | None = None,
     outputs: Sequence[str] = (),
+    unknown_nets: Sequence[int] = (),
 ) -> dict[str, Any]:
-    """The X engine's grade, every flop and clock-gate latch powered up X, comparing
-    ``outputs`` (default TDO) in the periods ``strobe`` marks (default: the shift
-    periods): the good value of each at each sample (0, 1 or None), and per fault its
-    first definite and first possible detection (-1: none)."""
+    """The X engine's grade, every flop and clock-gate latch powered up X and the
+    ``unknown_nets`` unknown in every cycle, comparing ``outputs`` (default TDO) in
+    the periods ``strobe`` marks (default: the shift periods): the good value of each
+    at each sample (0, 1 or None), and per fault its first definite and first
+    possible detection (-1: none)."""
     cycles, sample = sim_cycles(program, setup, strobe)
     result: dict[str, Any] = core.simulate_sequence_faults_x(
         str(netlist),
@@ -202,8 +212,58 @@ def _simulate(
         blackbox_instances=list(blackbox),
         sim_threads=sim_threads,
         reference=reference,
+        unknown_nets=list(unknown_nets),
     )
     return result
+
+
+def _multiple_observation(
+    core: Any,
+    netlist: str | Path,
+    cell_map: str | Path,
+    program: TckProgram,
+    setup: JtagSetup,
+    faults: list[tuple[int, int]],
+    unsupported: str,
+    blackbox: Sequence[str],
+    sim_threads: int,
+    unknown_nets: Sequence[int],
+) -> list[int]:
+    """Per fault, the TCK period by which every completion of the unknowns has made
+    some compared bit differ -- a different one for each, perhaps -- else -1: some
+    completion escapes, or deciding ran out of budget. One run over TDO (compared at
+    the shifts) and every checked pin (where the program cares about it)."""
+    groups = pin_groups(program, setup)
+    columns = [program.shift] + [care for care, _, _ in groups]
+    outputs = [[setup.ports.tdo]] + [bits for _, _, bits in groups]
+    union = "".join(
+        "1" if any(column[p] == "1" for column in columns) else "0"
+        for p in range(len(program))
+    )
+    periods = [p for p, bit in enumerate(union) if bit == "1"]
+    cycles, sample = sim_cycles(program, setup, union)
+    result: dict[str, Any] = core.simulate_sequence_faults_mot_x(
+        str(netlist),
+        str(cell_map),
+        list(setup.input_order),
+        cycles,
+        sample,
+        [bit for bits in outputs for bit in bits],
+        [
+            [column[p] == "1" for column, bits in zip(columns, outputs) for _ in bits]
+            for p in periods
+        ],
+        faults,
+        initial_unknown=True,
+        unsupported_policy=unsupported,
+        blackbox_instances=list(blackbox),
+        sim_threads=sim_threads,
+        unknown_nets=list(unknown_nets),
+    )
+    return [
+        periods[by] if str(outcome) == "detected" else -1
+        for outcome, by in zip(result["outcome"], result["detected_by"])
+    ]
 
 
 def golden_gate(
@@ -215,10 +275,13 @@ def golden_gate(
     *,
     unsupported: str,
     blackbox: Sequence[str] = (),
-) -> list[int]:
-    """The netlist's fault-free TDO at each shift. Raises :class:`JtagGradeError` if it
-    depends on the initial flop state (is unknown with the flops powered up X) or
-    disagrees with the program on a care bit, or if a checked output pin does."""
+    unknowns: bool = False,
+    unknown_nets: Sequence[int] = (),
+) -> list[int | None]:
+    """The netlist's fault-free TDO at each shift (None: unknown, with ``unknowns``).
+    Raises :class:`JtagGradeError` if it depends on the initial flop state (is unknown
+    with the flops powered up X; with ``unknowns``, at a care bit) or disagrees with
+    the program on a care bit, or if a checked output pin does."""
     expected = {p.name: p.value for p in program.pins}
     for care, names, bits in pin_groups(program, setup):
         golden = _simulate(
@@ -234,6 +297,7 @@ def golden_gate(
             False,
             care,
             bits,
+            unknown_nets,
         )["golden"]
         periods = [p for p, c in enumerate(care) if c == "1"]
         for sample, period in enumerate(periods):
@@ -249,13 +313,26 @@ def golden_gate(
                         f"expects {expected[name][period]}"
                     )
     run = _simulate(
-        core, netlist, cell_map, program, setup, [], unsupported, blackbox, 1, False
+        core,
+        netlist,
+        cell_map,
+        program,
+        setup,
+        [],
+        unsupported,
+        blackbox,
+        1,
+        False,
+        unknown_nets=unknown_nets,
     )
     periods = program.shift_periods()
-    tdo: list[int] = []
+    tdo: list[int | None] = []
     for sample, row in enumerate(run["golden"]):
         if row[0] is None:
             period = periods[sample]
+            if unknowns and program.care[period] != "1":
+                tdo.append(None)
+                continue
             raise JtagGradeError(
                 f"TDO at TCK period {period} (test {program.test_of(period)}) "
                 "depends on the flops' initial state"
@@ -283,10 +360,15 @@ def grade_faults(
     blackbox: Sequence[str] = (),
     sim_threads: int = 1,
     reference: bool = False,
+    unknowns: bool = False,
+    unknown_nets: Sequence[int] = (),
 ) -> JtagGrade:
     """Grade ``faults`` (after :func:`golden_gate` passed): the first TDO sample, or
     checked pin, at which each differs from the fault-free machine. ``reference``
-    grades each with the scalar simulator instead (slow; for checking)."""
+    grades each with the scalar simulator instead (slow; for checking). With
+    ``unknowns``, a fault that only possibly differs is decided over multiple
+    observation times, else reported possible; without, it contradicts the
+    X-isolation proof and refuses the grade."""
     graded = [
         f for f in faults if (f.site_key, f.fault_type) not in setup.reset_path_faults
     ]
@@ -298,6 +380,7 @@ def grade_faults(
     observations: list[tuple[str | None, list[str]]] = [(None, [])]
     observations += [(care, bits) for care, _, bits in pin_groups(program, setup)]
     first_period: list[int] = [-1] * len(graded)
+    maybe = [False] * len(graded)
     for strobe, outputs in observations:
         run = _simulate(
             core,
@@ -312,17 +395,19 @@ def grade_faults(
             reference,
             strobe,
             outputs,
+            unknown_nets,
         )
         unknown = next(
             (f for f, possible in zip(graded, run["first_possible"]) if possible >= 0),
             None,
         )
-        if unknown is not None:
+        if unknown is not None and not unknowns:
             raise JtagGradeError(
                 f"fault {unknown.site_key} {unknown.fault_type}'s detection depends on "
                 "the flops' initial state (an output unknown where the good one is "
                 "known), which the X-isolation proof rules out"
             )
+        maybe = [m or p >= 0 for m, p in zip(maybe, run["first_possible"])]
         column = program.shift if strobe is None else strobe
         periods = [p for p, bit in enumerate(column) if bit == "1"]
         for index, first in enumerate(run["first_definite"]):
@@ -331,9 +416,31 @@ def grade_faults(
             period = periods[first]
             if first_period[index] < 0 or period < first_period[index]:
                 first_period[index] = period
+    # Only possibly different somewhere: decided over multiple observation times.
+    open_ = [k for k in range(len(graded)) if maybe[k] and first_period[k] < 0]
+    if open_:
+        decided = _multiple_observation(
+            core,
+            netlist,
+            cell_map,
+            program,
+            setup,
+            [specs[k] for k in open_],
+            unsupported,
+            blackbox,
+            sim_threads,
+            unknown_nets,
+        )
+        for k, period in zip(open_, decided):
+            first_period[k] = period
     detected: dict[int, tuple[str, int]] = {
         fault.id: (program.test_of(period), period)
         for fault, period in zip(graded, first_period)
         if period >= 0
     }
-    return JtagGrade(graded=len(graded), detected=detected, reset_path=skipped)
+    return JtagGrade(
+        graded=len(graded),
+        detected=detected,
+        reset_path=skipped,
+        possible=tuple(graded[k].id for k in open_ if first_period[k] < 0),
+    )

@@ -148,11 +148,13 @@ def analyze(
     drive: Sequence[tuple[str, str]] = (),
     observe: Sequence[tuple[str, str]] = (),
     clocks: Sequence[str] = (),
+    allow_unknown: bool = False,
 ) -> JtagSetup:
     """Classify every flop, settle the holds, and prove TDO (and every observed
     output) X-free -- or raise :class:`JtagSetupError` naming what breaks it.
     ``drive``/``observe``: the program's pins, (pin name, port bit); ``clocks``: the
-    driven bits that are clocks (see the module docstring)."""
+    driven bits that are clocks (see the module docstring). ``allow_unknown`` (the X
+    engine): an unknown may reach an output; everything else is proved as before."""
     data = json.loads(Path(netlist_path).read_text(encoding="utf-8"))
     module = data["modules"][top]
     cell_map = json.loads(Path(cell_map_path).read_text(encoding="utf-8"))
@@ -315,7 +317,9 @@ def analyze(
         tap_qs={flop.q for flop in tap},
         watched=watched,
     )
-    if reached := reached_from(x_sources):
+    # With unknowns allowed the grade itself keeps them: it compares and credits
+    # nothing where the fault-free machine is unknown.
+    if not allow_unknown and (reached := reached_from(x_sources)):
         raise _unknown_reaches(reached, watched, x_sources, memories, reached_from)
     return JtagSetup(
         ports=ports,

@@ -58,6 +58,7 @@ class JtagOutcome:
     up_to_date: bool
     verified: bool
     combined_coverage: float | None = None  # scan + jtag test coverage, percent
+    possible: int = 0  # only possibly detected (the X engine)
 
     def message(self, top: str) -> str:
         combined = (
@@ -68,7 +69,8 @@ class JtagOutcome:
         return (
             f"jtag top={top} periods={self.periods} graded={self.graded} "
             f"detected={self.detected} reset_path_ungraded={self.reset_path} "
-            f"combined_coverage={combined}"
+            + (f"possible={self.possible} " if self.possible else "")
+            + f"combined_coverage={combined}"
             + (" verified=true" if self.verified else "")
             + (
                 " up_to_date=true"
@@ -78,12 +80,37 @@ class JtagOutcome:
         )
 
 
-def _combined_coverage(conn: Any, campaign_id: int) -> float | None:
+def _combined_coverage(
+    conn: Any, campaign_id: int, possible_credit: float
+) -> float | None:
     from faultflow.db import summary
     from faultflow.jtag.store import report_blocks
 
-    blocks = report_blocks(conn, campaign_id, summary(conn, campaign_id=campaign_id))
+    data = summary(conn, campaign_id=campaign_id, possible_credit=possible_credit)
+    blocks = report_blocks(conn, campaign_id, data)
     return None if blocks is None else blocks[1]["test_coverage_percent"]
+
+
+def _possible_count(conn: Any, run_id: int) -> int:
+    from faultflow.jtag.store import ensure_tables
+
+    ensure_tables(conn)  # a run recorded before possible detections were
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM jtag_possible WHERE run_id = ?", (run_id,)
+        ).fetchone()[0]
+    )
+
+
+def _unknown_nets(cfg: FaultflowConfig, netlist: Path, top: str) -> list[int]:
+    """With [simulation] engine = x, the nets an unknown blackbox drives: unknown in
+    every cycle, as the scan protocol holds them."""
+    if cfg.simulation.engine != "x" or not cfg.blackbox_x_instances:
+        return []
+    from faultflow.scan.x_mask import instance_output_nets
+
+    module = json.loads(netlist.read_text(encoding="utf-8"))["modules"][top]
+    return list(instance_output_nets(module, cfg.blackbox_x_instances))
 
 
 def _require_scan_campaign(conn: Any) -> int:
@@ -263,6 +290,7 @@ def _build_setup(
         drive=drive,
         observe=observe,
         clocks=_clock_pins(access, drive),
+        allow_unknown=cfg.simulation.engine == "x",
     )
 
 
@@ -384,6 +412,10 @@ def run_jtag(
 
     start = time.perf_counter()
     setup = _build_setup(core, cfg, netlist, access, program)
+    # The X engine grades a chip with unknown values; the two-valued one doesn't
+    # (the setup proof refuses it).
+    unknowns = cfg.simulation.engine == "x"
+    unknown_nets = _unknown_nets(cfg, netlist, str(manifest["top"]))
     golden = golden_gate(
         core,
         netlist,
@@ -392,6 +424,8 @@ def run_jtag(
         setup,
         unsupported=unsupported,
         blackbox=blackbox,
+        unknowns=unknowns,
+        unknown_nets=unknown_nets,
     )
     verified = False
     if verify:
@@ -400,7 +434,8 @@ def run_jtag(
         verify_on_gate_level(cfg, manifest, program, setup, golden)
         verified = True
 
-    key = run_key(program, _file_digest(netlist), setup, blackbox)
+    key = run_key(program, _file_digest(netlist), setup, blackbox, unknowns)
+    credit = cfg.fault_model.possible_credit
     with connect(cfg.db_path) as conn:
         campaign_id = _require_scan_campaign(conn)
         previous = latest_run(conn, campaign_id)
@@ -418,7 +453,8 @@ def run_jtag(
                 seconds=time.perf_counter() - start,
                 up_to_date=True,
                 verified=verified,
-                combined_coverage=_combined_coverage(conn, campaign_id),
+                combined_coverage=_combined_coverage(conn, campaign_id, credit),
+                possible=_possible_count(conn, int(previous["id"])),
             )
         faults = [
             FaultRow(
@@ -452,6 +488,8 @@ def run_jtag(
         blackbox=blackbox,
         sim_threads=threads,
         reference=reference,
+        unknowns=unknowns,
+        unknown_nets=unknown_nets,
     )
     with connect(cfg.db_path) as conn:
         record_run(conn, campaign_id, key, program, setup, grade)
@@ -464,7 +502,7 @@ def run_jtag(
             },
             campaign_id=campaign_id,
         )
-        combined = _combined_coverage(conn, campaign_id)
+        combined = _combined_coverage(conn, campaign_id, credit)
     return JtagOutcome(
         graded=grade.graded,
         detected=len(grade.detected),
@@ -474,4 +512,5 @@ def run_jtag(
         up_to_date=False,
         verified=verified,
         combined_coverage=combined,
+        possible=len(grade.possible),
     )

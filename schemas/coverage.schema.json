@@ -346,6 +346,11 @@
           "additionalProperties": { "type": "integer", "minimum": 0 }
         },
         "detected_only_by_jtag": { "type": "integer", "minimum": 0 },
+        "possible": {
+          "description": "Faults the program only possibly detects (the X engine)",
+          "type": "integer",
+          "minimum": 1
+        },
         "scan_redundant_conflicts": { "type": "array", "items": { "type": "string" } },
         "holds": {
           "type": "object",
@@ -370,6 +375,12 @@
         "denominator": { "type": "integer", "minimum": 0 },
         "detected": { "type": "integer", "minimum": 0 },
         "redundant": { "type": "integer", "minimum": 0 },
+        "possible": {
+          "description": "Faults neither detects but scan or JTAG possibly does, credited at possible_credit_percent in the percentages (the X engine)",
+          "type": "integer",
+          "minimum": 1
+        },
+        "possible_credit_percent": { "type": "number", "minimum": 0, "maximum": 100 },
         "fault_coverage_percent": { "type": ["number", "null"] },
         "test_coverage_percent": { "type": ["number", "null"] }
       }
