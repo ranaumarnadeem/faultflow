@@ -332,6 +332,26 @@ campaign's, and `ff.py jtag` finds each fault in it by its site key.
 An inout in a program graded on the two-valued engine is refused. Scan patterns don't
 drive an inout pad: it is an output the chip drives, and X where it doesn't.
 
+#### Not supported yet
+
+- **Scan on inout pads (deferred).** Only `ff.py jtag` drives a pad as a tester does. The
+  scan flow (`sim --scan`, ATPG, exported patterns, STIL, the replays) never puts a value on
+  a pad whose driver the chip has released, so that pad reads X in a scan pattern and logic
+  behind it is observed only as *possible* where the chip's own driver is off. An inout
+  adds no over-credit to scan: its patterns replay on the sky130 cells. What is lost is
+  coverage of the logic behind a pad, and only a chip with bidirectional buses has any.
+  The register's own EXTEST program, graded by `ff.py jtag`, still tests the pads
+  themselves. Giving the scan protocol and the ATPG view a tester driver on each such pad
+  is a large change and is not planned for now.
+- **Only the pattern above is built and tested**: a pad the chip's own logic drives
+  through one tri-state driver (`assign pad = oe ? v : 1'bz;`) and reads back.
+- **A known gap on a boundary-scan chip (not fixed).** On the X engine, the scan campaign
+  of the test chip `boundary.yml` credits 9 faults (Q-stem and Q-mux faults) that the scalar
+  X scan protocol does not show. It happens without inout pads too, so it predates them; the
+  test that would catch it is a strict expected failure in `test_boundary_x.py`. Until it is
+  fixed, do not trust X-engine scan credit on a chip with a boundary register as
+  protocol-reproduced.
+
 ---
 
 ## Limits
@@ -348,3 +368,5 @@ drive an inout pad: it is an output the chip drives, and X where it doesn't.
   buffer or a gate is refused.
 - No credit is given for the BIST run itself: the memories are blackboxes, unknown to
   the two-valued simulator.
+- Inout pads in a boundary register work on the X engine only, and not in the scan flow
+  (see [Inout pads](#inout-pads), "Not supported yet").
