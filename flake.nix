@@ -9,10 +9,10 @@
     # integrity program ff.py wsp grades with, and retargets compressed scan
     # patterns through the continuous decompressor. Pinned to the commit they were
     # last run against (v0.0.7 plus warptap dev's two-state boundary register, with
-    # cells on clock pins);
+    # cells on clock pins, and the branch bscan-inout's inout pads);
     # stdlib-only for these uses, so its source on PYTHONPATH is enough.
     warptap = {
-      url = "github:ranaumarnadeem/warptap/3f1d071e395143364e6fd4bf6df178e61ac0d8ef";
+      url = "github:ranaumarnadeem/warptap/12387da60463564bb335efb1df017d0dfb4a552a";
       flake = false;
     };
   };
