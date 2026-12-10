@@ -104,7 +104,8 @@ def boundary_plan(boundary: AutombistBoundary) -> Any:
             c.port,
             bsr.BsrFunction(c.function),
             0,
-            None,
+            # An inout's bidir cell follows the control cell that enables it.
+            c.cell_number - 1 if c.function == "bidir" else None,
             c.bit,
         )
         for c in boundary.cells

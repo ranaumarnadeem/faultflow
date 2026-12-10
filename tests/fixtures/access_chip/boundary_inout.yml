@@ -1,0 +1,6 @@
+# A boundary register on a chip with inout pads, each driven through a tri-state driver.
+design:
+  sources: [rtl/inout_top.v]
+reset: {port: rst_n, active: low}
+jtag: {tck_max_mhz: 10}
+boundary_scan: {clocks: [clk]}

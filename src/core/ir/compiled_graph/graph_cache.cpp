@@ -70,7 +70,11 @@ CachedGraph build_graph(const std::string& json_path,
   const std::set<std::string> bb(blackbox_instances.begin(),
                                  blackbox_instances.end());
   graph.ng = NormalizedGraph::from_parsed(graph.parsed, cell_map, gp.unsupported, bb,
-                                          gp.x_mode);
+                                          gp.x_mode, gp.tester_inouts);
+  for (const TesterInout& tester : graph.ng.tester_inouts) {
+    graph.parsed.synthetic_nets[tester.label + kTesterValueSuffix] = tester.value_net;
+    graph.parsed.synthetic_nets[tester.label + kTesterEnableSuffix] = tester.enable_net;
+  }
   graph.cg = GraphCompiler::compile(graph.ng);
   return graph;
 }

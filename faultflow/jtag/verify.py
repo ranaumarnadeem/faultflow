@@ -110,13 +110,24 @@ def _testbench(
                     f"        {_bit_ref(name, index, width, offset)} = "
                     f"1'b{setup.holds[bit]};"
                 )
+    # An inout pad: a tri-state buffer of the testbench's own drives it, the tester's
+    # value where its enable is 1 -- the same two columns the simulator's tester driver
+    # takes (faultflow.jtag.grade.driven_columns).
+    testers: dict[str, str] = {}
+    for k, (_pin, pad, value, enable) in enumerate(setup.inouts):
+        decls.append(f"    reg tester_value_{k}, tester_enable_{k};")
+        decls.append(
+            f"    assign {_port_ref(module, pad)} = tester_enable_{k} ? "
+            f"tester_value_{k} : 1'bz;"
+        )
+        testers[value], testers[enable] = f"tester_value_{k}", f"tester_enable_{k}"
     decl_text = "\n".join(decls)
     conn_text = ",\n".join(conns)
     hold_text = "\n".join(holds)
-    driven = ", ".join(_port_ref(module, name) for name in columns)
+    driven = ", ".join(testers.get(name) or _port_ref(module, name) for name in columns)
     last = len(columns)
     tck = _escaped(ports.tck)
-    pins = [bit for _, bit in setup.observe]
+    pins = [bit for _, bit in setup.observe] + [pad for _, pad, _, _ in setup.inouts]
     show = ""
     if pins:
         values = ", ".join(_port_ref(module, bit) for bit in pins)
@@ -269,10 +280,11 @@ def replay_on_gate_level(
 
 
 def _check_pins(stdout: str, program: TckProgram, setup: JtagSetup) -> None:
-    """Every output pin the program checks reads what it expects where it cares."""
-    if not setup.observe:
+    """Every output pin and inout pad the program checks reads what it expects where it
+    cares."""
+    names = [name for name, _ in setup.observe] + [pin for pin, *_ in setup.inouts]
+    if not names:
         return
-    names = [name for name, _ in setup.observe]
     rows = {
         int(m.group(1)): m.group(2)
         for m in re.finditer(r"^PINS (\d+) (\S+)$", stdout, flags=re.MULTILINE)
@@ -282,7 +294,7 @@ def _check_pins(stdout: str, program: TckProgram, setup: JtagSetup) -> None:
             f"the gate-level replay sampled the pins in {len(rows)} of "
             f"{len(program)} periods"
         )
-    pins = {p.name: p for p in program.pins if p.direction == "output"}
+    pins = {p.name: p for p in program.pins if p.direction != "input"}
     for period, values in rows.items():
         for name, value in zip(names, values):
             pin = pins[name]

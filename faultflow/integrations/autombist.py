@@ -127,7 +127,7 @@ class AutombistBoundaryCell:
     cell_type: str
     port: str
     bit: int | None
-    function: str  # "input" | "output2"
+    function: str  # "input" | "clock" | "output2" | "control" | "bidir"
     instance: str
 
 
@@ -400,7 +400,14 @@ def _boundary(raw: Any, instances: set[str], where: str) -> AutombistBoundary | 
     for number, cell in enumerate(cells):
         if cell.cell_number != number:
             raise AutombistManifestError(f"{at}.cells must be numbered in chain order")
-        if cell.function not in ("input", "clock", "output2") or cell.port not in names:
+        # An inout's control cell is named for its pad's enable, "<port>_oe".
+        served = (
+            cell.port.removesuffix("_oe") if cell.function == "control" else cell.port
+        )
+        if (
+            cell.function not in ("input", "clock", "output2", "control", "bidir")
+            or served not in names
+        ):
             raise AutombistManifestError(f"{at}.cells[{number}] names no port or role")
         if cell.instance not in instances:
             raise AutombistManifestError(
@@ -708,6 +715,7 @@ def _synth_lines(top: str, liberty: LibraryArg, output_json: Path) -> list[str]:
         *library.read_lines(),
         f"hierarchy -check -top {top}",
         "proc",
+        *library.tribuf_lines(),
         "flatten",
         f"synth -top {top}",
         *library.map_lines(),

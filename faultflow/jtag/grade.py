@@ -21,6 +21,11 @@ as expected), and a fault that definitely differs from the fault-free machine on
 checked pin is detected there as well -- only where the program checks the pin, as a
 tester would.
 
+An inout pad is driven by the tester through a driver of its own where the program's
+``drive`` column is 1 (the graph with it, policy ``+io``, has the campaign's fault
+sites; a fault is found there by its site key) and read like an output where ``care``
+is 1.
+
 With ``unknowns`` ([simulation] engine = x), a value of the chip may be unknown: a
 flop nothing resets, an unknown blackbox's outputs. The golden gate then requires a
 known TDO only at a care bit, no fault is credited where the fault-free machine is
@@ -66,8 +71,11 @@ def trst_lead_in(program: TckProgram) -> int:
 
 
 def pin_bits(setup: JtagSetup, direction: str) -> dict[str, str]:
-    """The program's pin name -> netlist port bit, of its pins of ``direction``."""
-    return dict(setup.drive if direction == "input" else setup.observe)
+    """The program's pin name -> netlist port bit, of its pins of ``direction``: an
+    inout pad is also an output, read at its pad."""
+    if direction == "input":
+        return dict(setup.drive)
+    return {**dict(setup.observe), **{pin: pad for pin, pad, _, _ in setup.inouts}}
 
 
 def driven_columns(program: TckProgram, setup: JtagSetup) -> dict[str, str]:
@@ -89,6 +97,21 @@ def driven_columns(program: TckProgram, setup: JtagSetup) -> dict[str, str]:
                 f"the TCK program drives pin {pin.name}, which the setup doesn't map"
             )
         columns[bits[pin.name]] = pin.value
+    # An inout pad: the tester's driver gets the value where the program drives, and
+    # is enabled there -- released elsewhere, where the chip's own driver may drive it.
+    testers = {pin: (value, enable) for pin, _pad, value, enable in setup.inouts}
+    for pin in program.pins:
+        if pin.direction != "inout":
+            continue
+        if pin.name not in testers:
+            raise JtagGradeError(
+                f"the TCK program drives pad {pin.name}, which the setup doesn't map"
+            )
+        value_input, enable_input = testers[pin.name]
+        columns[value_input] = "".join(
+            v if d == "1" else "0" for v, d in zip(pin.value, pin.drive)
+        )
+        columns[enable_input] = pin.drive
     pulse = setup.pulse
     if pulse is not None:
         lead = trst_lead_in(program)
@@ -168,7 +191,7 @@ def pin_groups(
     bits = pin_bits(setup, "output")
     groups: dict[str, list[str]] = {}
     for pin in program.pins:
-        if pin.direction != "output" or "1" not in pin.care:
+        if pin.direction == "input" or "1" not in pin.care:
             continue
         if pin.name not in bits:
             raise JtagGradeError(

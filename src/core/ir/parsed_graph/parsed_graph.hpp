@@ -42,6 +42,9 @@ struct ParsedGraph {
   std::map<std::string, ParsedModule> modules;
   std::string top;
   std::set<std::string> lib_cells;
+  // Names of nets the netlist doesn't have, added after normalization (a tester
+  // driver's value and enable, tester_inout.hpp), resolved by net_id_by_name first.
+  std::map<std::string, int> synthetic_nets;
 
   // keep_x: an X-mode parse, x and z bits become XZ_NET_ID instead of
   // CONST0_NET_ID (types.hpp).

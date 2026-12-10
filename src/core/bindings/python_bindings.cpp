@@ -1435,6 +1435,22 @@ std::vector<std::string> unknown_cell_instances_py(
   return {graph.ng.unknown_cells.begin(), graph.ng.unknown_cells.end()};
 }
 
+// The tester drivers of an X-mode graph built with the "+io" option: per inout pad bit
+// a tristate buffer drives, (label, value input name, enable input name) -- the names
+// the sequence simulators take as inputs (ir/tester_inout.hpp).
+py::list tester_inouts_py(const std::string& json_path, const std::string& cell_map_path,
+                          const std::string& unsupported_policy,
+                          const std::vector<std::string>& blackbox_instances) {
+  const CachedGraph& graph = load_cached_graph(
+      json_path, cell_map_path, unsupported_policy, blackbox_instances);
+  py::list out;
+  for (const TesterInout& tester : graph.ng.tester_inouts) {
+    out.append(py::make_tuple(tester.label, tester.label + kTesterValueSuffix,
+                              tester.label + kTesterEnableSuffix));
+  }
+  return out;
+}
+
 py::list list_site_keys_py(const std::string& json_path,
                            const std::string& cell_map_path,
                            const std::string& unsupported_policy,
@@ -2211,6 +2227,9 @@ PYBIND11_MODULE(_faultflow_core, m) {
   m.def("unknown_cell_instances", &faultflow::unknown_cell_instances_py,
         py::arg("json_path"), py::arg("cell_map_path"),
         py::arg("unsupported_policy") = "fail",
+        py::arg("blackbox_instances") = std::vector<std::string>{});
+  m.def("tester_inouts", &faultflow::tester_inouts_py, py::arg("json_path"),
+        py::arg("cell_map_path"), py::arg("unsupported_policy") = "fail+io+x",
         py::arg("blackbox_instances") = std::vector<std::string>{});
   m.def("list_site_keys", &faultflow::list_site_keys_py, py::arg("json_path"),
         py::arg("cell_map_path"), py::arg("unsupported_policy") = "fail",

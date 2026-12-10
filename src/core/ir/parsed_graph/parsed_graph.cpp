@@ -262,6 +262,10 @@ std::optional<std::pair<std::string, size_t>> split_bracket_index(
 
 int ParsedGraph::net_id_by_name(const std::string& name) const {
   const ParsedModule& mod = top_module();
+  const auto synthetic = synthetic_nets.find(name);
+  if (synthetic != synthetic_nets.end()) {
+    return synthetic->second;
+  }
   auto port_it = mod.ports.find(name);
   if (port_it != mod.ports.end() && !port_it->second.bits.empty()) {
     return port_it->second.bits.front();

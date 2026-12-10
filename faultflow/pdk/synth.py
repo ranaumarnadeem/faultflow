@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Any, Union
 
 if TYPE_CHECKING:
     from faultflow.config import FaultflowConfig
@@ -35,6 +35,11 @@ class SynthLibrary:
     cells: tuple[Path, ...] = ()
     # Cells mapping must not use (FaultflowConfig.dont_use).
     dont_use: tuple[str, ...] = ()
+    # The X engine's tristate buffer (faultflow.pdk.x_synth.TristateCell) and the file
+    # of the techmap that puts Yosys's ``$_TBUF_`` on it: a design's ``oe ? a : 1'bz``
+    # then becomes the library's cell. None (two-valued): the script is as it was.
+    tristate: Any = None
+    tristate_map: Path | None = None
 
     @classmethod
     def of(cls, library: "SynthLibrary | Path") -> "SynthLibrary":
@@ -58,11 +63,22 @@ class SynthLibrary:
             for path in self.cell_files
         ]
 
+    def tribuf_lines(self) -> list[str]:
+        """Right after ``proc``: ``tribuf``, with a tristate buffer to map onto --
+        without it ``synth`` reads a ``1'bz`` as a don't-care and drops the driver."""
+        return ["tribuf"] if self.tristate is not None else []
+
     def map_lines(self) -> list[str]:
-        """dfflibmap and abc onto `liberty`, its unmodelled cells excluded."""
+        """dfflibmap and abc onto `liberty`, its unmodelled cells excluded, and between
+        them the tristate buffers (a techmap, then ``simplemap`` for the inverters it
+        may add)."""
         dont = "".join(f" -dont_use {cell}" for cell in self.dont_use)
+        tristate = []
+        if self.tristate is not None and self.tristate_map is not None:
+            tristate = [f"techmap -map {_quote(self.tristate_map)}", "simplemap"]
         return [
             f"dfflibmap -liberty {_quote(self.liberty)}{dont}",
+            *tristate,
             f"abc -liberty {_quote(self.liberty)}{dont}",
         ]
 

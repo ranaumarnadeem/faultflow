@@ -127,6 +127,8 @@ class InsertResult:
     setup: Path | None = None
     controls: tuple[ControlSpec, ...] = ()
     access_pdl: Path | None = None
+    # The design drives z somewhere (a tri-state pad): its synthesis maps the driver.
+    has_tristate: bool = False
 
 
 @dataclass
@@ -144,7 +146,10 @@ def liberty_cells(liberty: Path) -> frozenset[str]:
     return frozenset(re.findall(r'\bcell\s*\(\s*"?([A-Za-z0-9_$]+)"?\s*\)', text))
 
 
-def _refuse_unsupported(netlist: dict[str, Any]) -> None:
+def _refuse_unsupported(netlist: dict[str, Any], *, tristate: bool = False) -> None:
+    """Refuse what the Yosys round trip can't keep. With ``tristate`` (the X engine,
+    which models tri-state buses) a ``$mux`` with a ``z`` operand -- the ``assign io =
+    oe ? v : 1'bz`` idiom, as Yosys lowers it -- is allowed."""
     for module_name, module in netlist["modules"].items():
         for cell_name, cell in module.get("cells", {}).items():
             if cell.get("type") in _REFUSED_CELLS:
@@ -152,12 +157,26 @@ def _refuse_unsupported(netlist: dict[str, Any]) -> None:
                     f"{module_name}.{cell_name} is a {cell['type']} cell; mbist-insert "
                     "writes the design back with Yosys and can't keep it"
                 )
+            if tristate and cell.get("type") == "$mux":
+                continue
             for bits in cell.get("connections", {}).values():
                 if "z" in bits:
                     raise InsertError(
-                        f"{module_name}.{cell_name} drives z: tri-state logic isn't "
-                        "supported"
+                        f"{module_name}.{cell_name} drives z: tri-state logic needs "
+                        "the X engine ([simulation] engine = x in the design's .ofs)"
                     )
+
+
+def has_tristate_driver(netlist: dict[str, Any]) -> bool:
+    """Whether the design drives z anywhere: a ``$mux`` with a ``z`` operand, the
+    ``assign io = oe ? v : 1'bz`` idiom as Yosys lowers it."""
+    return any(
+        "z" in bits
+        for module in netlist["modules"].values()
+        for cell in module.get("cells", {}).values()
+        if cell.get("type") == "$mux"
+        for bits in cell.get("connections", {}).values()
+    )
 
 
 def _int(value: Any) -> int:
@@ -464,6 +483,7 @@ def mbist_insert(
     out: Path,
     taken: Iterable[str] = (),
     cells: Sequence[Path] = (),
+    tristate: bool = False,
 ) -> InsertResult:
     """Insert the collars of the insertion file's memories into the design
     under `top`, writing into `out`: `<top>_mbist.v`, `<top>_mbist.sdc`,
@@ -472,13 +492,16 @@ def mbist_insert(
     boundary-scan register sits on the same TAP (mbist/access.py does those
     without a memory). `taken` names cells (a liberty's, say) no module
     mbist-insert creates may be named after; `cells` are the Liberty files of
-    the libraries whose cells the design instantiates."""
+    the libraries whose cells the design instantiates. `tristate`: the design may
+    drive a pad through a tri-state driver (the X engine models it)."""
     from faultflow.mbist.access import access_insert, control_ports, write_access_files
 
     spec = load_mbist_spec(spec_path)
     if not spec.memories:
         if spec.controls or spec.boundary_scan is not None:
-            return access_insert(spec, top, out=out, taken=taken, cells=cells)
+            return access_insert(
+                spec, top, out=out, taken=taken, cells=cells, tristate=tristate
+            )
         raise InsertError(
             "the insertion file configures no memory, no control and no boundary_scan"
         )
@@ -489,7 +512,7 @@ def mbist_insert(
 
     groups = _groups(spec)
     design = elaborate(spec.design, top, workdir=work / "design", cells=cells)
-    _refuse_unsupported(design.netlist)
+    _refuse_unsupported(design.netlist, tristate=tristate)
     modules: Modules = design.netlist["modules"]
     taken_names = set(taken)
     if spec.jtag is not None:
@@ -708,6 +731,7 @@ def mbist_insert(
         setup=setup,
         controls=spec.controls,
         access_pdl=access_pdl,
+        has_tristate=has_tristate_driver(design.netlist),
     )
 
 
@@ -865,7 +889,13 @@ def insert_command(
         library, _ = design_synth_library(base)
         cells = library.cell_files
         taken = frozenset().union(*(liberty_cells(p) for p in cells))
-    result = mbist_insert(spec, top, out=out, taken=taken, cells=cells)
+    tristate = (
+        base is not None
+        and base.get("simulation", "engine", fallback="").strip().lower() == "x"
+    )
+    result = mbist_insert(
+        spec, top, out=out, taken=taken, cells=cells, tristate=tristate
+    )
     boundary = None if result.jtag is None else result.jtag.boundary
     parts = []
     if result.memories:
@@ -933,6 +963,24 @@ def insert_command(
     return "\n".join(lines)
 
 
+def _with_tristate(
+    library: SynthLibrary, cell_lib: Path, map_path: Path
+) -> SynthLibrary:
+    """`library` with the X engine's tristate buffer: the library's cell for Yosys's
+    ``$_TBUF_``, its techmap written to `map_path`. A library with no such cell is
+    returned as it is (a tri-state driver then stays a cell no map models)."""
+    import dataclasses
+
+    from faultflow.pdk.x_synth import latch_techmap, tristate_cell
+
+    cell = tristate_cell(json.loads(cell_lib.read_text(encoding="utf-8")))
+    if cell is None:
+        return library
+    map_path.parent.mkdir(parents=True, exist_ok=True)
+    map_path.write_text(latch_techmap({}, cell), encoding="utf-8")
+    return dataclasses.replace(library, tristate=cell, tristate_map=map_path)
+
+
 def _synthesize_for_flow(
     result: InsertResult,
     spec: MbistSpec,
@@ -951,6 +999,14 @@ def _synthesize_for_flow(
 
     assert spec.reset is not None and result.manifest is not None
     library, cell_lib = design_synth_library(base)
+    if (
+        result.has_tristate
+        and base.get("simulation", "engine", fallback="").strip().lower() == "x"
+    ):
+        # The X engine models a tri-state driver: it maps onto the library's cell.
+        # Only a design with one gets the extra passes, so every other design's
+        # synthesis (and its cell names) is the one the two-valued engine runs.
+        library = _with_tristate(library, cell_lib, out / "synth" / "x_tristate_map.v")
     chip = synthesize_inserted(
         result.rtl,
         result.top,

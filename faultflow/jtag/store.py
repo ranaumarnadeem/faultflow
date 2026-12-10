@@ -84,6 +84,10 @@ def run_key(
     }
     if setup.pulse is not None:
         key["pulse"] = [setup.pulse.port, setup.pulse.active]
+    if setup.inouts:
+        # Keyed only with inout pads (graded with tester drivers), so a chip without
+        # keeps its grades up to date.
+        key["inouts"] = [list(pad) for pad in setup.inouts]
     if unknowns:
         key["unknowns"] = True
     text = json.dumps(key, sort_keys=True)

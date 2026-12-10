@@ -223,15 +223,16 @@ def _pin_map(
     module: Mapping[str, Any],
     program: TckProgram,
     access: AutombistTestAccess | None,
-) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    """The program's pins as netlist port bits: (drive, observe), each (pin name,
-    port bit). A pin names a bit by its HDL number; the ranges the manifest records
-    (or the netlist's own offset and upto) give its position."""
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]]]:
+    """The program's pins as netlist port bits: (drive, observe, inouts), each (pin
+    name, port bit). A pin names a bit by its HDL number; the ranges the manifest
+    records (or the netlist's own offset and upto) give its position."""
     ranges: dict[str, tuple[int, int, bool]] = {}
     if access is not None and access.boundary is not None:
         ranges = {p.name: (p.width, p.offset, p.upto) for p in access.boundary.ports}
     drive: list[tuple[str, str]] = []
     observe: list[tuple[str, str]] = []
+    inouts: list[tuple[str, str]] = []
     ports = module.get("ports", {})
     for pin in program.pins:
         port = ports.get(pin.port)
@@ -252,8 +253,9 @@ def _pin_map(
         if not 0 <= position < width:
             raise JtagError(f"the chip's {pin.port} has no bit for pin {pin.name}")
         bit = pin.port if width == 1 else f"{pin.port}[{position}]"
-        (drive if pin.direction == "input" else observe).append((pin.name, bit))
-    return drive, observe
+        group = {"input": drive, "output": observe}.get(pin.direction, inouts)
+        group.append((pin.name, bit))
+    return drive, observe, inouts
 
 
 def _build_setup(
@@ -271,9 +273,10 @@ def _build_setup(
     top = str(manifest["top"])
     drive: list[tuple[str, str]] = []
     observe: list[tuple[str, str]] = []
+    inouts: list[tuple[str, str]] = []
     if program.pins:
         data = json.loads(netlist.read_text(encoding="utf-8"))
-        drive, observe = _pin_map(data["modules"][top], program, access)
+        drive, observe, inouts = _pin_map(data["modules"][top], program, access)
     jcfg = cfg.jtag
     return analyze(
         core,
@@ -291,7 +294,31 @@ def _build_setup(
         observe=observe,
         clocks=_clock_pins(access, drive),
         allow_unknown=cfg.simulation.engine == "x",
+        inouts=inouts,
     )
+
+
+def _in_graph(
+    core: Any,
+    netlist: Path,
+    cell_map: Path,
+    policy: str,
+    blackbox: list[str],
+    faults: list[FaultRow],
+) -> list[FaultRow]:
+    """``faults`` with the compiled indices of the graph ``policy`` builds, found by
+    site key: the campaign's indices are its own graph's."""
+    index = {
+        str(row["site_key"]): int(row["compiled_net_index"])
+        for row in core.list_site_keys(str(netlist), str(cell_map), policy, blackbox)
+    }
+    missing = [f.site_key for f in faults if f.site_key not in index]
+    if missing:
+        raise JtagError(
+            f"the graph with tester drivers has no fault site {missing[0]}: the "
+            "campaign and the netlist disagree"
+        )
+    return [f._replace(compiled_net_index=index[f.site_key]) for f in faults]
 
 
 def _clock_pins(
@@ -412,6 +439,10 @@ def run_jtag(
 
     start = time.perf_counter()
     setup = _build_setup(core, cfg, netlist, access, program)
+    if setup.inouts:
+        # The tester drives each inout pad through a driver of its own, in a graph that
+        # has it: ("+io"): the same sites as the campaign's, other compiled indices.
+        unsupported = f"{cfg.simulation.unsupported_cells}+io+x"
     # The X engine grades a chip with unknown values; the two-valued one doesn't
     # (the setup proof refuses it).
     unknowns = cfg.simulation.engine == "x"
@@ -474,6 +505,8 @@ def run_jtag(
                 (campaign_id,),
             )
         ]
+    if setup.inouts:
+        faults = _in_graph(core, netlist, cell_map, unsupported, blackbox, faults)
     threads = resolve_sim_threads(
         sim_threads if sim_threads is not None else cfg.simulation.sim_threads
     )

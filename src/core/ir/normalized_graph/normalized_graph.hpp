@@ -8,6 +8,7 @@
 #include "common/types.hpp"
 #include "ir/normalized_graph/cell_map.hpp"
 #include "ir/parsed_graph/parsed_graph.hpp"
+#include "ir/tester_inout.hpp"
 
 namespace faultflow {
 
@@ -89,11 +90,15 @@ struct NormalizedGraph {
   // Built for the X engine (graph_policy.hpp): x/z bits (XZ_NET_ID, from a
   // keep_x parse) are a CONSTX node.
   bool x_mode = false;
+  // X mode with tester drivers ("+io"): each inout bit a tristate buffer drives and
+  // the tester's value and enable inputs onto it (tester_inout.hpp).
+  std::vector<TesterInout> tester_inouts;
 
   static NormalizedGraph from_parsed(
       const ParsedGraph& parsed, const CellMap& cell_map,
       const std::string& unsupported_policy = "fail",
-      const std::set<std::string>& blackbox_instances = {}, bool x_mode = false);
+      const std::set<std::string>& blackbox_instances = {}, bool x_mode = false,
+      bool tester_inouts = false);
 };
 
 }  // namespace faultflow

@@ -86,7 +86,9 @@ Implemented today:
   state changes some care bit, not necessarily the same one (multiple observation
   times, decided by SAT). With `engine = x`, `ff.py jtag` grades a boundary-scan
   register on a chip with unknown outputs the same way, and credits what stays possible
-  at the possible credit. Its synthesis maps a design's latches
+  at the possible credit; an inout pad the chip drives through a tri-state driver gets
+  a control and a bidirectional boundary cell, and the tester drives it through a driver
+  of its own where the register has released it. Its synthesis maps a design's latches
   and `1'bz` drivers onto the library's own cells. It doesn't yet model launch-on-shift
   transition faults in a design with several capture sets, which it refuses.
 

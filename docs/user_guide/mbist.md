@@ -252,7 +252,8 @@ boundary_scan: {clocks: [clk]}       # or true; also {exclude: [some_port]}
 ```
 
 Every bit of every input and output of your chip gets a cell, except the control ports
-and the ports you `exclude` -- an inout is refused, so exclude it. The clocks you list get an
+and the ports you `exclude`. An inout gets two (see Inout pads below; on the X engine
+only). The clocks you list get an
 **observe-only** cell (`BC_4`: it captures the pin and drives nothing), and the chip reset
 an input cell, so every pin of the chip is observed, as IEEE 1149.1 asks. If you
 `exclude` the reset, the clocks get no cell either: the test program moves a clock only
@@ -304,6 +305,32 @@ no fault where the fault-free chip is unknown, and decides a fault that only pos
 differs over multiple observation times (detected if every value of the unknowns shows
 it somewhere, perhaps at a different bit for each). What stays possible is reported as
 `possible` and credited at `[fault_model] possible_credit`.
+
+### Inout pads
+
+A chip may have inout pads its own logic drives through a tri-state driver (`assign pad =
+oe ? v : 1'bz;`) and reads back. That is tri-state logic, which only the X engine models,
+so `mbist-insert` accepts it only when the design's `.ofs` says `[simulation] engine = x`
+(otherwise it refuses, naming the engine), and synthesizes the driver onto the library's
+tri-state buffer.
+
+Each bit of an inout gets a **control cell** (`BC_1`, holding the driver's enable) and a
+**bidirectional cell** (`BC_7`, holding its data and always capturing the pad itself,
+whoever drives it). The chip's own driver is kept: its enable and data come through a
+mode mux each, so under EXTEST the register drives the pad (control cell 1) or releases it
+(0), and the pad -- the net the chip reads -- is never moved.
+
+`ff.py jtag` drives a released pad as a tester does: the integrity program has an `inout`
+pin per pad bit with a `value`, a `drive` column (1 where the tester drives the value,
+the register having released the pad) and a `care` column (1 where the register drives
+the pad and the program checks it). The simulator gives each such pad a tester driver of
+its own, a value and an enable input into the pad's bus, so a pad the register drives and
+the tester drives at once reads X, and one nothing drives floats (X) and is compared
+nowhere. The graph that has these drivers has the same fault sites as the scan
+campaign's, and `ff.py jtag` finds each fault in it by its site key.
+
+An inout in a program graded on the two-valued engine is refused. Scan patterns don't
+drive an inout pad: it is an output the chip drives, and X where it doesn't.
 
 ---
 

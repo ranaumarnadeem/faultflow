@@ -48,6 +48,19 @@ def skip_unless_boundary_warptap() -> None:
     pytest.skip(message)
 
 
+def skip_unless_inout_warptap() -> None:
+    """Skip unless warptap's two-state register also serves an inout pad."""
+    skip_unless_boundary_warptap()
+    from warptap import bsr_model  # type: ignore[import-not-found]
+
+    if hasattr(bsr_model.TwoStateBoundaryRegister, "set_pad"):
+        return
+    message = "needs warptap with inout pads in its two-state boundary register"
+    if os.environ.get("FAULTFLOW_REQUIRE_BOUNDARY") == "1":
+        pytest.fail(message)
+    pytest.skip(message)
+
+
 def skip_unless_tools() -> None:
     from faultflow.runner.runner import _load_core
 

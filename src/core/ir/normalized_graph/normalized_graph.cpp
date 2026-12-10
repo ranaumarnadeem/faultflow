@@ -296,7 +296,7 @@ std::string driver_name(const NormalizedGraph& ng, int node) {
 NormalizedGraph NormalizedGraph::from_parsed(
     const ParsedGraph& parsed, const CellMap& cell_map,
     const std::string& policy,
-    const std::set<std::string>& blackbox_instances, bool x_mode) {
+    const std::set<std::string>& blackbox_instances, bool x_mode, bool tester_inouts) {
   NormalizedGraph ng;
   ng.x_mode = x_mode;
   const ParsedModule& mod = parsed.top_module();
@@ -691,6 +691,63 @@ NormalizedGraph NormalizedGraph::from_parsed(
       }
       ng.nets[qn_net].driver = inv.id;
       ng.nodes[inv.id] = std::move(inv);
+    }
+  }
+
+  // X mode with tester drivers (tester_inout.hpp): an inout port bit a tristate buffer
+  // drives gets one more driver on its bus, the tester's -- a tristate buffer of its
+  // own, its value and enable two primary inputs (nets above every id the netlist
+  // uses, without fault sites).
+  if (x_mode && tester_inouts) {
+    int next_tester_net = 0;
+    const auto above = [&](int id) { next_tester_net = std::max(next_tester_net, id + 1); };
+    for (const auto& [pname, port] : mod.ports) {
+      std::for_each(port.bits.begin(), port.bits.end(), above);
+    }
+    for (const auto& [iname, cell] : mod.cells) {
+      for (const auto& [pin, bits] : cell.conns) {
+        std::for_each(bits.begin(), bits.end(), above);
+      }
+    }
+    for (const auto& [nname, net] : mod.netnames) {
+      std::for_each(net.bits.begin(), net.bits.end(), above);
+    }
+    for (const auto& [pname, port] : mod.ports) {
+      if (port.direction != "inout") {
+        continue;
+      }
+      for (size_t i = 0; i < port.bits.size(); ++i) {
+        const int pad = port.bits[i];
+        if (pad < 0 || bus_drivers.count(pad) == 0) {
+          continue;
+        }
+        const std::string label =
+            port.bits.size() == 1 ? pname : pname + "[" + std::to_string(i) + "]";
+        const int value = next_tester_net++;
+        const int enable = next_tester_net++;
+        for (const int net : {value, enable}) {
+          ensure_net(net);
+          ng.nets[net].is_pi = true;
+          ng.nets[net].is_internal = true;
+          ng.PIs.insert(net);
+        }
+        const int own = next_internal_net--;
+        ensure_net(own);
+        ng.nets[own].is_internal = true;
+        NormNode node;
+        node.id = next_node_id++;
+        node.instance = "$tester$" + label;
+        node.type = NodeType::GATE;
+        node.gate_type = GateType::TBUF_P;
+        node.input_pins["A"] = value;
+        node.input_pins["E"] = enable;
+        node.input_order = {"A", "E"};
+        node.output_pins["Z"] = own;
+        ng.nets[own].driver = node.id;
+        bus_drivers[pad].push_back(own);
+        ng.nodes[node.id] = std::move(node);
+        ng.tester_inouts.push_back({label, pad, value, enable});
+      }
     }
   }
 

@@ -44,13 +44,17 @@ class TapParams:
 class PinColumn:
     """A chip pin of a v2 program: ``value`` per TCK period, driven (an input) or
     what the pin reads before its rising edge where ``care`` is 1 (an output).
-    ``bit`` is the HDL bit number of a vector port, None for a 1-bit port."""
+    ``bit`` is the HDL bit number of a vector port, None for a 1-bit port. An inout
+    pad is both, at different periods: the tester drives ``value`` where ``drive`` is 1
+    (the chip's own driver is off) and checks it where ``care`` is 1 (the chip drives
+    it); the two are never both 1."""
 
     port: str
     bit: int | None
-    direction: str  # "input" | "output"
+    direction: str  # "input" | "output" | "inout"
     value: str
-    care: str = ""  # outputs only
+    care: str = ""  # outputs and inouts only
+    drive: str = ""  # inouts only
 
     @property
     def name(self) -> str:
@@ -115,7 +119,8 @@ class TckProgram:
                     "bit": pin.bit,
                     "direction": pin.direction,
                     "value": pin.value,
-                    **({"care": pin.care} if pin.direction == "output" else {}),
+                    **({"care": pin.care} if pin.direction != "input" else {}),
+                    **({"drive": pin.drive} if pin.direction == "inout" else {}),
                 }
                 for pin in self.pins
             ]
@@ -157,6 +162,7 @@ class TckProgram:
                     direction=str(p["direction"]),
                     value=str(p["value"]),
                     care=str(p.get("care", "")),
+                    drive=str(p.get("drive", "")),
                 )
                 for p in (data["pins"] if version == PINS_VERSION else ())
             )
@@ -185,11 +191,17 @@ class TckProgram:
             raise JtagProgramError("TCK program marks a non-shift cycle as care")
         names: set[str] = set()
         for pin in pins:
-            strings = [pin.value] + ([pin.care] if pin.direction == "output" else [])
+            strings = [pin.value]
+            strings += [pin.care] if pin.direction in ("output", "inout") else []
+            strings += [pin.drive] if pin.direction == "inout" else []
             if (
-                pin.direction not in ("input", "output")
+                pin.direction not in ("input", "output", "inout")
                 or pin.name in names
                 or any(len(s) != count or set(s) - {"0", "1"} for s in strings)
+                or (
+                    pin.direction == "inout"
+                    and any(c == "1" and d == "1" for c, d in zip(pin.care, pin.drive))
+                )
             ):
                 raise JtagProgramError(f"TCK program has a malformed pin {pin.name!r}")
             names.add(pin.name)

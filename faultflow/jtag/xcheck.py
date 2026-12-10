@@ -39,6 +39,12 @@ checks chip outputs (``observe``): the driven inputs are no holds, a flop one cl
 resets is no frozen known flop, and the X closure must reach no observed output either
 -- so the chip's outputs, which the register captures, must come from known state.
 
+An inout pad of a version 2 program (``inouts``, the X engine only) is neither driven
+nor held: the simulator gives it a tester driver -- a value and an enable input into
+the pad's bus (``_faultflow_core.tester_inouts``; they follow the chip's inputs in
+``input_order``) -- which the program enables where the register has released the
+pad.
+
 ``clocks`` are the driven pins that are the chip's clocks (the register's clock cells).
 The program moves one only while it asserts the chip reset (:mod:`faultflow.jtag.grade`
 refuses a program that doesn't), so it is classified as a clock held at 0: an edge can
@@ -104,6 +110,9 @@ class JtagSetup:
     observe: tuple[tuple[str, str], ...] = ()
     # The driven clocks, which the program moves only under the chip reset.
     still_clocks: tuple[str, ...] = ()
+    # The program's inout pads: (pin name, the pad's port bit, the tester's value input,
+    # its enable input). The tester inputs are in ``input_order`` after the chip's own.
+    inouts: tuple[tuple[str, str, str, str], ...] = ()
 
 
 def _known_value(
@@ -149,16 +158,31 @@ def analyze(
     observe: Sequence[tuple[str, str]] = (),
     clocks: Sequence[str] = (),
     allow_unknown: bool = False,
+    inouts: Sequence[tuple[str, str]] = (),
 ) -> JtagSetup:
     """Classify every flop, settle the holds, and prove TDO (and every observed
     output) X-free -- or raise :class:`JtagSetupError` naming what breaks it.
     ``drive``/``observe``: the program's pins, (pin name, port bit); ``clocks``: the
     driven bits that are clocks (see the module docstring). ``allow_unknown`` (the X
-    engine): an unknown may reach an output; everything else is proved as before."""
+    engine): an unknown may reach an output; everything else is proved as before.
+    ``inouts``: the program's inout pads, (pin name, port bit): the X engine drives
+    each through a tester driver of its own (a value and an enable input), which the
+    chip's tri-state driver shares the pad with."""
     data = json.loads(Path(netlist_path).read_text(encoding="utf-8"))
     module = data["modules"][top]
     cell_map = json.loads(Path(cell_map_path).read_text(encoding="utf-8"))
     net = Netlist(module, cell_map)
+    pad_inputs = _tester_inputs(
+        core,
+        netlist_path,
+        cell_map_path,
+        unsupported,
+        blackbox_instances,
+        inouts,
+        dict(port_bits(module, "inout")),
+        allow_unknown,
+        top,
+    )
 
     inputs = port_bits(module, "input")
     input_names = [name for name, _ in inputs]
@@ -323,7 +347,9 @@ def analyze(
         raise _unknown_reaches(reached, watched, x_sources, memories, reached_from)
     return JtagSetup(
         ports=ports,
-        input_order=tuple(input_names),
+        input_order=tuple(input_names)
+        + tuple(name for _, _, value, enable in pad_inputs for name in (value, enable)),
+        inouts=tuple(pad_inputs),
         holds={n: v for n, v in settled.items() if n not in clocks},
         tap_flops=tuple(f.instance for f in tap),
         frozen_known=tuple(f.instance for f in frozen if f.q in known_q),
@@ -334,6 +360,54 @@ def analyze(
         observe=tuple(observe),
         still_clocks=tuple(clocks),
     )
+
+
+def _tester_inouts_error(label: str, top: str) -> JtagSetupError:
+    return JtagSetupError(
+        f"the TCK program drives pad {label}, which has no tri-state driver in {top} "
+        "for a tester to share it with"
+    )
+
+
+def _tester_inputs(
+    core: Any,
+    netlist_path: str | Path,
+    cell_map_path: str | Path,
+    unsupported: str,
+    blackbox_instances: Sequence[str],
+    inouts: Sequence[tuple[str, str]],
+    pads: Mapping[str, int],
+    allow_unknown: bool,
+    top: str,
+) -> list[tuple[str, str, str, str]]:
+    """The program's inout pads with their tester inputs, (pin name, port bit, value
+    input, enable input) -- or raise :class:`JtagSetupError`."""
+    if not inouts:
+        return []
+    if not allow_unknown:
+        raise JtagSetupError(
+            f"the TCK program drives the inout pad {inouts[0][1]}: an inout is graded "
+            "on the X engine ([simulation] engine = x)"
+        )
+    absent = sorted({label for _, label in inouts} - set(pads))
+    if absent:
+        raise JtagSetupError(f"the TCK program names {absent[0]}, no inout of {top}")
+    found = {
+        label: (value, enable)
+        for label, value, enable in core.tester_inouts(
+            str(netlist_path),
+            str(cell_map_path),
+            f"{unsupported}+io+x",
+            list(blackbox_instances),
+        )
+    }
+    result = []
+    for pin, label in inouts:
+        if label not in found:
+            raise _tester_inouts_error(label, top)
+        value, enable = found[label]
+        result.append((pin, label, value, enable))
+    return result
 
 
 def _x_reached(
