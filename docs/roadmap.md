@@ -94,6 +94,23 @@ Implemented today:
   coverage, one fault's cone, and coverage by instance. An interactive viewer follows only
   if those prove useful.
 
+## Not supported yet
+
+Hierarchical compression, IJTAG static control and boundary scan are in; these parts are
+not, and are put off until asked for:
+
+- **Inout pads in a boundary register.** An inout port is refused: name it in `exclude`.
+  A pad needs tri-state logic, which only the unknown-value engine above models.
+- **Setting a generated wrapper's controls through the TAP.** A control that lives in a
+  generated wrapper, such as the compression bypass, is a pin. Tester programs, STIL and
+  the chip replay don't drive the bypass either.
+- **Broadcasting one set of channel pins to several identical blocks** to test them at
+  once.
+- **A SoC's own scan compression together with `soc.dft`'s generated channel network**:
+  both want the SoC's channel pins, so a project that asks for both is refused.
+- **A `[scan] test_setup` program of your own in a project**: refused, since the blocks
+  and the SoC would each need their own.
+
 ## Scope boundaries
 
 Until the engine above lands, the simulator is two-valued: a latch or tristate cell is a
