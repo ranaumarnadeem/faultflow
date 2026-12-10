@@ -46,6 +46,13 @@ CREATE TABLE IF NOT EXISTS jtag_possible (
     fault_id INTEGER NOT NULL,
     PRIMARY KEY (run_id, fault_id)
 );
+CREATE TABLE IF NOT EXISTS jtag_mbist (
+    run_id INTEGER PRIMARY KEY,
+    program_digest TEXT NOT NULL,
+    periods INTEGER NOT NULL,
+    clock_cycles TEXT NOT NULL,
+    unverified INTEGER NOT NULL
+);
 """
 
 
@@ -69,11 +76,12 @@ def run_key(
     setup: JtagSetup,
     blackbox: list[str],
     unknowns: bool = False,
+    mbist: tuple[TckProgram, JtagSetup] | None = None,
 ) -> str:
     """What makes two JTAG grades the same grade: the program, the netlist, the ports,
-    holds and pulsed chip reset, the blackboxes, whether unknowns are graded, and how
-    the flops power up (X: a grade from before, run from all-0 and all-1 flops, is
-    graded again)."""
+    holds and pulsed chip reset, the blackboxes, whether unknowns are graded, the
+    BIST run graded with it, and how the flops power up (X: a grade from before, run
+    from all-0 and all-1 flops, is graded again)."""
     key: dict[str, Any] = {
         "power_up": "x",
         "program": program.digest(),
@@ -90,6 +98,9 @@ def run_key(
         key["inouts"] = [list(pad) for pad in setup.inouts]
     if unknowns:
         key["unknowns"] = True
+    if mbist is not None:
+        run, run_setup = mbist
+        key["mbist"] = [run.digest(), sorted(run_setup.holds.items())]
     text = json.dumps(key, sort_keys=True)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -113,9 +124,20 @@ def record_run(
     program: TckProgram,
     setup: JtagSetup,
     grade: JtagGrade,
+    mbist: tuple[TckProgram, int] | None = None,
 ) -> int:
-    """Store one JTAG grade and its detections in one transaction."""
+    """Store one JTAG grade and its detections in one transaction. ``mbist``: the
+    BIST run graded with ``program``, and how many of its checks the simulation
+    couldn't verify."""
     ensure_tables(conn)
+    tests, periods = list(program.tests), len(program)
+    if mbist is not None:
+        run, unverified = mbist
+        shared = {t[0] for t in tests} & {t[0] for t in run.tests}
+        if shared:
+            raise ValueError(f"both programs have a test named {sorted(shared)[0]}")
+        tests += list(run.tests)
+        periods += len(run)
     with conn:
         cursor = conn.execute(
             """
@@ -127,8 +149,8 @@ def record_run(
                 campaign_id,
                 key,
                 program.digest(),
-                json.dumps([list(t) for t in program.tests]),
-                len(program),
+                json.dumps([list(t) for t in tests]),
+                periods,
                 grade.graded,
                 len(grade.reset_path),
                 json.dumps(sorted(setup.holds.items())),
@@ -147,7 +169,37 @@ def record_run(
             "INSERT INTO jtag_possible(run_id, fault_id) VALUES (?, ?)",
             [(run_id, fault_id) for fault_id in grade.possible],
         )
+        if mbist is not None:
+            clocks: dict[str, int] = {}
+            for pulses in run.runs:
+                clocks[pulses.clock] = clocks.get(pulses.clock, 0) + pulses.count
+            conn.execute(
+                "INSERT INTO jtag_mbist(run_id, program_digest, periods, "
+                "clock_cycles, unverified) VALUES (?, ?, ?, ?, ?)",
+                (run_id, run.digest(), len(run), json.dumps(clocks), unverified),
+            )
     return run_id
+
+
+def mbist_run(conn: sqlite3.Connection, run_id: int) -> dict[str, Any] | None:
+    """The BIST run graded in JTAG run ``run_id``, or None."""
+    if not conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='jtag_mbist'"
+    ).fetchone()[0]:
+        return None  # a grade recorded before BIST runs were
+    row = conn.execute(
+        "SELECT program_digest, periods, clock_cycles, unverified FROM jtag_mbist "
+        "WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "program_digest": str(row[0]),
+        "tck_periods": int(row[1]),
+        "clock_cycles": {str(k): int(v) for k, v in json.loads(str(row[2])).items()},
+        "unverified_checks": int(row[3]),
+    }
 
 
 def _possible_counts(
@@ -271,6 +323,8 @@ def report_blocks(
     }
     if jtag_possible:
         jtag["possible"] = jtag_possible
+    if (bist := mbist_run(conn, run_id)) is not None:
+        jtag["mbist"] = bist
     if possible:
         combined["possible"] = possible
         combined["possible_credit_percent"] = credit

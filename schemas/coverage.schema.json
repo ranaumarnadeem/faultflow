@@ -351,6 +351,21 @@
           "type": "integer",
           "minimum": 1
         },
+        "mbist": {
+          "description": "The BIST run graded with the program (the X engine): its clock pulses with TCK stopped, and the checks on a memory's contents the simulation couldn't verify. tck_periods, tests and detected_by_test above cover both programs",
+          "type": "object",
+          "required": ["program_digest", "tck_periods", "clock_cycles", "unverified_checks"],
+          "additionalProperties": false,
+          "properties": {
+            "program_digest": { "type": "string" },
+            "tck_periods": { "type": "integer", "minimum": 1 },
+            "clock_cycles": {
+              "type": "object",
+              "additionalProperties": { "type": "integer", "minimum": 1 }
+            },
+            "unverified_checks": { "type": "integer", "minimum": 0 }
+          }
+        },
         "scan_redundant_conflicts": { "type": "array", "items": { "type": "string" } },
         "holds": {
           "type": "object",

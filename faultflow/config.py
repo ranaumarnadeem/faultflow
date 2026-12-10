@@ -599,9 +599,10 @@ class JtagConfig:
     built from the [autombist] manifest with warptap; the TAP's IR width and IDCODE
     (``None``: no IDCODE register; ``idcode_given``: set in the file, where a
     manifest that records the TAP's IDCODE otherwise wins); the program's sentinel
-    ``margin``; and whether to test every unimplemented opcode. Report-only: not
-    fingerprinted -- a JTAG grade keys itself to its program, ports, holds and
-    netlist."""
+    ``margin``; and whether to test every unimplemented opcode. ``mbist_program``:
+    the BIST run to grade with it (the X engine only), else the one the manifest
+    names. Report-only: not fingerprinted -- a JTAG grade keys itself to its
+    program, ports, holds and netlist."""
 
     tck: str = "tck"
     tms: str = "tms"
@@ -610,6 +611,7 @@ class JtagConfig:
     tdo: str = "tdo"
     hold: tuple[tuple[str, int], ...] = ()
     program: Path | None = None
+    mbist_program: Path | None = None
     ir_width: int = 4
     idcode: int | None = 0x1A5A5003
     idcode_given: bool = False
@@ -1044,6 +1046,7 @@ def _parse_jtag(parser: ConfigParser) -> JtagConfig:
     config = JtagConfig(
         hold=hold,
         program=_optional_path(parser, "jtag", "program"),
+        mbist_program=_optional_path(parser, "jtag", "mbist_program"),
         ir_width=_int(parser, "jtag", "ir_width", defaults.ir_width),
         idcode=idcode,
         idcode_given=bool(idcode_raw),

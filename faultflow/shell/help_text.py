@@ -293,8 +293,9 @@ COMMAND_HELP = {
         "scan campaign's stuck-at faults at TDO, after proving TDO X-free and "
         "checking the netlist's own TDO against the program. The program is "
         "-program PATH (warptap-tck-program JSON), [jtag] program, or built from "
-        "the [autombist] manifest with warptap. The credit is reported beside the "
-        "scan coverage (jtag and combined). -verify also replays the program on "
+        "the [autombist] manifest with warptap. With [simulation] engine = x, the "
+        "BIST run mbist-insert wrote is graded too. The credit is reported beside "
+        "the scan coverage (jtag and combined). -verify also replays each program on "
         "the techmapped netlist in Icarus Verilog; -force grades again when an "
         "identical grade is recorded; -export writes the program played.",
         "A completed scan ATPG run (run_atpg -scan).",

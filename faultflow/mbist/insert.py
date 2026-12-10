@@ -63,6 +63,7 @@ from faultflow.mbist.netlist import (
 from faultflow.mbist.program import (
     ProgramMemory,
     clock_port,
+    clocked_program,
     render_pdl,
     render_vectors,
     retarget,
@@ -120,6 +121,7 @@ class InsertResult:
     # The BIST program; without memories, the controls' PDL.
     pdl: Path | None = None
     vectors: Path | None = None  # the BIST program as TCK and clock vectors
+    bist_program: Path | None = None  # and as the program ff.py jtag grades
     program_memories: tuple[ProgramMemory, ...] = ()
     schedule: tuple[tuple[str, ...], ...] = ()
     # With controls (mbist/access.py): the test setup program that writes them,
@@ -650,9 +652,10 @@ def mbist_insert(
     icl = bsdl = pdl = vectors = None
     setup: Path | None = None
     access_pdl: Path | None = None
+    bist_program: Path | None = None
     if jtag is not None and spec.jtag is not None:
         icl, bsdl = write_descriptions(jtag, spec.jtag, top, out)
-        pdl, vectors = write_program(
+        pdl, vectors, bist_program = write_program(
             jtag, program_memories, spec.schedule, top, out, icl=icl, bsdl=bsdl
         )
         if spec.controls:
@@ -670,6 +673,7 @@ def mbist_insert(
         reset=spec.reset,
         icl=icl,
         bsdl=bsdl,
+        bist_program=bist_program,
     )
     manifest.write_text(
         json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -700,6 +704,7 @@ def mbist_insert(
             "bsdl": str(bsdl),
             "bist_pdl": str(pdl),
             "bist_vectors": str(vectors),
+            **({} if bist_program is None else {"bist_program": str(bist_program)}),
             "network_instruction": "IJTAG_ACCESS",
             "network_opcode": jtag.opcode,
             "idcode": jtag.idcode,
@@ -726,6 +731,7 @@ def mbist_insert(
         bsdl=bsdl,
         pdl=pdl,
         vectors=vectors,
+        bist_program=bist_program,
         program_memories=tuple(program_memories),
         schedule=spec.schedule,
         setup=setup,
@@ -761,14 +767,30 @@ def write_program(
     *,
     icl: Path | None = None,
     bsdl: Path | None = None,
-) -> tuple[Path, Path]:
+) -> tuple[Path, Path, Path | None]:
     """`<out>/<top>_run_mbist.pdl` and `<top>_run_mbist.vec`: the BIST program
-    for `memories` over the inserted network, and its vectors."""
+    for `memories` over the inserted network, and its vectors; with memories,
+    `<top>_run_mbist.tck.json` too, the program `ff.py jtag` grades (the third
+    path, else None)."""
     steps = run_steps(memories, schedule)
     vectors = retarget(jtag.graph, jtag.root, steps, opcode=jtag.opcode)
     clocks = sorted({m.clock for m in memories})
     pdl = out / f"{top}_run_mbist.pdl"
     vec = out / f"{top}_run_mbist.vec"
+    graded: Path | None = None
+    if memories:
+        program = clocked_program(
+            vectors,
+            steps,
+            memories,
+            opcode=jtag.opcode,
+            idcode=jtag.idcode,
+            has_boundary=jtag.boundary is not None,
+        )
+        graded = out / f"{top}_run_mbist.tck.json"
+        graded.write_text(
+            json.dumps(program.to_json(), indent=1) + "\n", encoding="utf-8"
+        )
     pdl.write_text(
         render_pdl(
             top,
@@ -784,7 +806,7 @@ def write_program(
         encoding="utf-8",
     )
     vec.write_text(render_vectors(vectors, clocks), encoding="utf-8")
-    return pdl, vec
+    return pdl, vec, graded
 
 
 def _read_back(manifest: Path, jtag: JtagInsertion | None) -> None:

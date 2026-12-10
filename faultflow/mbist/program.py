@@ -16,6 +16,9 @@ Every write and read is applied on its own: warptap retargets one instrument per
 iApply, so a step's memories start a few TCK scans apart, and its run loop, which
 follows the last start, covers every one of them.
 
+The vectors are also written as a program `ff.py jtag` grades (:func:`clocked_program`,
+`<top>_run_mbist.tck.json`), which starts with its own TRST and chip reset.
+
 Every latency the inserted logic adds is a named term, never absorbed in a margin:
 - clk, in each run loop: CONTROL_SYNC, bist_start crossing into the memory's clock;
   DONE_DELAY, the shell's delay on done; RESET_RELEASE, the collar's reset releasing
@@ -33,8 +36,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from faultflow.jtag.program import ClockRun, TapParams, TckProgram
 from faultflow.mbist.netlist import InsertError
 
+# TCK periods the graded program holds TRST (and the chip reset) for, at its start.
+TRST_PERIODS = 2
 # clk cycles, per run loop.
 RESET_RELEASE = 2
 CONTROL_SYNC = 2
@@ -250,6 +256,68 @@ def _padded(vectors: list[Vector], tap_state: Any) -> list[Vector]:
         if since_run is not None:
             since_run += 1
     return out
+
+
+def clocked_program(
+    vectors: Sequence[Vector],
+    steps: Sequence[Step],
+    memories: Sequence[ProgramMemory],
+    *,
+    opcode: int,
+    idcode: int | None,
+    has_boundary: bool = False,
+    ir_width: int = 4,
+) -> TckProgram:
+    """`vectors` (of `steps`) as the program `ff.py jtag` grades: TRST and the chip
+    reset first, one TCK edge into Run-Test/Idle, then the vectors, each run of
+    clock cycles a clock run. A read of a memory's bist_fail is marked as coming
+    from the memory's contents. The memory clocks run in the runs only."""
+    from warptap.tap_fsm import TapState  # type: ignore[import-not-found]
+
+    fail = {m.instruments["bist_fail"] for m in memories}
+    reads = [s for s in steps if s.kind == "read"]
+    from_memory = {n for n, s in enumerate(reads, 1) if s.instrument in fail}
+    # (tms, tdi, trst_n, shift, tdo, care, memory) of each TCK period.
+    lead = [("1", "0", "0", "0", "0", "0", "0")] * TRST_PERIODS
+    periods = [*lead, ("0", "0", "1", "0", "0", "0", "0")]
+    start = len(periods)
+    runs: list[ClockRun] = []
+    for v in vectors:
+        if v.kind == "run":
+            runs.append(ClockRun(before=len(periods), clock=v.clock, count=v.count))
+            continue
+        shifting = v.state in (TapState.SHIFT_DR, TapState.SHIFT_IR)
+        periods.append(
+            (
+                str(v.tms),
+                str(v.tdi),
+                "1",
+                "1" if shifting else "0",
+                str(v.tdo),
+                "1" if v.read else "0",
+                "1" if v.read in from_memory else "0",
+            )
+        )
+    columns = ["".join(column) for column in zip(*periods)]
+    tms, tdi, trst_n, shift, tdo, care, memory = columns
+    return TckProgram(
+        tap=TapParams(
+            ir_width=ir_width,
+            has_idcode=idcode is not None,
+            idcode_value=idcode or 0,
+            ijtag_access_opcode=opcode,
+            has_boundary=has_boundary,
+        ),
+        tests=(("mbist_reset", 0, start), ("mbist_run", start, len(periods))),
+        tms=tms,
+        tdi=tdi,
+        trst_n=trst_n,
+        shift=shift,
+        tdo=tdo,
+        care=care,
+        runs=tuple(runs),
+        memory=memory,
+    )
 
 
 def render_vectors(vectors: Sequence[Vector], clocks: Sequence[str]) -> str:

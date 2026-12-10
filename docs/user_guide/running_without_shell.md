@@ -559,6 +559,10 @@ the scan coverage (the `jtag` and `combined` blocks, see [Outputs](outputs.md)).
 completed `sim --scan`; stuck-at only. With `[compression]` or `[compaction]`, their
 `channel_port` can't be a TAP pin's name (the defaults, `tdi` and `tdo`, are).
 
+On a chip `mbist-insert` built, `[simulation] engine = x` also grades the BIST run, after
+this program, on the faults it didn't detect
+([Grading the BIST run](mbist.md#grading-the-bist-run)).
+
 The program is a `warptap-tck-program` JSON file (`--program` or `[jtag] program`), or,
 for a design built from an autoMBIST manifest with `test_access`, it's built from that
 network with warptap's `build_integrity_program`, reaching the network the way the

@@ -86,6 +86,7 @@ In `--out` (default `mbist_<top>`):
 | `insertion.json` | What was inserted where |
 | `<top>_mbist.icl`, `<top>_mbist.bsd` | With `jtag`: the IJTAG network's ICL, and the TAP-only BSDL |
 | `<top>_run_mbist.pdl`, `<top>_run_mbist.vec` | With `jtag`: the program that runs every BIST and checks it, as PDL and as TCK and clock vectors |
+| `<top>_run_mbist.tck.json` | With `jtag`: the same run as the program `ff.py jtag` grades ([below](#grading-the-bist-run)) |
 | `<top>_mbist.ofs`, `synth/` | With `-c`: the synthesized chip, and the `.ofs` for it |
 
 The written RTL is elaborated again before `mbist-insert` returns: Yosys's `check` may
@@ -191,6 +192,30 @@ python3 ff.py jtag --top chip_top -c mbist_chip_top/chip_top_mbist.ofs
   `comp_so`, away from the TAP's `tdi` and `tdo`.
 - The coverage report breaks coverage down by category, `mbist_shell` included
   ([Outputs](outputs.md)).
+
+### Grading the BIST run
+
+With `[simulation] engine = x`, `ff.py jtag` also grades the run that tests the
+memories: after the integrity program, it plays `<top>_run_mbist.tck.json` against the
+faults that program didn't detect.
+
+- The program is the vectors of `<top>_run_mbist.vec` behind its own TRST and chip
+  reset. **The memory clock runs only in the run loops**: the tester stops it during
+  TCK periods. That is the protocol graded.
+- The memories' outputs are unknown. So `bist_fail` can't be checked in simulation
+  (`unverified_checks`, one per memory) and nothing is credited at those bits; on
+  silicon the read still tests the memory.
+- As for the integrity program, a fault is credited at any shifted TDO bit that differs
+  from the fault-free value, not only at the bits the PDL reads.
+- Faults first detected here are listed under the test `mbist_run`, and the report's
+  `jtag` block gains `mbist`.
+
+Expect little: the run mostly repeats what scan and the integrity program already
+detect. What it adds is the path scan holds still -- a control TDR bit stuck at its
+reset value, `bist_done` stuck low.
+
+The two-valued engine leaves the run out (`mbist=not_graded`): it has no unknown value
+to give the memories' data.
 
 ---
 

@@ -133,6 +133,24 @@ def _testbench(
         values = ", ".join(_port_ref(module, bit) for bit in pins)
         formats = "%b" * len(pins)
         show = f'\n            $display("PINS %0d {formats}", i, {values});'
+    # A clock run comes with TCK low, before the period's inputs change.
+    pulses: dict[int, list[str]] = {}
+    for run in program.runs:
+        clock = _port_ref(module, run.clock)
+        pulses.setdefault(run.before, []).append(
+            f"                    repeat ({run.count}) begin\n"
+            f"                        {clock} = 1'b1;\n"
+            f"                        #5 {clock} = 1'b0;\n"
+            f"                        #5;\n"
+            f"                    end\n"
+        )
+    run_text = ""
+    if pulses:
+        items = "".join(
+            f"                {period}: begin\n{''.join(loops)}                end\n"
+            for period, loops in pulses.items()
+        )
+        run_text = f"\n            case (i)\n{items}            endcase"
     # Each row: TMS, TDI, TRST_N, the program's input pins (and a pulsed chip reset)
     # for the period, then whether it's a shift (sampled).
     return f"""`timescale 1ns/1ps
@@ -149,7 +167,7 @@ module faultflow_jtag_tb;
         for (i = 0; i < {len(program)}; i = i + 1) begin
             // TCK falls, and a falling-edge flop takes what settled before.
             {tck} = 1'b0;
-            #1;
+            #1;{run_text}
             {{{driven}}} = jtag_rows[i][{last}:1];
             #9;
             if (jtag_rows[i][0]) $display("TDO %0d %b", i, {_escaped(ports.tdo)});{show}
@@ -209,6 +227,48 @@ def replay_on_gate_level(
     """Play ``program`` on the gate-level Verilog ``netlist`` (``module``: its top, from
     the netlist's JSON) with the PDK ``models`` and each ``blackbox`` instance a
     port-only stub, and require TDO to be ``golden`` at every shift."""
+    stdout = play_on_gate_level(
+        netlist, module, top, program, setup, models=models, blackbox=blackbox
+    )
+    seen = tdo_samples(stdout)
+    periods = program.shift_periods()
+    if [p for p, _ in seen] != periods:
+        raise JtagVerifyError(
+            f"the gate-level replay sampled {len(seen)} shifts, the program has "
+            f"{len(periods)}:\n{stdout[-2000:]}"
+        )
+    for (period, value), expected in zip(seen, golden):
+        if expected is None:
+            continue  # unknown (the X engine): compared nowhere
+        if value not in ("0", "1") or int(value) != expected:
+            raise JtagVerifyError(
+                f"gate-level TDO is {value} at TCK period {period} (test "
+                f"{program.test_of(period)}); the two-valued golden run says {expected}"
+            )
+    _check_pins(stdout, program, setup)
+
+
+def tdo_samples(stdout: str) -> list[tuple[int, str]]:
+    """The (TCK period, TDO) the testbench printed, one a shift."""
+    return [
+        (int(m.group(1)), m.group(2))
+        for m in re.finditer(r"^TDO (\d+) (\S+)$", stdout, flags=re.MULTILINE)
+    ]
+
+
+def play_on_gate_level(
+    netlist: Path,
+    module: Mapping[str, Any],
+    top: str,
+    program: TckProgram,
+    setup: JtagSetup,
+    *,
+    models: Path,
+    blackbox: set[str],
+    sources: Sequence[Path] = (),
+) -> str:
+    """The testbench's output for ``program`` on ``netlist``; ``sources`` are further
+    Verilog files (a memory's model, in place of its stub)."""
     for tool in ("iverilog", "vvp"):
         if shutil.which(tool) is None:
             raise JtagVerifyError(f"--verify needs {tool} on PATH")
@@ -236,6 +296,7 @@ def replay_on_gate_level(
                 str(netlist),
                 str(stubs),
                 str(models),
+                *map(str, sources),
             ],
             capture_output=True,
             text=True,
@@ -258,25 +319,9 @@ def replay_on_gate_level(
             check=False,
             cwd=work,
         )
-    seen = [
-        (int(m.group(1)), m.group(2))
-        for m in re.finditer(r"^TDO (\d+) (\S+)$", run.stdout, flags=re.MULTILINE)
-    ]
-    periods = program.shift_periods()
-    if [p for p, _ in seen] != periods:
-        raise JtagVerifyError(
-            f"the gate-level replay sampled {len(seen)} shifts, the program has "
-            f"{len(periods)}:\n{run.stdout[-1000:]}{run.stderr[-1000:]}"
-        )
-    for (period, value), expected in zip(seen, golden):
-        if expected is None:
-            continue  # unknown (the X engine, at a don't-care bit): compared nowhere
-        if value not in ("0", "1") or int(value) != expected:
-            raise JtagVerifyError(
-                f"gate-level TDO is {value} at TCK period {period} (test "
-                f"{program.test_of(period)}); the two-valued golden run says {expected}"
-            )
-    _check_pins(run.stdout, program, setup)
+    if run.returncode != 0:
+        raise JtagVerifyError(f"vvp failed:\n{run.stdout[-1000:]}{run.stderr[-1000:]}")
+    return run.stdout
 
 
 def _check_pins(stdout: str, program: TckProgram, setup: JtagSetup) -> None:

@@ -58,7 +58,8 @@ Implemented today:
   inserted crossings.
 - **JTAG network-integrity grading** (`jtag`): a TCK program played through the TAP of
   the scanned netlist and graded at TDO, after an X-isolation proof, with scan and JTAG
-  coverage combined.
+  coverage combined. On the X engine it also grades the BIST run `mbist-insert` writes,
+  the memories' outputs unknown.
 - **A cell-level IEEE 1500 wrapper** (`wrap`): boundary cells of real sky130 cells, set by
   mode pins or an IEEE 1500 wrapper serial port (WIR, WBY, test setup programs); INTEST,
   EXTEST, the SoC project flow and retargeting as scan tests that replay on the cells;

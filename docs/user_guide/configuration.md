@@ -674,6 +674,7 @@ campaign fingerprint (a JTAG grade keys itself to its program, netlist and holds
 | `tck`, `tms`, `tdi`, `trst_n`, `tdo` | port names | the same | The TAP's ports |
 | `hold` | `input:0\|1` list, e.g. `rst_n:0, test_mode:0` | — | What to hold other inputs at, over the defaults (0, or the level that keeps a flop's reset active) |
 | `program` | path | — | A `warptap-tck-program` JSON file to play; without it, one is built from the `[autombist] manifest` with warptap |
+| `mbist_program` | path | — | The BIST run to grade with it, a `faultflow-clocked-tck-program` JSON file; without it, the one the manifest names (`mbist-insert` writes it). Needs `[simulation] engine = x`. See [Grading the BIST run](mbist.md#grading-the-bist-run) |
 | `ir_width` | integer ≥ 2 | `4` | The TAP's instruction-register width, for a built program |
 | `idcode` | 32-bit integer (bit 0 set), or `none` | `0x1A5A5003` | The TAP's IDCODE value, for a built program; `none` for a TAP without one. A manifest that records the TAP's IDCODE wins; set here against it, it's refused |
 | `margin` | integer ≥ 1 | `8` | Sentinel bits fed past each register's length in a built program |

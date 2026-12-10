@@ -178,6 +178,8 @@ class AutombistTestAccess:
     chip_reset_active_low: bool = True
     idcode_value: int | None = None
     boundary: AutombistBoundary | None = None
+    # The BIST run as a program ff.py jtag grades (mbist-insert writes it).
+    bist_program: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -361,6 +363,11 @@ def _load_test_access(
         chip_reset_active_low=reset_active_low,
         idcode_value=idcode,
         boundary=boundary,
+        bist_program=(
+            None
+            if raw.get("bist_program") is None
+            else _resolve(root, raw["bist_program"], f"{where}.bist_program")
+        ),
     )
 
 

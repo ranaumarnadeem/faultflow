@@ -26,6 +26,10 @@ An inout pad is driven by the tester through a driver of its own where the progr
 sites; a fault is found there by its site key) and read like an output where ``care``
 is 1.
 
+A program with clock runs (the BIST run) pulses another clock between TCK periods,
+TCK stopped. A care bit it marks as coming from a memory's contents may be unknown
+here: nothing is credited at it.
+
 With ``unknowns`` ([simulation] engine = x), a value of the chip may be unknown: a
 flop nothing resets, an unknown blackbox's outputs. The golden gate then requires a
 known TDO only at a care bit, no fault is credited where the fault-free machine is
@@ -63,6 +67,22 @@ class JtagGrade:
     ]  # fault id -> (test, TCK period) first detecting
     reset_path: tuple[int, ...]  # fault ids left ungraded: they can keep a flop unreset
     possible: tuple[int, ...] = ()  # fault ids only possibly detected (unknowns)
+
+
+def merge_grades(first: JtagGrade, second: JtagGrade, faults: int) -> JtagGrade:
+    """Two programs' grades of ``faults`` faults, ``second`` of those ``first``
+    didn't detect: a fault is detected if either detects it, possible if neither
+    does and one possibly does, ungraded only if neither could grade it."""
+    detected = {**first.detected, **second.detected}
+    possible = dict.fromkeys((*first.possible, *second.possible))
+    skipped = set(second.reset_path)
+    reset_path = tuple(i for i in first.reset_path if i in skipped)
+    return JtagGrade(
+        graded=faults - len(reset_path),
+        detected=detected,
+        reset_path=reset_path,
+        possible=tuple(i for i in possible if i not in detected),
+    )
 
 
 def trst_lead_in(program: TckProgram) -> int:
@@ -156,11 +176,24 @@ def _check_still_clocks(columns: dict[str, str], setup: JtagSetup, length: int) 
                 )
 
 
+def check_run_clocks(program: TckProgram, setup: JtagSetup) -> None:
+    """A run pulses an input of its own, held low everywhere else: not a TAP port,
+    not a pin the program drives, not the chip reset it pulses."""
+    driven = {setup.ports.tck, *driven_columns(program, setup)}
+    for run in program.runs:
+        if run.clock in driven or setup.holds.get(run.clock) != 0:
+            raise JtagGradeError(
+                f"the TCK program pulses the clock {run.clock}, which must be an "
+                "input it doesn't drive otherwise, held at 0"
+            )
+
+
 def sim_cycles(
     program: TckProgram, setup: JtagSetup, strobe: str | None = None
 ) -> tuple[list[list[bool]], list[bool]]:
     """The simulator's input rows (``setup.input_order``) and sample flags: in each
-    period ``strobe`` marks (default: the program's shift periods), before the edge."""
+    period ``strobe`` marks (default: the program's shift periods), before the edge.
+    A clock run before a period adds two rows a pulse, TCK low, nothing sampled."""
     strobe = program.shift if strobe is None else strobe
     index = {name: i for i, name in enumerate(setup.input_order)}
     base = [False] * len(setup.input_order)
@@ -170,9 +203,19 @@ def sim_cycles(
         (index[name], bits) for name, bits in driven_columns(program, setup).items()
     ]
     tck = index[setup.ports.tck]
+    check_run_clocks(program, setup)
     cycles: list[list[bool]] = []
     sample: list[bool] = []
+    runs = list(program.runs)
     for period in range(len(program)):
+        while runs and runs[0].before == period:
+            run = runs.pop(0)
+            low = list(cycles[-1] if cycles else base)
+            low[tck] = False
+            high = list(low)
+            high[index[run.clock]] = True
+            cycles += [low, high] * run.count
+            sample += [False, False] * run.count
         row = list(base)
         for position, bits in columns:
             row[position] = bits[period] == "1"
@@ -303,8 +346,9 @@ def golden_gate(
 ) -> list[int | None]:
     """The netlist's fault-free TDO at each shift (None: unknown, with ``unknowns``).
     Raises :class:`JtagGradeError` if it depends on the initial flop state (is unknown
-    with the flops powered up X; with ``unknowns``, at a care bit) or disagrees with
-    the program on a care bit, or if a checked output pin does."""
+    with the flops powered up X; with ``unknowns``, at a care bit the program doesn't
+    mark as a memory's) or disagrees with the program on a care bit, or if a checked
+    output pin does."""
     expected = {p.name: p.value for p in program.pins}
     for care, names, bits in pin_groups(program, setup):
         golden = _simulate(
@@ -353,7 +397,8 @@ def golden_gate(
     for sample, row in enumerate(run["golden"]):
         if row[0] is None:
             period = periods[sample]
-            if unknowns and program.care[period] != "1":
+            from_memory = program.memory[period : period + 1] == "1"
+            if unknowns and (program.care[period] != "1" or from_memory):
                 tdo.append(None)
                 continue
             raise JtagGradeError(
@@ -362,6 +407,8 @@ def golden_gate(
             )
         tdo.append(int(row[0]))
     for sample, period in enumerate(periods):
+        if tdo[sample] is None:
+            continue  # unknown: allowed above, compared nowhere
         if program.care[period] == "1" and tdo[sample] != int(program.tdo[period]):
             raise JtagGradeError(
                 f"the netlist's TDO disagrees with the TCK program in test "

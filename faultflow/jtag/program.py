@@ -7,6 +7,11 @@ A program comes from warptap's ``build_integrity_program`` (the network rebuilt 
 autoMBIST manifest, or any warptap network) or from a file in the same format, so a
 design warptap didn't build, or a machine without warptap, can still be graded.
 faultflow only reads the format; it never needs warptap to grade.
+
+warptap's format has no way to pulse another clock. The BIST run needs one (TCK stops
+while the memory clock runs), so ``mbist-insert`` writes it in FaultFlow's own
+``faultflow-clocked-tck-program``: the same columns, plus ``runs`` and ``memory``.
+The tester keeps that clock stopped everywhere but in the runs.
 """
 
 from __future__ import annotations
@@ -21,6 +26,8 @@ from typing import Any, Mapping
 PROGRAM_FORMAT = "warptap-tck-program"
 PROGRAM_VERSION = 1
 PINS_VERSION = 2  # version 1 plus the chip pins to drive and to check
+CLOCKED_FORMAT = "faultflow-clocked-tck-program"  # version 1, plus the clock runs
+CLOCKED_VERSION = 1
 _COLUMNS = ("tms", "tdi", "trst_n", "shift", "tdo", "care")
 
 
@@ -62,11 +69,25 @@ class PinColumn:
 
 
 @dataclass(frozen=True)
+class ClockRun:
+    """``count`` pulses of the input ``clock`` before TCK period ``before``, with TCK
+    stopped low and every other input as the period before left it."""
+
+    before: int
+    clock: str
+    count: int
+
+
+@dataclass(frozen=True)
 class TckProgram:
     """One entry per TCK period in each column (a string of ``0``/``1``): ``tms``,
     ``tdi``, ``trst_n`` are driven for the period; on a ``shift`` period TDO is sampled
     before the rising edge and should equal ``tdo`` where ``care``. ``tests`` names the
-    period ranges ``[start, stop)`` in program order."""
+    period ranges ``[start, stop)`` in program order.
+
+    ``runs``: the clock pulses between TCK periods, in program order. ``memory``
+    marks the care bits whose expected value comes from a memory's contents (BIST's
+    fail flag), which a simulator without the memory can't check."""
 
     tap: TapParams
     tests: tuple[tuple[str, int, int], ...]
@@ -77,6 +98,8 @@ class TckProgram:
     tdo: str
     care: str
     pins: tuple[PinColumn, ...] = ()
+    runs: tuple[ClockRun, ...] = ()
+    memory: str = ""
 
     def __len__(self) -> int:
         return len(self.tms)
@@ -102,9 +125,16 @@ class TckProgram:
             tap["ijtag_access_opcode"] = self.tap.ijtag_access_opcode
         if self.tap.has_boundary:
             tap["has_boundary"] = True
+        clocked = bool(self.runs or self.memory)
+        if clocked and self.pins:
+            raise JtagProgramError("a program with clock runs can't drive pins")
         data: dict[str, Any] = {
-            "format": PROGRAM_FORMAT,
-            "version": PINS_VERSION if self.pins else PROGRAM_VERSION,
+            "format": CLOCKED_FORMAT if clocked else PROGRAM_FORMAT,
+            "version": (
+                CLOCKED_VERSION
+                if clocked
+                else PINS_VERSION if self.pins else PROGRAM_VERSION
+            ),
             "tap": tap,
             "tests": [
                 {"name": name, "start": start, "stop": stop}
@@ -112,6 +142,13 @@ class TckProgram:
             ],
             **{column: getattr(self, column) for column in _COLUMNS},
         }
+        if clocked:
+            data["runs"] = [
+                {"before": run.before, "clock": run.clock, "count": run.count}
+                for run in self.runs
+            ]
+            if self.memory:
+                data["memory"] = self.memory
         if self.pins:
             data["pins"] = [
                 {
@@ -133,12 +170,14 @@ class TckProgram:
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> TckProgram:
         version = data.get("version")
-        if data.get("format") != PROGRAM_FORMAT or version not in (
-            PROGRAM_VERSION,
-            PINS_VERSION,
+        clocked = data.get("format") == CLOCKED_FORMAT and version == CLOCKED_VERSION
+        if not clocked and (
+            data.get("format") != PROGRAM_FORMAT
+            or version not in (PROGRAM_VERSION, PINS_VERSION)
         ):
             raise JtagProgramError(
-                f"not a {PROGRAM_FORMAT} v{PROGRAM_VERSION} or v{PINS_VERSION} program "
+                f"not a {PROGRAM_FORMAT} v{PROGRAM_VERSION} or v{PINS_VERSION} or "
+                f"{CLOCKED_FORMAT} v{CLOCKED_VERSION} program "
                 f"(format={data.get('format')!r}, version={version!r})"
             )
         try:
@@ -164,8 +203,19 @@ class TckProgram:
                     care=str(p.get("care", "")),
                     drive=str(p.get("drive", "")),
                 )
-                for p in (data["pins"] if version == PINS_VERSION else ())
+                for p in (
+                    data["pins"] if not clocked and version == PINS_VERSION else ()
+                )
             )
+            runs = tuple(
+                ClockRun(
+                    before=int(r["before"]),
+                    clock=str(r["clock"]),
+                    count=int(r["count"]),
+                )
+                for r in (data["runs"] if clocked else ())
+            )
+            memory = str(data.get("memory", "")) if clocked else ""
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise JtagProgramError(f"malformed TCK program: {exc}") from exc
         count = len(columns["tms"])
@@ -205,7 +255,27 @@ class TckProgram:
             ):
                 raise JtagProgramError(f"TCK program has a malformed pin {pin.name!r}")
             names.add(pin.name)
-        return cls(tap=params, tests=tests, pins=pins, **columns)
+        last = 0
+        for run in runs:
+            if not (last <= run.before < count and run.count >= 1 and run.clock):
+                raise JtagProgramError(f"TCK program has a malformed clock run {run}")
+            last = run.before
+        if memory and (
+            len(memory) != count
+            or set(memory) - {"0", "1"}
+            or any(m == "1" and c == "0" for m, c in zip(memory, columns["care"]))
+        ):
+            raise JtagProgramError(
+                "TCK program column 'memory' must mark care bits, one 0/1 per cycle"
+            )
+        return cls(
+            tap=params,
+            tests=tests,
+            pins=pins,
+            runs=runs,
+            memory=memory,
+            **columns,
+        )
 
 
 def load_program(path: str | Path) -> TckProgram:
