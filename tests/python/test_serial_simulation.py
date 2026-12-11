@@ -24,7 +24,7 @@ def test_cli_serial_ref_delegates_to_service(
             seen["scan"] = scan
             return OperationResult("serial_ref", "c17", "serial reference complete")
 
-    monkeypatch.setattr("faultflow.cli.load_config", lambda _path, _top: cfg)
+    monkeypatch.setattr("faultflow.cli.load_config", lambda _path, _top, _options=None: cfg)
     monkeypatch.setattr(
         "faultflow.cli.FlowService", lambda runner_factory: FakeService()
     )
@@ -49,7 +49,7 @@ def test_cli_scan_serial_ref_delegates_scan_flag(
             seen["scan"] = scan
             return OperationResult("serial_ref", "c17", "serial reference complete")
 
-    monkeypatch.setattr("faultflow.cli.load_config", lambda _path, _top: cfg)
+    monkeypatch.setattr("faultflow.cli.load_config", lambda _path, _top, _options=None: cfg)
     monkeypatch.setattr(
         "faultflow.cli.FlowService", lambda runner_factory: FakeService()
     )

@@ -241,6 +241,126 @@ class FlowService:
             ),
         )
 
+    def add_test_points(
+        self,
+        cfg: FaultflowConfig,
+        source: Path,
+        *,
+        metric: str | None = None,
+        threshold: int | None = None,
+        max_points: int | None = None,
+    ) -> tuple[dict[str, object], Path]:
+        """Put OpenTestability's test points into `source` (a synthesized JSON) and run
+        ATPG on the result: the comparison with the baseline campaign, and the netlist
+        with the points."""
+        from faultflow.shell.errors import precondition
+
+        tp_cfg = cfg.testpoint
+
+        # Ensure baseline campaign exists.
+        from faultflow.db import connect, init_schema, latest_campaign_id
+
+        if not cfg.db_path.exists():
+            raise precondition(
+                "run sim first to establish a baseline campaign",
+                "NO_BASELINE_CAMPAIGN",
+            )
+        with connect(cfg.db_path) as conn:
+            baseline_campaign = latest_campaign_id(conn, "comb")
+        if baseline_campaign is None:
+            raise precondition(
+                "no combinational campaign found; run sim first",
+                "NO_BASELINE_CAMPAIGN",
+            )
+
+        from faultflow.testpoint.versions import TestpointVersionStack, stack_path
+
+        stack = TestpointVersionStack.load_or_create(stack_path(cfg.output_dir))
+        if stack.current is None:
+            stack.push(source, baseline_campaign, label="baseline")
+
+        # Determine output path for TPI netlist.
+        tp_dir = stack_path(cfg.output_dir).parent / f"iter{len(stack.all())}"
+        tp_dir.mkdir(parents=True, exist_ok=True)
+        tp_netlist = tp_dir / f"{cfg.top}_tp.json"
+
+        from faultflow.testpoint.opentest_driver import insert_test_points
+
+        _lib = str(cfg.cell_lib.name).lower()
+        _tech = "osu035" if ("osu035" in _lib or "osu" in _lib) else "sky130"
+
+        result = insert_test_points(
+            tp_cfg.opentest,
+            source,
+            tp_netlist,
+            metric=metric or tp_cfg.metric,
+            threshold=threshold if threshold is not None else tp_cfg.threshold,
+            max_points=max_points if max_points is not None else tp_cfg.max_points,
+            tech=_tech,
+        )
+
+        # Run ATPG on TPI netlist.
+        import dataclasses
+
+        tp_sim_cfg = dataclasses.replace(cfg, netlist=tp_netlist)
+        self.initialize(tp_sim_cfg)
+        self.run_atpg(tp_sim_cfg)
+
+        with connect(tp_sim_cfg.db_path) as conn:
+            tp_campaign = latest_campaign_id(conn, "comb")
+        if tp_campaign is None:
+            raise RuntimeError("TPI ATPG produced no campaign")
+
+        stack.push(
+            tp_netlist,
+            tp_campaign,
+            label=f"tp_iter{len(stack.all()) - 1}",
+        )
+
+        # Build comparison.
+        from faultflow.testpoint.compare import (
+            build_comparison,
+            compute_rescued,
+            load_summary,
+        )
+
+        with connect(tp_sim_cfg.db_path) as conn:
+            init_schema(conn)
+            baseline_sum = load_summary(conn, baseline_campaign)
+            tp_sum = load_summary(conn, tp_campaign)
+            rescued = compute_rescued(conn, baseline_campaign, tp_campaign)
+
+        comparison = build_comparison(
+            baseline_sum,
+            tp_sum,
+            rescued,
+            tp_report={
+                "total": result.total_count,
+                "obs": result.obs_count,
+                "ctrl": result.ctrl_count,
+            },
+        )
+        return comparison, tp_netlist
+
+    def reject_test_points(self, output_dir: Path) -> tuple[str, Path]:
+        """Drop the last add_test_points: what happened, and the netlist before it."""
+        from faultflow.shell.errors import ShellError
+        from faultflow.testpoint.versions import TestpointVersionStack, stack_path
+
+        stack = TestpointVersionStack.load_or_create(stack_path(output_dir))
+        if len(stack.all()) <= 1:
+            raise ShellError(
+                "no test-point iteration to reject (already at baseline)",
+                "TP",
+                "NO_TP_TO_REJECT",
+            )
+        popped = stack.pop()
+        previous = stack.all()[-1]
+        return (
+            f"rejected {popped.label}; restored to {previous.label}",
+            Path(previous.netlist_path),
+        )
+
     def serial_reference(
         self, cfg: FaultflowConfig, *, scan: bool = False
     ) -> OperationResult:

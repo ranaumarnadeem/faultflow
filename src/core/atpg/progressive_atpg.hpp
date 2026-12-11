@@ -53,8 +53,6 @@ struct SolveTransitionResult {
 };
 
 struct SimulationInstrumentation {
-  int64_t single_fault_calls = 0;
-  int64_t batch_fault_calls = 0;
   int64_t load_graph_calls = 0;
 };
 

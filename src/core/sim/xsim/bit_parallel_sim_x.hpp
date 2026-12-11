@@ -2,10 +2,12 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "fault/effect/fault_batch.hpp"
 #include "ir/compiled_graph/compiled_graph.hpp"
+#include "sim/engine/sequence_replay.hpp"
 #include "sim/state/test_vector.hpp"
 #include "sim/xsim/dual.hpp"
 #include "sim/xsim/golden_ref_sim_x.hpp"
@@ -62,6 +64,28 @@ class BitParallelSimX {
                                  const FaultBatch& batch,
                                  const std::vector<uint32_t>& observe,
                                  const XRunOptions& options) const;
+};
+
+// SequenceReplay on the X engine: BitParallelSimX::simulate_batch_samples, evaluating in each
+// pass only the gates something reads (a design with a combinational loop, whole).
+class SequenceReplayX {
+ public:
+  // nets[t]: the nets (compiled indices) to read at the t-th sampled cycle.
+  SequenceReplayX(const CompiledSimGraph& cg, const TestVector& vec,
+                  const XRunOptions& options, std::vector<std::vector<uint32_t>> nets);
+  ~SequenceReplayX();
+
+  // samples[t][i]: the lanes of nets[t][i].
+  std::vector<std::vector<Dual>> run(const FaultBatch& batch) const;
+
+ private:
+  struct Prefix;  // the state after the leading cycles with no fault active, and samples
+
+  const CompiledSimGraph& cg_;
+  const TestVector& vec_;
+  const XRunOptions& options_;
+  ReplayPlan plan_;
+  std::unique_ptr<Prefix> prefix_;
 };
 
 }  // namespace faultflow

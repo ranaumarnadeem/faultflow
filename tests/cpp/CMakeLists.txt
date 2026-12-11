@@ -15,7 +15,9 @@ add_executable(
   scan/test_scan_setup.cpp
   sim/test_bit_parallel.cpp
   sim/test_bit_parallel_batches.cpp
+  sim/test_pattern_grade.cpp
   sim/test_sequence_grade.cpp
+  sim/test_sequence_replay.cpp
   sim/test_blackbox_boundary.cpp
   ir/test_parsed_graph.cpp
   ir/test_normalized_graph.cpp
@@ -50,12 +52,15 @@ add_executable(
   sim/test_bit_parallel_x.cpp
   sim/test_sequence_grade_x.cpp
   sim/test_x_mode.cpp
+  sim/test_pattern_grade_x.cpp
+  sim/test_sequence_replay_x.cpp
   sim/test_x_latch.cpp
   sim/test_x_loop.cpp
   sim/test_x_tristate.cpp
   sim/test_x_inout.cpp
   sim/test_x_transition.cpp
   sim/test_x_mot.cpp
+  helpers/random_design.cpp
   helpers/test_helpers.cpp
 )
 

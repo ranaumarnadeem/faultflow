@@ -78,7 +78,7 @@ class Graded:
             chip_reset=change.get("chip_reset", chip_reset_of(self.access)),
         )
 
-    def golden(self, setup: JtagSetup) -> list[int]:
+    def golden(self, setup: JtagSetup) -> list[int | None]:
         return golden_gate(
             self.core,
             self.chip.composed_json,

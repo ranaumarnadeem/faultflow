@@ -99,6 +99,9 @@ cmake -S . -B build -G Ninja
 cmake --build build -- -j2
 ```
 
+The default is an optimised (Release) build. Add `-DCMAKE_BUILD_TYPE=Debug` only to debug
+the core: campaigns then take about five times longer, and `ff.py` warns about it.
+
 This produces, among other artifacts, the Python extension module at:
 
 ```text

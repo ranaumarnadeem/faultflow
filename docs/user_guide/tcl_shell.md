@@ -75,6 +75,21 @@ shown by `help`. Run `help <command>` for the live version of this reference, or
 | `mbist_insert -top NAME -spec PATH [-out DIR] [-config OFS] [-scan_tap]` | Insert MBIST into the design's RTL in place of the configured memories; with `-config`, synthesize it and write its `.ofs` ([MBIST insertion](mbist.md)) |
 | `check_cells [-allow PATTERN]...` | Audit every netlist cell type against the selected PDK cell map; report total/uncovered/memory-like types. Report-only — never aborts the session. `-allow` (repeatable) treats a cell-type glob as an intentional blackbox. |
 
+| `cell_map -liberty PATH -out PATH [-report PATH]` | Write a library's cell map from its Liberty |
+| `insert_tap -top NAME -source PATH ... -reset PORT -tck_max_mhz N [-control PORT=VALUE ...] [-boundary_scan] ...` | Put a JTAG TAP into a chip's RTL, with static controls behind it, a boundary-scan register, or both ([`insert-tap`](running_without_shell.md#insert-tap)) |
+
+### Hierarchy
+
+| Command | Summary |
+|---|---|
+| `project_create -project PATH -top NAME -rtl PATH [-config OFS] [-hold PORT=0\|1 ...]` | Start an SoC project: its glue |
+| `project_add_block -project PATH -block NAME -instance INST [-top MODULE] [-config OFS]` | Add a scanned block |
+| `project_channels -project PATH -in N -out M` | Share SoC pins between the compressed blocks' channels (`-remove`: pins of each block's own) |
+| `project_test_access -project PATH -control PORT ... -reset PORT -tck_max_mhz N` | Put the SoC's static test inputs behind a TAP (`-remove`: pins) |
+| `project ?run\|retarget\|write_patterns? -project PATH ...` | Test the SoC, retarget a block's patterns, or write the SoC's as STIL ([`project`](running_without_shell.md#project)) |
+
+See [Placing test logic in the hierarchy](hierarchy.md).
+
 ### Test mode
 
 | Command | Summary |
@@ -99,6 +114,9 @@ See [Test-point insertion](testpoints.md) for the full workflow.
 | `add_scan -chains N [-max_length N] [-SI NAME] [-SO NAME] [-SE NAME] [-dry_run]` | Insert and stitch generic `$scanff_faultflow` chains. `-chains` is required. Does not run checking or techmap. `-dry_run` previews the plan without inserting. |
 | `check_scan [-structural]` | Structural + normal-mode equivalence checks on the current scan insertion, including that every scan flop's async clear and preset is held inactive during shift (`[scan] shift_controls`). `-structural` runs the structural checks only. |
 
+| `scan_compress [-channels N] [-ring_width N] [-warmup N] [-channel_port NAME] [-bypass on\|off] [-bypass_port NAME]` | Put a decompressor in front of the scan chains. Needs `check_scan`. The flags are kept as `compression.*` options |
+| `scan_compact [-channels N] [-channel_port NAME] [-bypass on\|off]` | Put a compactor behind the scan chains (`compaction.*`) |
+
 ### Run
 
 | Command | Summary |
@@ -108,6 +126,8 @@ See [Test-point insertion](testpoints.md) for the full workflow.
 | `run_wsp [-program PATH] [-force] [-threads N] [-export PATH]` | Grade the faults the scan test left to an IEEE 1500 WSP (`wrap -control wsp`) with its integrity program -- warptap's, built from the wrapper's ICL, or the `warptap-wsp-program` file `-program` names; `-export` writes the program played (needs `run_atpg -scan` first); the batch CLI's `wsp`. The credit is reported beside the scan coverage. |
 | `status [-scan]` | Show coverage, classification, terminal reason, and timing. `-scan` reads the scan campaign. |
 | `report` | Regenerate the unified report (`report.rpt`) |
+| `rule_check [-strict] [-advisory]` | Run the DFT structural rules; a blocking violation is an error |
+| `shell_coverage -patterns PATH [-o PATH]` | Grade the decompressor's and compactor's own faults by exported patterns |
 
 ### Output
 
@@ -148,6 +168,7 @@ See [Test-point insertion](testpoints.md) for the full workflow.
 | `report.threshold` | Target coverage percent |
 | `simulation.sim_threads` | Fault-grading worker threads (non-negative integer; `0` = auto) |
 | `simulation.unsupported_cells` | `fail` or `blackbox` |
+| `scan.*`, `compression.*`, `compaction.*`, `wrap.*`, `jtag.*`, `wsp.*`, `testpoint.*` | Every key of those sections of [Configuration](configuration.md), checked as in an `.ofs` |
 
 ### Session
 

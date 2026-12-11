@@ -10,6 +10,8 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
+from faultflow.command_args import tcl_usage
+
 
 @dataclass(frozen=True)
 class CommandHelp:
@@ -285,6 +287,120 @@ COMMAND_HELP = {
         "A synthesized design and selected PDK profile.",
         "add_scan -chains 4 -SI scan_in -SO scan_out -SE scan_en",
     ),
+    "scan_compress": CommandHelp(
+        "Scan",
+        tcl_usage("scan-compress"),
+        "Put a decompressor in front of the scan chains",
+        "Scan test-pattern compression: a ring generator that takes -channels bits on "
+        "every shift and a phase shifter, around the scanned design. What the flags "
+        "don't say stays as set_option compression.<key> or the config left it. "
+        "run_atpg -scan then generates only loads the decompressor makes.",
+        "A checked scan insertion (check_scan).",
+        "scan_compress -channels 4",
+    ),
+    "scan_compact": CommandHelp(
+        "Scan",
+        tcl_usage("scan-compact"),
+        "Put a compactor behind the scan chains",
+        "Scan test-response compaction: an XOR tree from every chain's end to "
+        "-channels outputs, around the design (and the decompressor scan_compress "
+        "put on). What the flags don't say stays as set_option compaction.<key> or "
+        "the config left it.",
+        "A checked scan insertion (check_scan).",
+        "scan_compact -channels 4",
+    ),
+    "shell_coverage": CommandHelp(
+        "Run",
+        tcl_usage("shell-coverage"),
+        "Grade the decompressor's and compactor's own faults",
+        "Plays exported patterns on the composed chip and grades the stuck-at faults "
+        "of the logic scan_compress and scan_compact added, which no campaign grades.",
+        "Patterns run_atpg -scan -export-patterns wrote.",
+        "shell_coverage -patterns p.json",
+    ),
+    "rule_check": CommandHelp(
+        "Run",
+        tcl_usage("rule-check"),
+        "Run the DFT structural rules on the netlist",
+        "Reports each violation, and fails on an error (with -strict, on a warning "
+        "too; with -advisory, never).",
+        "A synthesized design.",
+        "rule_check -strict",
+    ),
+    "cell_map": CommandHelp(
+        "Project",
+        tcl_usage("cell-map"),
+        "Write a library's cell map from its Liberty",
+        "Matches each cell's function to a gate type and reads flops from their ff and "
+        "test_cell groups; -report lists the cells it can't model, and why.",
+        "",
+        "cell_map -liberty mylib.lib -out mylib.json",
+    ),
+    "insert_tap": CommandHelp(
+        "Project",
+        tcl_usage("insert-tap"),
+        "Put a JTAG TAP into a chip's RTL",
+        "With static controls behind it (-control PORT=VALUE: the port becomes an "
+        "IJTAG register, and the test setup program writes VALUE), an IEEE 1149.1 "
+        "boundary-scan register (-boundary_scan), or both. It is mbist_insert without "
+        "an insertion file: the file the flags stand for is written as "
+        "<top>_tap.json in -out, to edit and run again with mbist_insert. With "
+        "-config, the result is synthesized and an .ofs written for it.",
+        "Yosys and warptap.",
+        "insert_tap -top chip -source chip.v -reset rst_n -tck_max_mhz 20 "
+        "-control test_mode=1 -boundary_scan -boundary_clock clk",
+    ),
+    "project": CommandHelp(
+        "Hierarchy",
+        tcl_usage("project").replace(
+            "project ", "project ?run|retarget|write_patterns? ", 1
+        ),
+        "Test an SoC made of scanned blocks",
+        "run (the default): each block's INTEST, the SoC's EXTEST and one chip "
+        "coverage number; retarget: a block's INTEST patterns as the SoC takes them; "
+        "write_patterns: the SoC's patterns as STIL.",
+        "A project manifest (project_create, project_add_block).",
+        "project -project soc.json -clean",
+    ),
+    "project_create": CommandHelp(
+        "Hierarchy",
+        tcl_usage("project-create"),
+        "Start a project: the SoC's glue",
+        "Writes the project manifest, without blocks yet.",
+        "",
+        "project_create -project soc.json -top soc_top -rtl glue.v",
+    ),
+    "project_add_block": CommandHelp(
+        "Hierarchy",
+        tcl_usage("project-add-block"),
+        "Add a scanned block to a project",
+        "The block as its own flow left it: wrapped, scanned and checked, with its own "
+        "compression if it has any. A block of the same name is replaced.",
+        "The block's ff.py scan and scan-check.",
+        "project_add_block -project soc.json -block alu -instance u_alu",
+    ),
+    "project_channels": CommandHelp(
+        "Hierarchy",
+        tcl_usage("project-channels"),
+        "Share SoC pins between compressed blocks",
+        "The network from the SoC's pins to the blocks' channels is generated: -in "
+        "pins reach every decompressor, and a select bus picks the block whose "
+        "compactor drives the -out pins. -remove goes back to pins of each block's "
+        "own.",
+        "Blocks with scan compression and compaction.",
+        "project_channels -project soc.json -in 4 -out 4",
+    ),
+    "project_test_access": CommandHelp(
+        "Hierarchy",
+        tcl_usage("project-test-access"),
+        "Put an SoC's static test inputs behind a TAP",
+        "Each -control input becomes an IJTAG register of a TAP put into the SoC, "
+        "loaded by a setup program before each test mode's patterns. -remove goes "
+        "back to pins.",
+        "warptap.",
+        "project_test_access -project soc.json -control wbr_intest "
+        "-control wbr_extest -reset rst_n -tck_max_mhz 20",
+    ),
     "run_jtag": CommandHelp(
         "Run",
         "run_jtag [-program PATH] [-verify] [-force] [-threads N] [-export PATH]",
@@ -461,6 +577,9 @@ COMMAND_HELP = {
         " simulation.verify (true/false, default false) enables the external"
         " iverilog verification gate; simulation.verify_use_power_pins drives"
         " VPWR/VGND and -DUSE_POWER_PINS for behavioral models that need it."
+        " Every key of [scan], [compression], [compaction], [wrap], [jtag], [wsp]"
+        " and [testpoint] is settable too, e.g. scan.hold or jtag.idcode, checked"
+        " as in a config file (docs: Configuration)."
         " NOT settable here, on purpose: fault_model.model/launch are chosen"
         " via `run_atpg -tf broadside|los` instead of set_option, so there is"
         " one mechanism for switching to transition-fault ATPG, not two."

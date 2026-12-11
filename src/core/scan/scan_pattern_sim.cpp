@@ -14,7 +14,7 @@
 #include "ir/normalized_graph/normalized_graph.hpp"
 #include "ir/parsed_graph/parsed_graph.hpp"
 #include "sim/golden_ref/golden_ref_sim.hpp"
-#include "sim/engine/bit_parallel_sim.hpp"
+#include "sim/engine/sequence_replay.hpp"
 #include "sim/state/test_vector.hpp"
 #include "sim/xsim/bit_parallel_sim_x.hpp"
 #include "sim/xsim/golden_ref_sim_x.hpp"
@@ -320,68 +320,55 @@ bool lane_bit(uint64_t word, int bit) {
   return ((word >> bit) & 1ULL) != 0;
 }
 
-// The nets a scan protocol fault grade reads, sampled at each sampled cycle:
-// the functional output ports, then the scan-out ports, each port once (a
-// transition grade appends one batch's fault nets after them). po_slot[i] /
-// so_slot[i] is functional output port i's / scan output port i's index into a
-// sample.
-struct SampleSlots {
-  std::vector<uint32_t> nets;
-  std::vector<size_t> po_slot;
-  std::vector<size_t> so_slot;
-};
-
-SampleSlots scan_sample_slots(const ParsedGraph& parsed,
-                              const CompiledSimGraph& cg,
-                              const ScanPatternRequest& request) {
-  SampleSlots slots;
-  std::map<std::string, size_t> slot_of;
-  const auto add = [&](const std::string& port) {
-    const auto found = slot_of.find(port);
-    if (found != slot_of.end()) {
-      return found->second;
-    }
-    const int yid = parsed.net_id_by_name(port);
-    const auto it = cg.yosys_to_compiled.find(yid);
-    if (it == cg.yosys_to_compiled.end()) {
-      throw std::runtime_error("scan pattern sample missing port: " + port);
-    }
-    slot_of.emplace(port, slots.nets.size());
-    slots.nets.push_back(static_cast<uint32_t>(it->second));
-    return slots.nets.size() - 1;
-  };
-  for (const auto& port : request.functional_output_ports) {
-    slots.po_slot.push_back(add(port));
-  }
-  for (const auto& port : request.scan_output_ports) {
-    slots.so_slot.push_back(add(port));
-  }
-  return slots;
+bool two_captures(const ScanPatternRequest& request) {
+  return request.loc_two_capture || request.los_two_capture;
 }
 
-ScanPatternResult extract_scan_lane_observations(
-    const SampleSlots& slots, const ScanPatternRequest& request,
-    const std::vector<std::vector<uint64_t>>& samples, int bit) {
-  const int functional_idx =
-      (request.loc_two_capture || request.los_two_capture) ? 1 : 0;
-  const int unload_start = functional_idx + 1;
-  if (static_cast<int>(samples.size()) !=
-      request.max_chain_length + unload_start) {
-    throw std::runtime_error("scan pattern sample count mismatch");
+// The nets a replay of the pattern reads at each sampled cycle: a transition pattern's
+// launch, `fault_nets`; the capture, the functional outputs and, for a transition pattern,
+// `fault_nets` after them; each unload cycle, the scan outputs.
+std::vector<std::vector<uint32_t>> scan_sample_nets(
+    const ParsedGraph& parsed, const CompiledSimGraph& cg,
+    const ScanPatternRequest& request, const std::vector<uint32_t>& fault_nets) {
+  const auto nets_of = [&](const std::vector<std::string>& ports) {
+    std::vector<uint32_t> nets;
+    for (const std::string& port : ports) {
+      const auto it = cg.yosys_to_compiled.find(parsed.net_id_by_name(port));
+      if (it == cg.yosys_to_compiled.end()) {
+        throw std::runtime_error("scan pattern sample missing port: " + port);
+      }
+      nets.push_back(static_cast<uint32_t>(it->second));
+    }
+    return nets;
+  };
+  std::vector<std::vector<uint32_t>> nets;
+  std::vector<uint32_t> capture = nets_of(request.functional_output_ports);
+  if (two_captures(request)) {
+    nets.push_back(fault_nets);
+    capture.insert(capture.end(), fault_nets.begin(), fault_nets.end());
   }
+  nets.push_back(std::move(capture));
+  nets.insert(nets.end(), static_cast<size_t>(request.max_chain_length),
+              nets_of(request.scan_output_ports));
+  return nets;
+}
+
+// One lane's result from a replay that read scan_sample_nets.
+ScanPatternResult extract_scan_lane_observations(
+    const ScanPatternRequest& request,
+    const std::vector<std::vector<uint64_t>>& samples, int bit) {
+  const size_t capture = two_captures(request) ? 1 : 0;
   ScanPatternResult result;
   for (size_t i = 0; i < request.functional_output_ports.size(); ++i) {
-    result.real_po_values[request.functional_output_ports[i]] = lane_bit(
-        samples[static_cast<size_t>(functional_idx)].at(slots.po_slot[i]), bit);
+    result.real_po_values[request.functional_output_ports[i]] =
+        lane_bit(samples[capture][i], bit);
   }
   for (size_t chain_id = 0; chain_id < request.scan_output_ports.size();
        ++chain_id) {
-    const size_t slot = slots.so_slot[chain_id];
     std::vector<bool> bits;
-    bits.reserve(request.max_chain_length);
-    for (int offset = 0; offset < request.max_chain_length; ++offset) {
-      bits.push_back(lane_bit(
-          samples.at(static_cast<size_t>(unload_start + offset)).at(slot), bit));
+    bits.reserve(static_cast<size_t>(request.max_chain_length));
+    for (size_t t = capture + 1; t < samples.size(); ++t) {
+      bits.push_back(lane_bit(samples[t][chain_id], bit));
     }
     result.unload_seqs[static_cast<int>(chain_id)] = std::move(bits);
   }
@@ -469,11 +456,8 @@ ScanPatternResult simulate_scan_pattern_bit_parallel(
   const CompiledSimGraph& cg = graph.cg;
 
   const TestVector vec = build_scan_pattern_vector(parsed, request);
-  const SampleSlots slots = scan_sample_slots(parsed, cg, request);
-  const FaultBatch no_faults;
-  BitParallelSim sim;
-  const auto samples = sim.simulate_batch_samples(cg, vec, no_faults, slots.nets);
-  return extract_scan_lane_observations(slots, request, samples, 0);
+  const SequenceReplay replay(cg, vec, scan_sample_nets(parsed, cg, request, {}));
+  return extract_scan_lane_observations(request, replay.run(FaultBatch{}), 0);
 }
 
 ScanProtocolFaultSimResult simulate_scan_protocol_faults(
@@ -487,28 +471,28 @@ ScanProtocolFaultSimResult simulate_scan_protocol_faults(
   const CompiledSimGraph& cg = graph.cg;
 
   const TestVector vec = build_scan_pattern_vector(parsed, request.pattern);
-  const SampleSlots port_slots = scan_sample_slots(parsed, cg, request.pattern);
+  const bool transition = two_captures(request.pattern);
+  std::vector<uint32_t> fault_nets;
+  for (const ScanProtocolFaultSpec& spec : request.faults) {
+    if (spec.compiled_net_index >= static_cast<uint32_t>(cg.net_count)) {
+      throw std::runtime_error("scan protocol fault compiled_net_index out of range");
+    }
+    fault_nets.push_back(spec.compiled_net_index);
+  }
 
   // The fault-free observations every lane is compared against: the same replay
   // as simulate_scan_pattern_bit_parallel (the golden gate's engine), which
   // gives the scalar oracle's observations exactly (test_scan_protocol_reference)
-  // at a fraction of the scalar replay's cost -- that replay was nearly all of
-  // this call.
+  // at a fraction of the scalar replay's cost.
   //
   // The protocol's setup, preamble and load (and a transition pattern's launch)
-  // run with every fault inactive, the same for every batch: run them once, and
-  // let the reference and every batch continue from there.
-  const BitParallelSim::FaultFreePrefix prefix =
-      BitParallelSim().fault_free_prefix(cg, vec);
+  // run with every fault inactive, the same for every batch: the replay runs them
+  // once, and the reference and every batch continue from there.
+  const SequenceReplay replay(cg, vec,
+                              scan_sample_nets(parsed, cg, request.pattern, fault_nets));
+  const std::vector<std::vector<uint64_t>> golden_samples = replay.run(FaultBatch{});
   ScanProtocolFaultSimResult result;
-  {
-    const FaultBatch no_faults;
-    BitParallelSim golden_sim;
-    const auto golden_samples = golden_sim.simulate_batch_samples_after(
-        cg, vec, prefix, no_faults, port_slots.nets);
-    result.golden = extract_scan_lane_observations(port_slots, request.pattern,
-                                                   golden_samples, 0);
-  }
+  result.golden = extract_scan_lane_observations(request.pattern, golden_samples, 0);
 
   if (request.faults.empty()) {
     return result;
@@ -517,8 +501,6 @@ ScanProtocolFaultSimResult simulate_scan_protocol_faults(
   const int batch_count = static_cast<int>(std::ceil(
       static_cast<double>(request.faults.size()) /
       static_cast<double>(kScanProtocolFaultBatchSize)));
-  const bool transition =
-      request.pattern.loc_two_capture || request.pattern.los_two_capture;
 
   // resize (not reserve) so each batch writes its own pre-assigned slot — this
   // is what makes the batches safe to grade concurrently and keeps batch order
@@ -541,12 +523,6 @@ ScanProtocolFaultSimResult simulate_scan_protocol_faults(
     fault_batch.size = static_cast<int>(end - begin);
     for (size_t fault_idx = begin; fault_idx < end; ++fault_idx) {
       const ScanProtocolFaultSpec& spec = request.faults[fault_idx];
-      if (spec.compiled_net_index >=
-          static_cast<uint32_t>(cg.net_count)) {
-        throw std::runtime_error(
-            "scan protocol fault compiled_net_index out of range");
-      }
-
       CompactFault fault = make_compact_fault(spec);
       const int lane_bit_index = static_cast<int>(fault_idx - begin) + 1;
       fault.bit = static_cast<uint8_t>(lane_bit_index);
@@ -555,24 +531,13 @@ ScanProtocolFaultSimResult simulate_scan_protocol_faults(
       fault_batch.mask |= fault.sa_mask;
     }
 
-    // Only the sampled ports and (transition) the batch's fault nets, at
-    // port_slots.nets.size() + the fault's offset in the batch.
-    std::vector<uint32_t> sampled_nets;
-    if (transition) {
-      sampled_nets = port_slots.nets;
-      for (size_t fault_idx = begin; fault_idx < end; ++fault_idx) {
-        sampled_nets.push_back(request.faults[fault_idx].compiled_net_index);
-      }
-    }
-    BitParallelSim parallel;
-    const auto batch_samples = parallel.simulate_batch_samples_after(
-        cg, vec, prefix, fault_batch, transition ? sampled_nets : port_slots.nets);
+    const auto batch_samples = replay.run(fault_batch);
     for (size_t fault_idx = begin; fault_idx < end; ++fault_idx) {
       ScanProtocolFaultLaneResult lane;
       lane.fault_index = fault_idx;
       const int lane_bit_index = static_cast<int>(fault_idx - begin) + 1;
       const ScanPatternResult faulty_obs = extract_scan_lane_observations(
-          port_slots, request.pattern, batch_samples, lane_bit_index);
+          request.pattern, batch_samples, lane_bit_index);
       bool detected =
           observations_differ(result.golden, faulty_obs, request.unload_mask);
 
@@ -591,12 +556,12 @@ ScanProtocolFaultSimResult simulate_scan_protocol_faults(
       // LOC transition qualifier: a stuck-at observation difference only counts
       // as a transition fault if the GOOD machine actually made the required
       // edge at the fault net between the launch (frame 0) and capture (frame 1)
-      // samples. samples[0]=launch, samples[1]=capture; bit 0 is the good lane.
+      // samples (golden_samples[0] and [1], scan_sample_nets).
       if (detected && transition) {
         const ScanProtocolFaultSpec& spec = request.faults[fault_idx];
-        const size_t net = port_slots.nets.size() + (fault_idx - begin);
-        const bool launch_good = (batch_samples[0].at(net) & 1ULL) != 0;
-        const bool capture_good = (batch_samples[1].at(net) & 1ULL) != 0;
+        const size_t ports = request.pattern.functional_output_ports.size();
+        const bool launch_good = lane_bit(golden_samples[0][fault_idx], 0);
+        const bool capture_good = lane_bit(golden_samples[1][ports + fault_idx], 0);
         const bool pre = spec.fault_type == 1;   // STF pre=1, STR pre=0
         const bool post = spec.fault_type == 0;  // STR post=1, STF post=0
         if (launch_good != pre || capture_good != post) {
@@ -804,25 +769,20 @@ Logic lane_logic(Dual d, int lane) {
   return Logic::X;  // X, or a floating (Z) output, which reads as X
 }
 
+// One lane's result from a replay that read scan_sample_nets.
 ScanPatternResultX extract_scan_lane_observations_x(
-    const SampleSlots& slots, const ScanPatternRequest& request,
-    const std::vector<std::vector<Dual>>& samples, int lane) {
-  const int functional = functional_sample(request);
-  if (static_cast<int>(samples.size()) != request.max_chain_length + functional + 1) {
-    throw std::runtime_error("scan pattern sample count mismatch");
-  }
+    const ScanPatternRequest& request, const std::vector<std::vector<Dual>>& samples,
+    int lane) {
+  const size_t capture = two_captures(request) ? 1 : 0;
   ScanPatternResultX result;
   for (size_t i = 0; i < request.functional_output_ports.size(); ++i) {
-    result.real_po_values[request.functional_output_ports[i]] = lane_logic(
-        samples[static_cast<size_t>(functional)].at(slots.po_slot[i]), lane);
+    result.real_po_values[request.functional_output_ports[i]] =
+        lane_logic(samples[capture][i], lane);
   }
   for (size_t chain_id = 0; chain_id < request.scan_output_ports.size(); ++chain_id) {
-    const size_t slot = slots.so_slot[chain_id];
     std::vector<Logic> bits;
-    bits.reserve(static_cast<size_t>(request.max_chain_length));
-    for (int offset = 0; offset < request.max_chain_length; ++offset) {
-      bits.push_back(lane_logic(
-          samples.at(static_cast<size_t>(functional + 1 + offset)).at(slot), lane));
+    for (size_t t = capture + 1; t < samples.size(); ++t) {
+      bits.push_back(lane_logic(samples[t][chain_id], lane));
     }
     result.unload_seqs[static_cast<int>(chain_id)] = std::move(bits);
   }
@@ -911,11 +871,10 @@ ScanPatternResultX simulate_scan_pattern_x(
   const CachedGraph& graph = load_cached_graph(json_path, cell_map_path,
                                                unsupported_policy, blackbox_instances);
   const TestVector vec = build_scan_pattern_vector_x(graph.cg, graph.parsed, request);
-  const SampleSlots slots = scan_sample_slots(graph.parsed, graph.cg, request);
-  BitParallelSimX sim;
-  const auto samples = sim.simulate_batch_samples(
-      graph.cg, vec, FaultBatch{}, scan_x_options(vec, unknown_nets), slots.nets);
-  return extract_scan_lane_observations_x(slots, request, samples, 0);
+  const XRunOptions options = scan_x_options(vec, unknown_nets);
+  const SequenceReplayX replay(graph.cg, vec, options,
+                               scan_sample_nets(graph.parsed, graph.cg, request, {}));
+  return extract_scan_lane_observations_x(request, replay.run(FaultBatch{}), 0);
 }
 
 ScanProtocolFaultSimResultX simulate_scan_protocol_faults_x(
@@ -928,16 +887,20 @@ ScanProtocolFaultSimResultX simulate_scan_protocol_faults_x(
   const CompiledSimGraph& cg = graph.cg;
   const TestVector vec =
       build_scan_pattern_vector_x(graph.cg, graph.parsed, request.pattern);
-  const SampleSlots slots = scan_sample_slots(graph.parsed, cg, request.pattern);
   const XRunOptions options = scan_x_options(vec, unknown_nets);
-  const bool transition =
-      request.pattern.loc_two_capture || request.pattern.los_two_capture;
-  BitParallelSimX sim;
+  const bool transition = two_captures(request.pattern);
+  std::vector<uint32_t> fault_nets;
+  for (const ScanProtocolFaultSpec& spec : request.faults) {
+    check_fault_net(cg, spec);
+    fault_nets.push_back(spec.compiled_net_index);
+  }
+  const std::vector<std::vector<uint32_t>> nets =
+      scan_sample_nets(graph.parsed, cg, request.pattern, fault_nets);
+  const SequenceReplayX replay(cg, vec, options, nets);
+  const std::vector<std::vector<Dual>> golden_samples = replay.run(FaultBatch{});
 
   ScanProtocolFaultSimResultX result;
-  result.golden = extract_scan_lane_observations_x(
-      slots, request.pattern,
-      sim.simulate_batch_samples(cg, vec, FaultBatch{}, options, slots.nets), 0);
+  result.golden = extract_scan_lane_observations_x(request.pattern, golden_samples, 0);
   result.lanes.resize(request.faults.size());
 
   // A load-active stuck-at (scan_load_active_x) acts in every cycle, the rest
@@ -953,7 +916,6 @@ ScanProtocolFaultSimResultX simulate_scan_protocol_faults_x(
   for (const uint8_t in_load : {uint8_t{0}, uint8_t{1}}) {
     std::vector<size_t> kind;
     for (size_t i = 0; i < request.faults.size(); ++i) {
-      check_fault_net(cg, request.faults[i]);
       const uint32_t net = request.faults[i].compiled_net_index;
       if ((load_active.empty() ? uint8_t{0} : load_active[net]) == in_load) {
         kind.push_back(i);
@@ -965,6 +927,10 @@ ScanProtocolFaultSimResultX simulate_scan_protocol_faults_x(
                            kind.begin() + static_cast<std::ptrdiff_t>(end));
       batch_in_load.push_back(in_load);
     }
+  }
+  std::unique_ptr<SequenceReplayX> replay_load;
+  if (!batch_in_load.empty() && batch_in_load.back() != 0) {
+    replay_load = std::make_unique<SequenceReplayX>(cg, vec_load, options, nets);
   }
 
   // Each batch writes its own lanes' slots, so batches run concurrently and the
@@ -981,18 +947,11 @@ ScanProtocolFaultSimResultX simulate_scan_protocol_faults_x(
       batch.faults[k] = fault;
       batch.mask |= fault.sa_mask;
     }
-    // A transition also samples the batch's fault nets, after the ports.
-    std::vector<uint32_t> nets = slots.nets;
-    if (transition) {
-      for (const size_t i : members) {
-        nets.push_back(request.faults[i].compiled_net_index);
-      }
-    }
-    const TestVector& cycles =
-        batch_in_load[static_cast<size_t>(batch_idx)] != 0 ? vec_load : vec;
-    const auto samples = sim.simulate_batch_samples(cg, cycles, batch, options, nets);
+    const auto samples =
+        (batch_in_load[static_cast<size_t>(batch_idx)] != 0 ? *replay_load : replay)
+            .run(batch);
     const ScanPatternResultX good =
-        extract_scan_lane_observations_x(slots, request.pattern, samples, 0);
+        extract_scan_lane_observations_x(request.pattern, samples, 0);
     if (good.real_po_values != result.golden.real_po_values ||
         good.unload_seqs != result.golden.unload_seqs) {
       throw std::runtime_error("X scan protocol: a batch's good machine differs");
@@ -1002,13 +961,14 @@ ScanProtocolFaultSimResultX simulate_scan_protocol_faults_x(
       ScanProtocolFaultLaneResultX& lane = result.lanes[i];
       lane.fault_index = i;
       const ScanPatternResultX faulty = extract_scan_lane_observations_x(
-          slots, request.pattern, samples, static_cast<int>(k) + 1);
+          request.pattern, samples, static_cast<int>(k) + 1);
       classify_lane_x(result.golden, faulty, request.unload_mask, request.capture_diffs,
                       lane);
       if (transition) {
-        const size_t slot = slots.nets.size() + k;
-        if (!launched_x(lane_logic(samples[0].at(slot), 0),
-                        lane_logic(samples[1].at(slot), 0), request.faults[i].fault_type)) {
+        const size_t ports = request.pattern.functional_output_ports.size();
+        if (!launched_x(lane_logic(golden_samples[0][i], 0),
+                        lane_logic(golden_samples[1][ports + i], 0),
+                        request.faults[i].fault_type)) {
           lane.outcome = XDetection::NONE;
           lane.po_outcome = XDetection::NONE;
         }

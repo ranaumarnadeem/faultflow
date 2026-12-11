@@ -21,13 +21,13 @@
 #include "ir/normalized_graph/cell_map.hpp"
 #include "ir/normalized_graph/normalized_graph.hpp"
 #include "ir/parsed_graph/parsed_graph.hpp"
-#include "sim/engine/bit_parallel_sim.hpp"
+#include "sim/engine/pattern_grade.hpp"
 #include "sim/engine/sequence_grade.hpp"
 #include "sim/gate_eval.hpp"
 #include "sim/golden_ref/golden_ref_sim.hpp"
 #include "sim/state/test_vector.hpp"
-#include "sim/xsim/bit_parallel_sim_x.hpp"
 #include "sim/xsim/golden_ref_sim_x.hpp"
+#include "sim/xsim/pattern_grade_x.hpp"
 #include "sim/xsim/sequence_grade_x.hpp"
 #include "sim/xsim/sequence_mot_x.hpp"
 #include "scan/scan_pattern_sim.hpp"
@@ -167,44 +167,22 @@ py::dict simulate_to_db(
   }
 
   const std::vector<TestVector> vectors = convert_vectors(parsed, raw_vectors);
-  BitParallelSim sim;
   std::vector<size_t> active;
-  active.reserve(faults.size());
+  std::vector<CompactFault> graded;
   for (size_t i = 0; i < faults.size(); ++i) {
-    CompactFault& fault = faults[i];
-    fault.status = FaultStatus::UNDETECTED;
-    if (fault.exclusion == FaultExclusion::NONE &&
-        fault.collapsed_into == UINT32_MAX) {
+    faults[i].status = FaultStatus::UNDETECTED;
+    if (faults[i].exclusion == FaultExclusion::NONE &&
+        faults[i].collapsed_into == UINT32_MAX) {
       active.push_back(i);
+      graded.push_back(faults[i]);
     }
   }
-  for (size_t vi = 0; vi < vectors.size() && !active.empty(); ++vi) {
-    std::vector<size_t> still_active;
-    still_active.reserve(active.size());
-    for (size_t begin = 0; begin < active.size(); begin += kBatchSize) {
-      const size_t end = std::min(begin + kBatchSize, active.size());
-      FaultBatch batch;
-      batch.size = static_cast<int>(end - begin);
-      for (size_t i = begin; i < end; ++i) {
-        CompactFault lane = faults[active[i]];
-        lane.bit = static_cast<uint8_t>((i - begin) + 1);
-        lane.sa_mask = 1ULL << lane.bit;
-        batch.faults[i - begin] = lane;
-        batch.mask |= lane.sa_mask;
-      }
-      const uint64_t detected_mask = sim.simulate_batch(cg, vectors[vi], batch);
-      for (size_t i = begin; i < end; ++i) {
-        const CompactFault& lane = batch.faults[i - begin];
-        CompactFault& fault = faults[active[i]];
-        if ((detected_mask & lane.sa_mask) != 0) {
-          fault.status = FaultStatus::DETECTED;
-          fault.detected_by_vector = static_cast<uint32_t>(vi + 1);
-        } else {
-          still_active.push_back(active[i]);
-        }
-      }
+  const std::vector<uint32_t> first = first_detections(cg, graded, vectors, {}, 1);
+  for (size_t i = 0; i < active.size(); ++i) {
+    if (first[i] != kNotDetected) {
+      faults[active[i]].status = FaultStatus::DETECTED;
+      faults[active[i]].detected_by_vector = first[i] + 1;
     }
-    active = std::move(still_active);
   }
 
   db::init_database(db_path);
@@ -1784,49 +1762,24 @@ py::dict simulate_to_db_x(
   }
 
   const std::vector<TestVector> vectors = convert_vectors(parsed, raw_vectors);
-  const BitParallelSimX sim;
-  XRunOptions run_options;
-  run_options.initial_state = Logic::X;
   std::vector<size_t> active;
-  active.reserve(faults.size());
+  std::vector<CompactFault> graded;
   for (size_t i = 0; i < faults.size(); ++i) {
-    CompactFault& fault = faults[i];
-    fault.status = FaultStatus::UNDETECTED;
-    if (fault.exclusion == FaultExclusion::NONE &&
-        fault.collapsed_into == UINT32_MAX) {
+    faults[i].status = FaultStatus::UNDETECTED;
+    if (faults[i].exclusion == FaultExclusion::NONE &&
+        faults[i].collapsed_into == UINT32_MAX) {
       active.push_back(i);
+      graded.push_back(faults[i]);
     }
   }
-  for (size_t vi = 0; vi < vectors.size() && !active.empty(); ++vi) {
-    std::vector<size_t> still_active;
-    still_active.reserve(active.size());
-    for (size_t begin = 0; begin < active.size(); begin += kBatchSize) {
-      const size_t end = std::min(begin + kBatchSize, active.size());
-      FaultBatch batch;
-      batch.size = static_cast<int>(end - begin);
-      for (size_t i = begin; i < end; ++i) {
-        CompactFault lane = faults[active[i]];
-        lane.bit = static_cast<uint8_t>((i - begin) + 1);
-        lane.sa_mask = 1ULL << lane.bit;
-        batch.faults[i - begin] = lane;
-        batch.mask |= lane.sa_mask;
-      }
-      const XBatchDetection d = sim.detect_batch(cg, vectors[vi], batch, run_options);
-      for (size_t i = begin; i < end; ++i) {
-        const CompactFault& lane = batch.faults[i - begin];
-        CompactFault& fault = faults[active[i]];
-        if ((d.definite & lane.sa_mask) != 0) {
-          fault.status = FaultStatus::DETECTED;
-          fault.detected_by_vector = static_cast<uint32_t>(vi + 1);
-        } else {
-          if ((d.possible & lane.sa_mask) != 0) {
-            fault.status = FaultStatus::POSSIBLE;
-          }
-          still_active.push_back(active[i]);
-        }
-      }
+  const XFirstDetections first = first_detections_x(cg, graded, vectors, {}, {}, 1);
+  for (size_t i = 0; i < active.size(); ++i) {
+    if (first.definite[i] != kNotDetected) {
+      faults[active[i]].status = FaultStatus::DETECTED;
+      faults[active[i]].detected_by_vector = first.definite[i] + 1;
+    } else if (first.possible[i] != kNotDetected) {
+      faults[active[i]].status = FaultStatus::POSSIBLE;
     }
-    active = std::move(still_active);
   }
 
   db::init_database(db_path);
@@ -1847,6 +1800,11 @@ py::dict simulate_to_db_x(
 
 PYBIND11_MODULE(_faultflow_core, m) {
   m.doc() = "faultflow C++ data-plane bindings";
+#ifdef __OPTIMIZE__
+  m.attr("optimized") = true;
+#else
+  m.attr("optimized") = false;
+#endif
   m.def("simulate_to_db", &faultflow::simulate_to_db, py::arg("json_path"),
         py::arg("cell_map_path"), py::arg("db_path"), py::arg("campaign_id"),
         py::arg("vectors"), py::arg("input_order"), py::arg("vector_source"),

@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.20)
 project(faultflow LANGUAGES CXX)
 
+# An unset build type compiles without optimisation, which makes a campaign about
+# five times slower. Pass -DCMAKE_BUILD_TYPE=Debug for an unoptimised build.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 

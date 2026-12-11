@@ -189,8 +189,10 @@ const std::vector<TypeInfo>& type_info() {
   return table;
 }
 
-void evaluate_combinational(XState& st, const CompiledSimGraph& cg,
-                            const FaultBatch& batch) {
+// Evaluates the design, or `only` some of its nodes: a part closed under fan-in (but for
+// what was evaluated before in the same pass), in node order, without a loop.
+void evaluate_combinational(XState& st, const CompiledSimGraph& cg, const FaultBatch& batch,
+                            const std::vector<uint32_t>* only = nullptr) {
   auto& nv = st.values;
   const auto& fp = st.fault_present;
   const std::vector<TypeInfo>& info = type_info();
@@ -253,6 +255,13 @@ void evaluate_combinational(XState& st, const CompiledSimGraph& cg,
     const size_t g = static_cast<size_t>(sn.type);
     return g < info.size() && info[g].kind == Kind::SKIP;
   };
+  if (only != nullptr) {
+    for (uint32_t i : *only) {
+      const SimNode& sn = cg.nodes[i];
+      write(sn, value_of(sn));
+    }
+    return;
+  }
   const auto eval_level = [&](int start, int end) {
     for (int i = start; i < end; ++i) {
       const SimNode& sn = cg.nodes[i];
@@ -374,12 +383,8 @@ void update_ff_states(XState& st, const CompiledSimGraph& cg) {
   st.ff_states = std::move(next);
 }
 
-// The cycle loop of BitParallelSim's for_each_sample: on_sample(net values) at
-// each sampled cycle.
-template <typename OnSample>
-void for_each_sample(const CompiledSimGraph& cg, const TestVector& vec,
-                     const FaultBatch& batch, const XRunOptions& options,
-                     OnSample&& on_sample) {
+XState initial_state(const CompiledSimGraph& cg, const TestVector& vec,
+                     const XRunOptions& options) {
   XState st;
   st.values.assign(cg.net_count, dual_known(0ULL));
   st.prev_values.assign(cg.net_count, dual_known(0ULL));
@@ -397,6 +402,16 @@ void for_each_sample(const CompiledSimGraph& cg, const TestVector& vec,
       st.ff_states[idx] = dual_known(value ? ~0ULL : 0ULL);
     }
   }
+  return st;
+}
+
+// The cycle loop of BitParallelSim's for_each_sample: on_sample(net values) at
+// each sampled cycle.
+template <typename OnSample>
+void for_each_sample(const CompiledSimGraph& cg, const TestVector& vec,
+                     const FaultBatch& batch, const XRunOptions& options,
+                     OnSample&& on_sample) {
+  XState st = initial_state(cg, vec, options);
   std::vector<TestCycle> single;
   const std::vector<TestCycle>* cycles = &vec.cycles;
   if (vec.cycles.empty()) {
@@ -582,6 +597,121 @@ BitParallelSimX::Observed BitParallelSimX::detect_batch_observed(
     ++index;
   });
   return out;
+}
+
+namespace {
+
+// Whether every scan flop takes its scan input, in every lane.
+bool all_shifting(const CompiledSimGraph& cg, const std::vector<Dual>& nv) {
+  for (int node : cg.ff_nodes) {
+    const SimNode& n = cg.nodes[static_cast<size_t>(node)];
+    const CompiledFFConfig& cfg = cg.ff_configs[n.ff_cfg];
+    if (cfg.has_scan && n.in4 != UNUSED_INPUT && n.in5 != UNUSED_INPUT) {
+      const Dual select = active(nv[n.in5], cfg.scan_enable_polarity);
+      if (select.h != ~0ULL || select.l != 0ULL) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// for_each_sample's cycles [begin, end) on a ReplayPlan (see SequenceReplay).
+void replay_cycles(const CompiledSimGraph& cg, const TestVector& vec,
+                   const XRunOptions& options, const ReplayPlan& plan, size_t begin,
+                   size_t end, const FaultBatch& batch, XState& st,
+                   std::vector<std::vector<Dual>>& samples) {
+  const FaultBatch inactive;
+  for (size_t c = begin; c < end; ++c) {
+    const TestCycle& cycle = vec.cycles[c];
+    const FaultBatch& b = cycle.fault_active ? batch : inactive;
+    const auto evaluate = [&](const std::vector<uint32_t>& nodes) {
+      evaluate_combinational(st, cg, b, &nodes);
+    };
+    for (int i = 0; i < b.size; ++i) {
+      st.fault_present[b.faults[i].net_index] = 1;
+    }
+    broadcast_inputs(
+        st, cg, cycle,
+        c < options.unknown_inputs.size() ? &options.unknown_inputs[c] : nullptr, b);
+    seed_ff_outputs(st, cg, b);
+    evaluate(cg.control_nodes);
+    if (!st.settled) {
+      evaluate(plan.rest);  // the first edge latches what this pass gives
+    }
+    update_ff_states(st, cg);
+    const bool next = c + 1 < vec.cycles.size();
+    for (int pass = 0; pass <= cycle.settle_cycles; ++pass) {
+      seed_ff_outputs(st, cg, b);
+      evaluate(cg.control_nodes);
+      if (next && !all_shifting(cg, st.values)) {
+        evaluate(plan.rest);
+        continue;
+      }
+      evaluate(cg.shift_nodes);
+      if (cycle.sample_outputs) {
+        evaluate(plan.extra[samples.size()]);
+      }
+    }
+    for (int i = 0; i < b.size; ++i) {
+      st.fault_present[b.faults[i].net_index] = 0;
+    }
+    if (cycle.sample_outputs) {
+      std::vector<Dual> row;
+      for (uint32_t net : plan.nets[samples.size()]) {
+        row.push_back(st.values[net]);
+      }
+      samples.push_back(std::move(row));
+    }
+    for (uint32_t net : plan.held) {
+      st.prev_values[net] = st.values[net];
+    }
+    st.settled = true;
+  }
+}
+
+}  // namespace
+
+struct SequenceReplayX::Prefix {
+  XState state;
+  std::vector<std::vector<Dual>> samples;
+};
+
+SequenceReplayX::SequenceReplayX(const CompiledSimGraph& cg, const TestVector& vec,
+                                 const XRunOptions& options,
+                                 std::vector<std::vector<uint32_t>> nets)
+    : cg_(cg),
+      vec_(vec),
+      options_(options),
+      plan_(cg, vec, std::move(nets)),
+      prefix_(std::make_unique<Prefix>()) {
+  if (cg.ordered) {
+    prefix_->state = initial_state(cg, vec, options);
+    replay_cycles(cg, vec, options, plan_, 0, plan_.first_active, FaultBatch{},
+                  prefix_->state, prefix_->samples);
+  }
+}
+
+SequenceReplayX::~SequenceReplayX() = default;
+
+std::vector<std::vector<Dual>> SequenceReplayX::run(const FaultBatch& batch) const {
+  std::vector<std::vector<Dual>> samples;
+  if (!cg_.ordered) {
+    for_each_sample(cg_, vec_, batch, options_, [&](const std::vector<Dual>& nv) {
+      std::vector<Dual> row;
+      for (uint32_t net : plan_.nets[samples.size()]) {
+        row.push_back(nv[net]);
+      }
+      samples.push_back(std::move(row));
+    });
+    return samples;
+  }
+  thread_local XState state;
+  state = prefix_->state;
+  samples = prefix_->samples;
+  replay_cycles(cg_, vec_, options_, plan_, plan_.first_active, vec_.cycles.size(), batch,
+                state, samples);
+  return samples;
 }
 
 }  // namespace faultflow
