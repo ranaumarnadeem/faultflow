@@ -98,6 +98,21 @@ virtual calls — one `uint64_t` operation evaluates 64 universes at once. The e
 strictly **binary**; there is no X/Z value. A second engine with X and Z, chosen per run
 and leaving this one unchanged, is on the [roadmap](../roadmap.md).
 
+A campaign seldom needs the whole design evaluated, so two graders around this engine skip
+what nothing reads. Both give its results exactly, and the tests hold them to it on every
+cell type and random designs:
+
+- **Patterns on a design without state** (a combinational design, or the view scan ATPG
+  works on) are graded by `pattern_grade.cpp`: 64 patterns a word, each fault followed
+  only through the gates its difference reaches. Every fault of a fanout-free region comes
+  down to a flip of the region's last net, which is followed once for all of them.
+- **The scan protocol** is replayed by `sequence_replay.cpp`. Before a clock edge it
+  evaluates only what the flops' clocks, resets and scan enables depend on. After it, only
+  what the next edge latches: while every scan flop shifts, its scan input alone.
+
+A design with a combinational loop has no order in which to do this, and is evaluated
+whole.
+
 Every result is cross-checked against a scalar **golden-reference simulator**
 (`src/core/sim/golden_ref/`) that simulates one fault at a time with plain maps. If the
 bit-parallel engine and the golden reference ever disagree, the bit-parallel engine has
@@ -230,6 +245,8 @@ changes.
 | `src/core/ir/compiled_graph/graph_cache.cpp` | The IR pipeline entry point |
 | `src/core/ir/compiled_graph/compiled_graph.hpp` | The flat execution model |
 | `src/core/sim/engine/bit_parallel_sim.cpp` | The 64-lane simulation core |
+| `src/core/sim/engine/pattern_grade.cpp` | Grading patterns by fault cone |
+| `src/core/sim/engine/sequence_replay.cpp` | Replaying the scan protocol |
 | `src/core/sim/gate_eval.cpp` | Authoritative gate semantics |
 | `src/core/common/types.hpp` | Every enum and struct |
 | `src/core/atpg/fault_solver.cpp` | Native SAT ATPG |

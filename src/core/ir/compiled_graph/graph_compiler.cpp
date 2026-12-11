@@ -444,7 +444,9 @@ void split_fanout_branches(CompiledSimGraph& cg, const NormalizedGraph& ng,
           group.edges.begin(), group.edges.end(), [&](const FanoutEdge& edge) {
             return cg.nodes[edge.node_idx].type == GateType::DFF;
           });
-      node_levels.push_back(into_flops ? after_all : std::max(0, consumer_level - 1));
+      // One level before its consumer, which is past every driver of the stem: -1 for a
+      // consumer at level 0, one that only undriven nets feed.
+      node_levels.push_back(into_flops ? after_all : consumer_level - 1);
       cg.nodes.push_back(buf);
 
       for (const FanoutEdge& edge : group.edges) {
@@ -520,6 +522,66 @@ void rebuild_fanout_csr(CompiledSimGraph& cg) {
     cg.fanout_offsets.push_back(
         static_cast<uint32_t>(cg.fanout_targets.size()));
   }
+}
+
+// Whether every gate comes after the gates driving it, and each net has one driver.
+bool drivers_first(const CompiledSimGraph& cg) {
+  for (size_t i = 0; i < cg.nodes.size(); ++i) {
+    const SimNode& n = cg.nodes[i];
+    if (cg.driver_index[n.out] != static_cast<int>(i)) {
+      return false;
+    }
+    if (n.type == GateType::DFF) {
+      continue;
+    }
+    for (uint32_t in : {n.in0, n.in1, n.in2, n.in3, n.in4, n.in5}) {
+      const int driver = in == UNUSED_INPUT ? -1 : cg.driver_index[in];
+      if (driver >= static_cast<int>(i) &&
+          cg.nodes[static_cast<size_t>(driver)].type != GateType::DFF) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// CompiledSimGraph::gate_depth.
+std::vector<uint32_t> gate_depths(const CompiledSimGraph& cg) {
+  std::vector<uint32_t> depth(cg.nodes.size(), 0);
+  for (size_t i = 0; i < cg.nodes.size(); ++i) {
+    const SimNode& n = cg.nodes[i];
+    for (uint32_t in : {n.in0, n.in1, n.in2, n.in3, n.in4, n.in5}) {
+      const int driver = in == UNUSED_INPUT ? -1 : cg.driver_index[in];
+      if (driver >= 0) {
+        depth[i] = std::max(depth[i], depth[static_cast<size_t>(driver)] + 1);
+      }
+    }
+  }
+  return depth;
+}
+
+// CompiledSimGraph::control_nodes and shift_nodes.
+void find_shift_parts(CompiledSimGraph& cg) {
+  std::vector<uint32_t> control;
+  std::vector<uint32_t> data;
+  for (const SimNode& n : cg.nodes) {
+    if (n.type == GateType::ICG_POS || n.type == GateType::ICG_NEG) {
+      control.push_back(n.out);  // its latch moves in every pass
+    } else if (n.type == GateType::DFF) {
+      const CompiledFFConfig& cfg = cg.ff_configs[n.ff_cfg];
+      const bool scan =
+          cfg.has_scan && n.in4 != UNUSED_INPUT && n.in5 != UNUSED_INPUT;
+      for (uint32_t in : {n.in1, n.in2, n.in3, n.in5}) {
+        if (in != UNUSED_INPUT) {
+          control.push_back(in);
+        }
+      }
+      data.push_back(scan ? n.in4 : n.in0);
+    }
+  }
+  std::vector<uint8_t> seen(cg.nodes.size(), 0);
+  cg.control_nodes = fanin_nodes(cg, control, seen);
+  cg.shift_nodes = fanin_nodes(cg, data, seen);
 }
 
 // A cell missing from the cell map (unsupported_cells = blackbox) has unknown
@@ -741,7 +803,40 @@ CompiledSimGraph GraphCompiler::compile(const NormalizedGraph& ng) {
     return sn.type == GateType::DFF || sn.type == GateType::ICG_POS ||
            sn.type == GateType::ICG_NEG;
   });
+  cg.ordered = drivers_first(cg);
+  if (cg.ordered && cg.stateless) {
+    cg.gate_depth = gate_depths(cg);
+  } else if (cg.ordered) {
+    find_shift_parts(cg);
+  }
   return cg;
+}
+
+std::vector<uint32_t> fanin_nodes(const CompiledSimGraph& cg,
+                                  const std::vector<uint32_t>& nets,
+                                  std::vector<uint8_t>& seen) {
+  std::vector<uint32_t> found;
+  std::vector<uint32_t> work = nets;
+  while (!work.empty()) {
+    const int driver = cg.driver_index[work.back()];
+    work.pop_back();
+    if (driver < 0 || seen[static_cast<size_t>(driver)]) {
+      continue;
+    }
+    const SimNode& n = cg.nodes[static_cast<size_t>(driver)];
+    if (n.type == GateType::DFF || n.type == GateType::INPUT) {
+      continue;
+    }
+    seen[static_cast<size_t>(driver)] = 1;
+    found.push_back(static_cast<uint32_t>(driver));
+    for (uint32_t in : {n.in0, n.in1, n.in2, n.in3, n.in4, n.in5}) {
+      if (in != UNUSED_INPUT) {
+        work.push_back(in);
+      }
+    }
+  }
+  std::sort(found.begin(), found.end());
+  return found;
 }
 
 std::string canonical_site_key(const CompiledSimGraph& cg, uint32_t cidx) {

@@ -1,16 +1,14 @@
 #include "atpg/progressive_atpg.hpp"
 
-#include <algorithm>
-#include <exception>
 #include <random>
 #include <stdexcept>
-#include <thread>
+#include <string_view>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 
 #include "atpg/fault_solver.hpp"
 #include "atpg/sat_atpg.hpp"
-#include "common/threads.hpp"
 #include "common/types.hpp"
 #include "db/sqlite_store.hpp"
 #include "fault/collapser/fault_collapser.hpp"
@@ -20,14 +18,12 @@
 #include "ir/normalized_graph/cell_map.hpp"
 #include "ir/normalized_graph/normalized_graph.hpp"
 #include "ir/parsed_graph/parsed_graph.hpp"
-#include "sim/engine/bit_parallel_sim.hpp"
+#include "sim/engine/pattern_grade.hpp"
 #include "sim/golden_ref/golden_ref_sim.hpp"
 #include "sim/state/test_vector.hpp"
 
 namespace faultflow::atpg {
 namespace {
-
-constexpr size_t kFaultLanesPerWord = kBatchSize;
 
 SimulationInstrumentation g_simulation_instrumentation;
 
@@ -170,12 +166,12 @@ std::vector<SeededInput> seeded_pis(const std::vector<AtpgPiInfo>& pis,
   return out;
 }
 
-struct ActiveFaultRecord {
-  int64_t fault_id = 0;
-  CompactFault fault;
+struct ActiveFaults {
+  std::vector<int64_t> ids;
+  std::vector<CompactFault> faults;  // by the same index
 };
 
-std::vector<ActiveFaultRecord> load_active_fault_records(
+ActiveFaults load_active_faults(
     const std::string& db_path, const std::vector<int64_t>& fault_ids,
     bool skip_protocol_unresolved) {
   // One batched query instead of a fresh connection per fault. Drive the loop
@@ -183,8 +179,7 @@ std::vector<ActiveFaultRecord> load_active_fault_records(
   // ordering, and throw on a missing id exactly as db::load_fault did.
   const std::map<int64_t, db::FaultRecord> records =
       db::load_faults(db_path, fault_ids);
-  std::vector<ActiveFaultRecord> active;
-  active.reserve(fault_ids.size());
+  ActiveFaults active;
   for (int64_t fault_id : fault_ids) {
     const auto it = records.find(fault_id);
     if (it == records.end()) {
@@ -196,131 +191,66 @@ std::vector<ActiveFaultRecord> load_active_fault_records(
         (skip_protocol_unresolved && rec.protocol_unresolved)) {
       continue;
     }
-    active.push_back({fault_id, fault_from_record(rec)});
+    active.ids.push_back(fault_id);
+    active.faults.push_back(fault_from_record(rec));
   }
   return active;
 }
 
-FaultBatch make_batch(const std::vector<ActiveFaultRecord>& active, size_t begin,
-                      size_t end) {
-  FaultBatch batch;
-  batch.size = static_cast<int>(end - begin);
-  for (size_t i = begin; i < end; ++i) {
-    CompactFault lane = active[i].fault;
-    lane.bit = static_cast<uint8_t>((i - begin) + 1);
-    lane.sa_mask = 1ULL << lane.bit;
-    batch.faults[i - begin] = lane;
-    batch.mask |= lane.sa_mask;
+ActiveFaults active_from_preloaded(
+    const std::vector<std::tuple<int64_t, uint32_t, uint8_t>>& preloaded) {
+  ActiveFaults active;
+  active.ids.reserve(preloaded.size());
+  active.faults.reserve(preloaded.size());
+  for (const auto& [fault_id, net_index, type] : preloaded) {
+    CompactFault fault;
+    fault.net_index = net_index;
+    fault.type = static_cast<FaultType>(type);
+    active.ids.push_back(fault_id);
+    active.faults.push_back(fault);
   }
-  return batch;
+  return active;
 }
 
-// ---- Parallel fault grading -------------------------------------------------
-// Grading the active fault list against one vector is embarrassingly parallel:
-// the CompiledSimGraph is immutable and shared read-only, BitParallelSim is
-// stateless (every simulate_batch allocates its own stack-local SimState), and a
-// fault's detected/not-detected verdict is a pure function of (graph, vector,
-// batch). So we slice the active list on 63-fault batch boundaries, grade each
-// slice (optionally on its own thread), and merge per-slice results back in
-// slice order. DB writes and the instrumentation-counter merge stay on the
-// CALLING thread AFTER join, so the result is bit-identical to serial for any
-// thread count and there is never more than one SQLite writer (never-happen #18).
-
-struct GradeRangeResult {
-  std::vector<size_t> detected_indices;         // indices into `active`, ascending
-  std::vector<ActiveFaultRecord> still_active;  // carry-forward, ascending
-  int64_t batch_fault_calls = 0;                // thread-local instrumentation tally
-};
-
-// Grade active[range_begin, range_end) — a whole number of 63-fault batches (the
-// final partial batch lands in the last non-empty slice) — by calling
-// grade(batch) for each batch. Pure compute: no DB, no globals, no Python.
-template <typename GradeFn>
-GradeRangeResult grade_batch_range(const std::vector<ActiveFaultRecord>& active,
-                                   size_t range_begin, size_t range_end,
-                                   const GradeFn& grade) {
-  GradeRangeResult r;
-  r.detected_indices.reserve(range_end - range_begin);
-  r.still_active.reserve(range_end - range_begin);
-  for (size_t begin = range_begin; begin < range_end;
-       begin += kFaultLanesPerWord) {
-    const size_t end = std::min(begin + kFaultLanesPerWord, range_end);
-    const FaultBatch batch = make_batch(active, begin, end);
-    ++r.batch_fault_calls;
-    const uint64_t detected_mask = grade(batch);
-    for (size_t i = begin; i < end; ++i) {
-      const CompactFault& lane = batch.faults[i - begin];
-      if ((detected_mask & lane.sa_mask) != 0) {
-        r.detected_indices.push_back(i);
-      } else {
-        r.still_active.push_back(active[i]);
-      }
+// The ids of the faults one vector (or launch/capture pair) detects, in `active`'s order.
+std::vector<int64_t> detected_ids(const CompiledSimGraph& cg, const ActiveFaults& active,
+                                  const std::vector<TestVector>& capture,
+                                  const std::vector<TestVector>& launch, int sim_threads) {
+  const std::vector<uint32_t> first =
+      first_detections(cg, active.faults, capture, launch, sim_threads);
+  std::vector<int64_t> detected;
+  for (size_t i = 0; i < first.size(); ++i) {
+    if (first[i] != kNotDetected) {
+      detected.push_back(active.ids[i]);
     }
   }
-  return r;
+  return detected;
 }
 
-// Partition `active` into up to `sim_threads` slices on 63-fault batch
-// boundaries, grade each slice (spawning sim_threads-1 workers and running one
-// slice on the caller), and return per-slice results in slice order (== ascending
-// fault-index order, so the merge reproduces serial output exactly). `grade` MUST
-// be safe to call concurrently — BitParallelSim is stateless, so one shared
-// instance qualifies. A slice that throws is captured; after every thread is
-// joined the lowest-index failure is rethrown, so the surfaced exception is
-// deterministic regardless of scheduling.
-template <typename GradeFn>
-std::vector<GradeRangeResult> grade_active_parallel(
-    const std::vector<ActiveFaultRecord>& active, int sim_threads,
-    const GradeFn& grade) {
-  const size_t n = active.size();
-  const size_t num_batches = (n + kFaultLanesPerWord - 1) / kFaultLanesPerWord;
-  const size_t threads =
-      num_batches == 0
-          ? 1
-          : std::min(static_cast<size_t>(effective_sim_threads(sim_threads)),
-                     num_batches);
-
-  std::vector<GradeRangeResult> results(threads);
-  if (threads <= 1) {
-    results[0] = grade_batch_range(active, 0, n, grade);
-    return results;
-  }
-
-  const size_t base = num_batches / threads;
-  const size_t rem = num_batches % threads;
-  const auto bounds = [&](size_t t) {
-    const size_t lo_batch = t * base + std::min(t, rem);
-    const size_t hi_batch = lo_batch + base + (t < rem ? 1 : 0);
-    return std::pair<size_t, size_t>{
-        lo_batch * kFaultLanesPerWord,
-        std::min(hi_batch * kFaultLanesPerWord, n)};
-  };
-
-  std::vector<std::thread> pool;
-  pool.reserve(threads - 1);
-  std::vector<std::exception_ptr> errors(threads);
-  const auto run_slice = [&](size_t t) {
-    try {
-      const std::pair<size_t, size_t> range = bounds(t);
-      results[t] = grade_batch_range(active, range.first, range.second, grade);
-    } catch (...) {
-      errors[t] = std::current_exception();
-    }
-  };
-
-  for (size_t t = 1; t < threads; ++t) {
-    pool.emplace_back(run_slice, t);
-  }
-  run_slice(0);
-  for (std::thread& th : pool) {
-    th.join();
-  }
-  for (size_t t = 0; t < threads; ++t) {
-    if (errors[t]) {
-      std::rethrow_exception(errors[t]);
+// Grades the vectors in order, each fault dropped at its first detection, and records
+// the detections: one transaction per vector, on this thread.
+std::vector<ProgressiveDetection> grade_and_record(
+    const std::string& db_path, int64_t campaign_id, int64_t run_id,
+    int64_t vector_start_index, const CompiledSimGraph& cg, const ActiveFaults& active,
+    const std::vector<TestVector>& capture, const std::vector<TestVector>& launch,
+    int sim_threads) {
+  const std::vector<uint32_t> first =
+      first_detections(cg, active.faults, capture, launch, sim_threads);
+  std::vector<std::vector<int64_t>> by_vector(capture.size());
+  for (size_t i = 0; i < first.size(); ++i) {
+    if (first[i] != kNotDetected) {
+      by_vector[first[i]].push_back(active.ids[i]);
     }
   }
-  return results;
+  std::vector<ProgressiveDetection> detections;
+  for (size_t v = 0; v < by_vector.size(); ++v) {
+    const int64_t vector_index = vector_start_index + static_cast<int64_t>(v);
+    for (int64_t id : by_vector[v]) {
+      detections.push_back({id, vector_index});
+    }
+    db::mark_faults_detected(db_path, campaign_id, run_id, vector_index, by_vector[v]);
+  }
+  return detections;
 }
 
 TestVector vector_from_map(const ParsedGraph& parsed,
@@ -341,12 +271,12 @@ TestVector vector_from_map(const ParsedGraph& parsed,
   // EXTEST assembly with every core blackboxed) can have zero real ports, so
   // relying on `input_order` alone would silently drop every meaningful
   // assignment as a don't-care. Apply any such keys directly.
+  const std::unordered_set<std::string_view> applied(input_order.begin(),
+                                                     input_order.end());
   for (const auto& [name, value] : values) {
-    if (std::find(input_order.begin(), input_order.end(), name) !=
-        input_order.end()) {
-      continue;  // already applied above
+    if (applied.count(name) == 0) {
+      vec.inputs[parsed.net_id_by_name(name)] = value;
     }
-    vec.inputs[parsed.net_id_by_name(name)] = value;
   }
   return vec;
 }
@@ -541,43 +471,9 @@ std::vector<ProgressiveDetection> simulate_incremental(
     vectors.push_back(vector_from_map(ctx.parsed, raw, input_order));
   }
 
-  BitParallelSim sim;  // stateless; shared by every slice/thread for a vector
-  std::vector<ProgressiveDetection> detections;
-  std::vector<ActiveFaultRecord> active =
-      load_active_fault_records(db_path, fault_ids, false);
-  for (size_t vi = 0; vi < vectors.size() && !active.empty(); ++vi) {
-    const TestVector& vec = vectors[vi];
-    const auto grade = [&](const FaultBatch& batch) -> uint64_t {
-      return sim.simulate_batch(ctx.cg, vec, batch);
-    };
-    const std::vector<GradeRangeResult> slices =
-        grade_active_parallel(active, sim_threads, grade);
-
-    // Merge on the calling thread in slice order (== ascending fault index):
-    // this reproduces the serial detections/still_active order exactly, keeps
-    // the single SQLite writer, and folds the per-thread instrumentation tally.
-    std::vector<ActiveFaultRecord> still_active;
-    still_active.reserve(active.size());
-    const int64_t vector_index = vector_start_index + static_cast<int64_t>(vi);
-    // Collect all faults this vector detects, then write them in ONE DB
-    // transaction (slice order == ascending fault index, so the detections
-    // order is identical to the per-fault path).
-    std::vector<int64_t> detected_this_vector;
-    for (const GradeRangeResult& sr : slices) {
-      for (const size_t idx : sr.detected_indices) {
-        detected_this_vector.push_back(active[idx].fault_id);
-        detections.push_back({active[idx].fault_id, vector_index});
-      }
-      for (const ActiveFaultRecord& rec : sr.still_active) {
-        still_active.push_back(rec);
-      }
-      g_simulation_instrumentation.batch_fault_calls += sr.batch_fault_calls;
-    }
-    db::mark_faults_detected(db_path, campaign_id, run_id, vector_index,
-                             detected_this_vector);
-    active = std::move(still_active);
-  }
-  return detections;
+  return grade_and_record(db_path, campaign_id, run_id, vector_start_index, ctx.cg,
+                          load_active_faults(db_path, fault_ids, false), vectors, {},
+                          sim_threads);
 }
 
 std::vector<int64_t> simulate_tentative_detections(
@@ -592,24 +488,8 @@ std::vector<int64_t> simulate_tentative_detections(
   }
   const CachedGraph& ctx =
       load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
-  const TestVector tv = vector_from_map(ctx.parsed, vector, input_order);
-  BitParallelSim sim;
-  std::vector<int64_t> detected;
-  const std::vector<ActiveFaultRecord> active =
-      load_active_fault_records(db_path, fault_ids, true);
-  for (size_t begin = 0; begin < active.size(); begin += kFaultLanesPerWord) {
-    const size_t end = std::min(begin + kFaultLanesPerWord, active.size());
-    const FaultBatch batch = make_batch(active, begin, end);
-    ++g_simulation_instrumentation.batch_fault_calls;
-    const uint64_t detected_mask = sim.simulate_batch(ctx.cg, tv, batch);
-    for (size_t i = begin; i < end; ++i) {
-      const CompactFault& lane = batch.faults[i - begin];
-      if ((detected_mask & lane.sa_mask) != 0) {
-        detected.push_back(active[i].fault_id);
-      }
-    }
-  }
-  return detected;
+  return detected_ids(ctx.cg, load_active_faults(db_path, fault_ids, true),
+                      {vector_from_map(ctx.parsed, vector, input_order)}, {}, 1);
 }
 
 // ---- Transition model (combinational broadside two-pattern) ----------------
@@ -878,46 +758,15 @@ std::vector<ProgressiveDetection> simulate_transition_incremental(
   }
   const CachedGraph& ctx =
       load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
-  std::vector<std::pair<TestVector, TestVector>> pairs;
-  pairs.reserve(new_pairs.size());
+  std::vector<TestVector> launches;
+  std::vector<TestVector> captures;
   for (const auto& [launch, capture] : new_pairs) {
-    pairs.emplace_back(vector_from_map(ctx.parsed, launch, input_order),
-                       vector_from_map(ctx.parsed, capture, input_order));
+    launches.push_back(vector_from_map(ctx.parsed, launch, input_order));
+    captures.push_back(vector_from_map(ctx.parsed, capture, input_order));
   }
-
-  BitParallelSim sim;  // stateless; shared by every slice/thread for a pair
-  std::vector<ProgressiveDetection> detections;
-  std::vector<ActiveFaultRecord> active =
-      load_active_fault_records(db_path, fault_ids, false);
-  for (size_t vi = 0; vi < pairs.size() && !active.empty(); ++vi) {
-    const TestVector& launch = pairs[vi].first;
-    const TestVector& capture = pairs[vi].second;
-    const auto grade = [&](const FaultBatch& batch) -> uint64_t {
-      return sim.simulate_transition_batch(ctx.cg, launch, capture, batch);
-    };
-    const std::vector<GradeRangeResult> slices =
-        grade_active_parallel(active, sim_threads, grade);
-
-    std::vector<ActiveFaultRecord> still_active;
-    still_active.reserve(active.size());
-    const int64_t vector_index = vector_start_index + static_cast<int64_t>(vi);
-    // One DB transaction per vector (see the stuck-at path above).
-    std::vector<int64_t> detected_this_vector;
-    for (const GradeRangeResult& sr : slices) {
-      for (const size_t idx : sr.detected_indices) {
-        detected_this_vector.push_back(active[idx].fault_id);
-        detections.push_back({active[idx].fault_id, vector_index});
-      }
-      for (const ActiveFaultRecord& rec : sr.still_active) {
-        still_active.push_back(rec);
-      }
-      g_simulation_instrumentation.batch_fault_calls += sr.batch_fault_calls;
-    }
-    db::mark_faults_detected(db_path, campaign_id, run_id, vector_index,
-                             detected_this_vector);
-    active = std::move(still_active);
-  }
-  return detections;
+  return grade_and_record(db_path, campaign_id, run_id, vector_start_index, ctx.cg,
+                          load_active_faults(db_path, fault_ids, false), captures,
+                          launches, sim_threads);
 }
 
 std::vector<int64_t> simulate_transition_tentative_detections(
@@ -933,26 +782,9 @@ std::vector<int64_t> simulate_transition_tentative_detections(
   }
   const CachedGraph& ctx =
       load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
-  const TestVector v1 = vector_from_map(ctx.parsed, launch, input_order);
-  const TestVector v2 = vector_from_map(ctx.parsed, capture, input_order);
-  BitParallelSim sim;
-  std::vector<int64_t> detected;
-  const std::vector<ActiveFaultRecord> active =
-      load_active_fault_records(db_path, fault_ids, true);
-  for (size_t begin = 0; begin < active.size(); begin += kFaultLanesPerWord) {
-    const size_t end = std::min(begin + kFaultLanesPerWord, active.size());
-    const FaultBatch batch = make_batch(active, begin, end);
-    ++g_simulation_instrumentation.batch_fault_calls;
-    const uint64_t detected_mask =
-        sim.simulate_transition_batch(ctx.cg, v1, v2, batch);
-    for (size_t i = begin; i < end; ++i) {
-      const CompactFault& lane = batch.faults[i - begin];
-      if ((detected_mask & lane.sa_mask) != 0) {
-        detected.push_back(active[i].fault_id);
-      }
-    }
-  }
-  return detected;
+  return detected_ids(ctx.cg, load_active_faults(db_path, fault_ids, true),
+                      {vector_from_map(ctx.parsed, capture, input_order)},
+                      {vector_from_map(ctx.parsed, launch, input_order)}, 1);
 }
 
 std::vector<int64_t> simulate_tentative_from_preloaded(
@@ -967,33 +799,8 @@ std::vector<int64_t> simulate_tentative_from_preloaded(
   }
   const CachedGraph& ctx =
       load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
-  const TestVector tv = vector_from_map(ctx.parsed, vector, input_order);
-  BitParallelSim sim;  // stateless; shared by every slice/thread
-
-  std::vector<ActiveFaultRecord> active;
-  active.reserve(preloaded.size());
-  for (const auto& [fault_id, net_index, type] : preloaded) {
-    CompactFault cf;
-    cf.net_index = net_index;
-    cf.type = static_cast<FaultType>(type);
-    active.push_back({fault_id, cf});
-  }
-
-  const auto grade = [&](const FaultBatch& batch) -> uint64_t {
-    return sim.simulate_batch(ctx.cg, tv, batch);
-  };
-  const std::vector<GradeRangeResult> slices =
-      grade_active_parallel(active, sim_threads, grade);
-
-  // Detected ids in ascending fault-index (slice) order — identical to serial.
-  std::vector<int64_t> detected;
-  for (const GradeRangeResult& sr : slices) {
-    for (const size_t idx : sr.detected_indices) {
-      detected.push_back(active[idx].fault_id);
-    }
-    g_simulation_instrumentation.batch_fault_calls += sr.batch_fault_calls;
-  }
-  return detected;
+  return detected_ids(ctx.cg, active_from_preloaded(preloaded),
+                      {vector_from_map(ctx.parsed, vector, input_order)}, {}, sim_threads);
 }
 
 std::vector<int64_t> simulate_transition_tentative_from_preloaded(
@@ -1009,33 +816,9 @@ std::vector<int64_t> simulate_transition_tentative_from_preloaded(
   }
   const CachedGraph& ctx =
       load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
-  const TestVector v1 = vector_from_map(ctx.parsed, launch, input_order);
-  const TestVector v2 = vector_from_map(ctx.parsed, capture, input_order);
-  BitParallelSim sim;  // stateless; shared by every slice/thread
-
-  std::vector<ActiveFaultRecord> active;
-  active.reserve(preloaded.size());
-  for (const auto& [fault_id, net_index, type] : preloaded) {
-    CompactFault cf;
-    cf.net_index = net_index;
-    cf.type = static_cast<FaultType>(type);
-    active.push_back({fault_id, cf});
-  }
-
-  const auto grade = [&](const FaultBatch& batch) -> uint64_t {
-    return sim.simulate_transition_batch(ctx.cg, v1, v2, batch);
-  };
-  const std::vector<GradeRangeResult> slices =
-      grade_active_parallel(active, sim_threads, grade);
-
-  std::vector<int64_t> detected;
-  for (const GradeRangeResult& sr : slices) {
-    for (const size_t idx : sr.detected_indices) {
-      detected.push_back(active[idx].fault_id);
-    }
-    g_simulation_instrumentation.batch_fault_calls += sr.batch_fault_calls;
-  }
-  return detected;
+  return detected_ids(ctx.cg, active_from_preloaded(preloaded),
+                      {vector_from_map(ctx.parsed, capture, input_order)},
+                      {vector_from_map(ctx.parsed, launch, input_order)}, sim_threads);
 }
 
 }  // namespace faultflow::atpg

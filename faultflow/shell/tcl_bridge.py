@@ -4,6 +4,7 @@ import tkinter
 from pathlib import Path
 from typing import Any, Callable
 
+from faultflow.command_args import option_values, parse_tcl
 from faultflow.shell.errors import ShellError
 from faultflow.shell.help_text import (
     COMMAND_HELP,
@@ -56,6 +57,17 @@ class TclBridge:
             "set_testmode": self._set_testmode,
             "report_testmode": self._report_testmode,
             "check_cells": self._check_cells,
+            "scan_compress": self._scan_compress,
+            "scan_compact": self._scan_compact,
+            "shell_coverage": self._shell_coverage,
+            "rule_check": self._rule_check,
+            "cell_map": self._cell_map,
+            "insert_tap": self._insert_tap,
+            "project": self._project,
+            "project_create": self._project_editor("project-create"),
+            "project_add_block": self._project_editor("project-add-block"),
+            "project_channels": self._project_editor("project-channels"),
+            "project_test_access": self._project_editor("project-test-access"),
             "help": self._help,
             "quit": self._quit,
             "exit": self._quit,
@@ -880,6 +892,69 @@ proc {name} {{args}} {{
                     "INVALID_OPTION",
                 )
         return self.session.check_cells(allow=allow)
+
+    def _scan_compress(self, args: list[str]) -> Any:
+        options = option_values("scan-compress", parse_tcl("scan-compress", args))
+        return self.session.scan_compress(options)
+
+    def _scan_compact(self, args: list[str]) -> Any:
+        options = option_values("scan-compact", parse_tcl("scan-compact", args))
+        return self.session.scan_compact(options)
+
+    def _shell_coverage(self, args: list[str]) -> Any:
+        flags = parse_tcl("shell-coverage", args)
+        return self.session.shell_coverage(flags.patterns, flags.output)
+
+    def _rule_check(self, args: list[str]) -> Any:
+        flags = parse_tcl("rule-check", args)
+        return self.session.rule_check(strict=flags.strict, advisory=flags.advisory)
+
+    def _cell_map(self, args: list[str]) -> Any:
+        from faultflow.pdk.command import cell_map_command
+
+        flags = parse_tcl("cell-map", args)
+        return cell_map_command(flags.liberty, flags.out, report=flags.report)
+
+    def _insert_tap(self, args: list[str]) -> Any:
+        from faultflow.mbist.tap import insert_tap
+
+        return insert_tap(parse_tcl("insert-tap", args))
+
+    def _project(self, args: list[str]) -> Any:
+        action = args[0] if args and not args[0].startswith("-") else "run"
+        flags = parse_tcl("project", args[1:] if args[:1] == [action] else args)
+        service = self.session.service
+        if action == "run":
+            return service.run_project(
+                flags.project,
+                max_rounds=flags.max,
+                target_coverage=flags.target,
+                clean=flags.clean,
+                export_patterns=flags.export_patterns,
+            )
+        if action == "retarget" and flags.block and flags.out:
+            return service.retarget_project(flags.project, flags.block, flags.out)
+        if action == "write_patterns" and flags.patterns and flags.out:
+            return service.write_project_patterns(
+                flags.project,
+                flags.patterns,
+                flags.out,
+                overlap=not flags.no_overlap,
+            )
+        raise ShellError(
+            "usage: project ?run? | project retarget -block NAME -out PATH | "
+            "project write_patterns -patterns PATH -out PATH, each with -project PATH",
+            "CONFIG",
+            "INVALID_OPTION",
+        )
+
+    def _project_editor(self, command: str) -> Callable[[list[str]], Any]:
+        def edit(args: list[str]) -> str:
+            from faultflow.project.edit import edit_project
+
+            return edit_project(command, parse_tcl(command, args))
+
+        return edit
 
     def _help(self, args: list[str]) -> Any:
         if len(args) > 1:

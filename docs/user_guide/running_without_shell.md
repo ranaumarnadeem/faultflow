@@ -19,12 +19,14 @@ faultflow <command> [options]
 ## Common options
 
 These apply to `init`, `sim`, `intest`, `extest`, `status`, `scan`, `scan-status`,
-`scan-check`, `scan-techmap`, and `rule_check`:
+`scan-check`, `scan-techmap`, `rule_check` and the other commands that work on one
+design:
 
 | Option | Required | Default | Meaning |
 |---|---|---|---|
 | `--top NAME` | yes | — | Top module name |
 | `-c`, `--config PATH` | no | `config.ofs` | Path to the `.ofs` config file |
+| `--set SECTION.KEY=VALUE` | no | — | Override any option of the `.ofs` for this run, e.g. `--set atpg.workers=4` (repeatable). The file doesn't change |
 
 `project`, `add-clock`, `shell`, and `run` each take a different shape
 of options — see their own sections below.
@@ -58,6 +60,7 @@ command.
 | `--serial-ref` | Run isolated serial reference diagnostics; does not update production coverage. Cannot be combined with `--ext` |
 | `-t PCT` | Target coverage percent at which to stop ATPG (default: `[report] threshold`); must be in `(0, 100]` |
 | `--model {stuck-at,transition}` | Override `[fault_model] model` for this run. `transition` with `collapsing = true` is rejected |
+| `--launch {loc,los}` | Override `[fault_model] launch` for this run: a scan transition test launches on capture or on shift |
 | `--export-patterns PATH` | Export scan ATPG patterns as JSON to `PATH` (requires `--scan`); input for `write-patterns --patterns` |
 
 The `--ext` sidecar (`.bench`) is a BENCH-format netlist of the same circuit; faultflow
@@ -67,7 +70,7 @@ onto.
 ## `wrap`
 
 ```bash
-python3 ff.py wrap --top <top> -c config.ofs [--dry-run]
+python3 ff.py wrap --top <top> -c config.ofs [options]
 ```
 
 Put an IEEE 1500 wrapper on the design's ports, as `[wrap]` says. Every data input
@@ -93,6 +96,7 @@ table of port bits (wrapped or not, and why) as `wrap.rpt`.
 | Option | Meaning |
 |---|---|
 | `--dry-run` | Only print which port bits get a boundary cell, and why |
+| `--clock`, `--exclude`, `--intest`, `--extest`, `--control`, `--extest-instruction` | [`[wrap]`](configuration.md)'s `clock`, `exclude`, `intest_pin`, `extest_pin`, `control` and `extest_instruction`. What you give is kept in the `.ofs`, with `enabled = true` |
 
 To scan a wrapped design, set `[wrap] enabled = true`: `ff.py scan` then wraps the
 netlist first and scans the result. The wrapper's flops go on chains of their own after
@@ -659,7 +663,7 @@ python3 ff.py rule_check --top <top> -c config.ofs [--strict | --advisory]
 ```
 
 Run DFT structural rules (a design rule check) on the synthesized netlist. Writes
-`output/<top>/rule_check.rpt`. Has no Tcl shell equivalent.
+`output/<top>/rule_check.rpt`.
 
 | Option | Meaning |
 |---|---|
@@ -688,6 +692,110 @@ config file so subsequent `init` / `sim` / etc. runs pick it up.
 A design with more than one scan clock must declare each of them before `ff.py scan`
 (see [`[clocks]`](configuration.md)); `ff.py scan` records the off levels, so declare
 them first or re-run `scan` after.
+
+## `add-blackbox`
+
+```bash
+python3 ff.py add-blackbox <instance> [-c config.ofs]
+```
+
+Add an instance to the `.ofs`'s `[blackbox] instances`.
+
+## `set-option` and `unset-option`
+
+```bash
+python3 ff.py set-option scan.chains 8 [-c config.ofs]
+python3 ff.py unset-option scan.chains [-c config.ofs]
+```
+
+Set an option of the `.ofs`, or take it out so its default applies. Any `section.key` of
+[Configuration](configuration.md) works. Only that line changes, and a value the file
+couldn't be loaded with is refused. For one run, use `--set`.
+
+## `scan-compress` and `scan-compact`
+
+```bash
+python3 ff.py scan-compress --top <top> -c config.ofs [--channels N] [options]
+python3 ff.py scan-compact --top <top> -c config.ofs [--channels N] [options]
+```
+
+Put a decompressor in front of the scan chains, and a compactor behind them, after
+`scan` and `scan-check`. The flags are the keys of
+[`[compression]` and `[compaction]`](configuration.md). What you give is kept in the
+`.ofs`, with `enabled = true`, once the insertion has worked: `sim --scan` then tests the
+same chip. [Placing test logic](hierarchy.md) says at which level to run them.
+
+| Option | `scan-compress` | `scan-compact` |
+|---|---|---|
+| `--channels N` | Input pins, 1 to 64 | Output pins |
+| `--channel-port NAME` | The input bus (`tdi`) | The output bus (`tdo`) |
+| `--ring-width N`, `--warmup N` | The ring generator's stages; the extra shifts of a load | — |
+| `--bypass on\|off` | A pin that loads the chains from plain ports | Each chain's end on a plain output |
+| `--bypass-port NAME` | That pin's name (`comp_bypass`) | — |
+
+## `insert-tap`
+
+```bash
+python3 ff.py insert-tap --top <top> --source chip.v [--source ...] \
+    --reset rst_n --tck-max-mhz 20 [--control PORT=VALUE ...] \
+    [--boundary-scan] [--boundary-clock CLK ...] [-c chip.ofs]
+```
+
+Put a JTAG TAP into a chip's RTL, with static controls behind it, a boundary-scan
+register, or both. It is [`mbist-insert`](mbist.md) without an insertion file: the file
+the flags stand for is written to `<out>/<top>_tap.json`, to edit and run again.
+
+| Option | Meaning |
+|---|---|
+| `--source`, `--lib`, `--include-dir`, `--define` | The chip's Verilog, macro models, include directories and defines (each repeatable) |
+| `--reset PORT`, `--reset-active low\|high` | The chip reset (active low by default) |
+| `--tck-max-mhz N` | The fastest TCK the chip takes, for the BSDL |
+| `--control PORT=VALUE` | An input that becomes an IJTAG register, and what the test setup writes to it (repeatable) |
+| `--boundary-scan` | An IEEE 1149.1 register on the pins |
+| `--boundary-clock PORT`, `--boundary-exclude PORT` | Pins that are only observed, and pins without a cell (repeatable) |
+| `--idcode`, `--bsdl-entity` | The TAP's IDCODE and the BSDL's entity name |
+| `--out DIR` | Where to write (default `tap_<top>`) |
+| `-c`, `--config` | The chip's `.ofs`: the result is synthesized, and an `.ofs` written for it |
+
+## `project-create`, `project-add-block`, `project-channels`, `project-test-access`
+
+```bash
+python3 ff.py project-create -p soc.json --top soc_top --rtl glue.v [-c config.ofs] [--hold PORT=0|1 ...]
+python3 ff.py project-add-block -p soc.json --block NAME --instance INST [--top MODULE] [-c block.ofs]
+python3 ff.py project-channels -p soc.json --in N --out M
+python3 ff.py project-test-access -p soc.json --control PORT [--control ...] --reset PORT --tck-max-mhz N
+```
+
+Write the manifest [`project`](#project) runs, instead of by hand. `project-add-block`
+takes the files `ff.py scan` wrote for the block from the `.ofs` it was scanned with
+(the project's unless `-c` names one); a block of the same name is replaced.
+`project-channels` is `soc.dft` and `project-test-access` is `soc.test_access`; `--remove`
+takes either out again. An edit that would make the manifest invalid is refused.
+
+## `check-cells`, `synth`, `report`, `write-netlist`
+
+```bash
+python3 ff.py check-cells --top <top> -c config.ofs [--allow GLOB ...]
+python3 ff.py synth --top <top> -c config.ofs
+python3 ff.py report --top <top> -c config.ofs
+python3 ff.py write-netlist --top <top> -c config.ofs [--scan [--techmap [--verify]]] [-o PATH]
+```
+
+List the netlist's cells the cell map doesn't have (exit code 1 if there are any);
+synthesize now instead of when another command needs it; write the coverage report
+again; write the design or its scanned netlist as Verilog, on the library's scan cells
+with `--techmap`.
+
+## `add-tp` and `reject-tp`
+
+```bash
+python3 ff.py add-tp --top <top> -c config.ofs [--metric M] [--threshold N] [--max-points N]
+python3 ff.py reject-tp --top <top> -c config.ofs
+```
+
+[Test points](testpoints.md) by OpenTestability, after a `sim` campaign: insert them, run
+ATPG on the result and print the comparison. The netlist with the points is printed, to
+use with `set-option design.netlist`. `reject-tp` drops the last round.
 
 ## `cell-map`
 
@@ -775,30 +883,41 @@ command reference.
 
 ## Shell ↔ CLI mapping
 
-Both surfaces cover most of the same ground; a few operations exist only on one
-side.
+Every feature has a command on both sides. A Tcl command takes the same flags with a
+single dash and underscores: `--ring-width 16` is `-ring_width 16`.
 
 | Operation | Tcl shell | Batch CLI |
 |---|---|---|
-| Load / synthesize | `read_netlist`, `synth` | implicit from `[design]` |
-| IEEE 1500 wrapper | `wrap` | `wrap` (`[wrap]`) |
+| Load the design, choose its library | `read_netlist`, `load_json`, `use_lib_cells` | `[design]` |
+| Set up the output directory | done when needed | `init` |
+| Synthesize | `synth` | `synth`, or implicit |
+| Set an option | `set_option`, `unset_option` | `set-option`, `unset-option` (edit the `.ofs`), `--set` (one run) |
+| Declare a clock | `add_clock` | `add-clock` |
+| Declare a blackbox | `add_blackbox` | `add-blackbox` |
+| Check the cells against the cell map | `check_cells` | `check-cells` |
+| Write a library's cell map | `cell_map` | `cell-map` |
+| DFT rule check | `rule_check` | `rule_check` |
+| IEEE 1500 wrapper | `wrap` | `wrap` |
 | Combinational ATPG | `run_atpg` | `sim` |
 | Insert scan | `add_scan` | `scan` |
 | Check scan | `check_scan` | `scan-check` |
-| Scan ATPG | `add_scan` + `check_scan` + `run_atpg -scan` | `sim --scan` |
-| Scan status | `status -scan` | `scan-status` / `status --scan` |
-| Regenerate techmap | `write_netlist -scan -techmap` | `scan-techmap` |
-| JTAG network-integrity grade | `run_jtag` | `jtag` |
-| WSP integrity grade | `run_wsp` | `wsp` |
-| Status | `status` | `status` |
-| INTEST | `set_testmode intest` + scan flow + `run_atpg -scan` | `intest` |
-| EXTEST | `set_testmode extest` + scan flow + `run_atpg -scan` | `extest` |
-| Hierarchical SoC (`faultflow_project_v2`) | *(shell has no equivalent)* | `project` |
-| Retarget a block's INTEST patterns onto its SoC | *(shell has no equivalent)* | `project retarget -p ... --block ... --out ...` |
-| Write patterns as STIL | `write_patterns -patterns ... -o ...` | `write-patterns --patterns ... -o ...` |
-| Write one fault's ATPG CNF | `write_cnf -site ... -type ... -o ...` | `write-cnf --site ... --type ... -o ...` |
-| Declare a clock | `add_clock` (live session) | `add-clock` (edits `config.ofs`) |
-| DFT rule check | *(shell has no equivalent)* | `rule_check` |
-| OpenTestability oracle | *(shell has no equivalent)* | `run` |
-| Test-point insertion | `add_tp` / `reject_tp` | *(CLI has no equivalent)* |
-| Regenerate report | `report` | written automatically by `sim` |
+| Scan ATPG | `run_atpg -scan` | `sim --scan` |
+| Scan status | `status -scan` | `scan-status`, `status --scan` |
+| Scan compression | `scan_compress` | `scan-compress` |
+| Response compaction | `scan_compact` | `scan-compact` |
+| Grade the compression logic itself | `shell_coverage` | `shell-coverage` |
+| INTEST | `set_testmode intest`, `run_atpg -scan` | `intest` |
+| EXTEST | `set_testmode extest`, `run_atpg -scan` | `extest` |
+| TAP, IJTAG controls, boundary scan | `insert_tap` | `insert-tap` |
+| Memory BIST | `list_memories`, `mbist_insert`, `autombist_generate` | `list-memories`, `mbist-insert`, `autombist-generate` |
+| Grade the JTAG network | `run_jtag` | `jtag` |
+| Grade the IEEE 1500 serial port | `run_wsp` | `wsp` |
+| Describe an SoC | `project_create`, `project_add_block`, `project_channels`, `project_test_access` | `project-create`, `project-add-block`, `project-channels`, `project-test-access` |
+| Test an SoC | `project` | `project` |
+| Retarget a block's patterns | `project retarget` | `project retarget` |
+| Test points | `add_tp`, `reject_tp` | `add-tp`, `reject-tp` |
+| Status, report | `status`, `report` | `status`, `report` |
+| Write the netlist | `write_netlist` | `write-netlist`, `scan-techmap` |
+| Write patterns as STIL | `write_patterns` | `write-patterns` |
+| Write one fault's CNF | `write_cnf` | `write-cnf` |
+| OpenTestability oracle | none: another tool calls it | `run` |

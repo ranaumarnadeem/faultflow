@@ -1,18 +1,30 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
 
+from faultflow.command_args import (
+    add_flags,
+    describe_options,
+    option_values,
+    pairs,
+)
 from faultflow.config import (
     ConfigError,
+    FaultflowConfig,
+    add_blackbox_to_config,
     add_clock_to_config,
     load_config,
+    option_key,
     parse_bool_value,
+    set_config_options,
 )
 from faultflow.runner import Runner
+from faultflow.runner.runner import _load_core
 from faultflow.service import FlowService
 from faultflow.shell.repl import run_shell
 
@@ -30,6 +42,15 @@ def _parser() -> argparse.ArgumentParser:
     def add_common(p: argparse.ArgumentParser) -> None:
         p.add_argument("--top", required=True, help="Top module name")
         p.add_argument("-c", "--config", default="config.ofs", help="Config file")
+        p.add_argument(
+            "--set",
+            dest="options",
+            action="append",
+            default=[],
+            metavar="SECTION.KEY=VALUE",
+            help="Override a config option for this run, e.g. atpg.workers=4 "
+            "(repeatable)",
+        )
 
     init = sub.add_parser("init", help="Initialize output directory and DB")
     add_common(init)
@@ -92,6 +113,12 @@ def _parser() -> argparse.ArgumentParser:
         "--model",
         choices=["stuck-at", "transition"],
         help="Override [fault_model] model for this sim run",
+    )
+    sim.add_argument(
+        "--launch",
+        choices=["loc", "los"],
+        help="Override [fault_model] launch for this sim run: a scan transition "
+        "test's launch, on capture or on shift",
     )
     sim.add_argument(
         "--export-patterns",
@@ -512,7 +539,8 @@ def _parser() -> argparse.ArgumentParser:
 
     wrap = sub.add_parser(
         "wrap",
-        help="Put an IEEE 1500 wrapper on the design's ports ([wrap])",
+        help="Put an IEEE 1500 wrapper on the design's ports; the flags given are "
+        "kept in [wrap]",
     )
     add_common(wrap)
     wrap.add_argument(
@@ -520,18 +548,23 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Only print which port bits get a boundary cell, and why",
     )
+    add_flags(wrap, "wrap")
 
     scan_compress = sub.add_parser(
         "scan-compress",
-        help="Insert scan test-pattern compression (ring generator + phase shifter)",
+        help="Insert scan test-pattern compression (ring generator + phase shifter); "
+        "the flags given are kept in [compression]",
     )
     add_common(scan_compress)
+    add_flags(scan_compress, "scan-compress")
 
     scan_compact = sub.add_parser(
         "scan-compact",
-        help="Insert scan test-response compaction (static XOR-tree space compactor)",
+        help="Insert scan test-response compaction (static XOR-tree space "
+        "compactor); the flags given are kept in [compaction]",
     )
     add_common(scan_compact)
+    add_flags(scan_compact, "scan-compact")
 
     shell_coverage = sub.add_parser(
         "shell-coverage",
@@ -634,6 +667,100 @@ def _parser() -> argparse.ArgumentParser:
         help="Clock's inactive level (0=active-high/posedge default, 1=negedge)",
     )
 
+    add_blackbox = sub.add_parser(
+        "add-blackbox",
+        help="Declare an instance a blackbox in a config.ofs [blackbox] section",
+    )
+    add_blackbox.add_argument("instance", help="Instance name")
+    add_blackbox.add_argument(
+        "-c", "--config", default="config.ofs", help="Config file to edit"
+    )
+
+    set_option = sub.add_parser(
+        "set-option", help="Set an option of a config.ofs, e.g. scan.chains 8"
+    )
+    set_option.add_argument("key", help="SECTION.KEY")
+    set_option.add_argument("value")
+    unset_option = sub.add_parser(
+        "unset-option", help="Take an option out of a config.ofs, back to its default"
+    )
+    unset_option.add_argument("key", help="SECTION.KEY")
+    for editor in (set_option, unset_option):
+        editor.add_argument(
+            "-c", "--config", default="config.ofs", help="Config file to edit"
+        )
+
+    synth = sub.add_parser(
+        "synth",
+        help="Synthesize the design onto its library (other commands do it "
+        "when they need to)",
+    )
+    add_common(synth)
+
+    check_cells = sub.add_parser(
+        "check-cells", help="List the netlist's cells the cell map doesn't have"
+    )
+    add_common(check_cells)
+    check_cells.add_argument(
+        "--allow",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="Cell types that may be missing (repeatable)",
+    )
+
+    report = sub.add_parser("report", help="Write the coverage report again")
+    add_common(report)
+
+    write_netlist = sub.add_parser(
+        "write-netlist", help="Write the design, or its scanned netlist, as Verilog"
+    )
+    add_common(write_netlist)
+    write_netlist.add_argument("--scan", action="store_true", help="The scanned one")
+    write_netlist.add_argument(
+        "--techmap",
+        action="store_true",
+        help="With --scan: on the library's scan cells",
+    )
+    write_netlist.add_argument(
+        "--verify",
+        action="store_true",
+        help="With --scan --techmap: check the written netlist against the campaign's "
+        "in Icarus Verilog",
+    )
+    write_netlist.add_argument("-o", "--output", type=Path, help="The file to write")
+
+    add_tp = sub.add_parser(
+        "add-tp",
+        help="Insert OpenTestability's test points, run ATPG on the result and "
+        "compare with the design's sim campaign",
+    )
+    add_common(add_tp)
+    add_tp.add_argument("--metric", help="The testability measure ([testpoint] metric)")
+    add_tp.add_argument("--threshold", type=int, help="[testpoint] threshold")
+    add_tp.add_argument("--max-points", type=int, help="[testpoint] max_points")
+    reject_tp = sub.add_parser("reject-tp", help="Drop the last add-tp")
+    add_common(reject_tp)
+
+    for name, what in (
+        (
+            "insert-tap",
+            "Put a JTAG TAP into a chip's RTL, with static controls behind it (IJTAG), "
+            "a boundary-scan register, or both; mbist-insert without an insertion file",
+        ),
+        ("project-create", "Start a hierarchical project: the SoC's glue"),
+        ("project-add-block", "Add a scanned block to a project"),
+        (
+            "project-channels",
+            "Share SoC pins between a project's compressed blocks (soc.dft)",
+        ),
+        (
+            "project-test-access",
+            "Put a project's static test inputs behind a JTAG TAP (soc.test_access)",
+        ),
+    ):
+        add_flags(sub.add_parser(name, help=what), name)
+
     run = sub.add_parser(
         "run",
         help=(
@@ -652,9 +779,29 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+_SIMULATING = frozenset(
+    "shell sim intest extest project jtag wsp shell-coverage run".split()
+)
+
+
+def warn_unoptimised_core(command: str) -> None:
+    """Say so when a command that simulates runs a core built without optimisation."""
+    if command not in _SIMULATING:
+        return
+    core = _load_core()
+    if core is not None and not core.optimized:
+        print(
+            "warning: the C++ core was built without optimisation, so runs take "
+            "about five times longer; rebuild it with "
+            "cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build",
+            file=sys.stderr,
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    warn_unoptimised_core(args.command)
     try:
         if args.command == "shell":
             return run_shell(
@@ -725,11 +872,39 @@ def main(argv: list[str] | None = None) -> int:
                 f"{args.config}"
             )
             return 0
-        cfg = load_config(Path(args.config), args.top)
+        if args.command == "add-blackbox":
+            add_blackbox_to_config(Path(args.config), args.instance)
+            print(f"declared blackbox '{args.instance}' in {args.config}")
+            return 0
+        if args.command in ("set-option", "unset-option"):
+            value = args.value if args.command == "set-option" else None
+            set_config_options(Path(args.config), {args.key: value})
+            section, key = option_key(args.key)
+            said = "default" if value is None else value
+            print(f"[{section}] {key} = {said} in {args.config}")
+            return 0
+        if args.command == "insert-tap":
+            from faultflow.mbist.tap import insert_tap
+
+            print(insert_tap(args))
+            return 0
+        if args.command.startswith("project-"):
+            from faultflow.project.edit import edit_project
+
+            print(edit_project(args.command, args))
+            return 0
+        overrides = _overrides(args.options)
+        cfg = load_config(Path(args.config), args.top, overrides)
         service = FlowService(runner_factory=Runner)
         if args.command == "init":
             print(service.initialize(cfg).message)
         elif args.command == "sim":
+            if args.launch is not None:
+                cfg = load_config(
+                    Path(args.config),
+                    args.top,
+                    {**overrides, "fault_model.launch": args.launch},
+                )
             if getattr(args, "model", None) is not None:
                 import dataclasses
 
@@ -846,12 +1021,52 @@ def main(argv: list[str] | None = None) -> int:
                 export=args.export,
             )
             print(graded.message(cfg.top))
-        elif args.command == "wrap":
-            print(service.wrap(cfg, dry_run=args.dry_run).message)
-        elif args.command == "scan-compress":
-            print(service.scan_compress(cfg).message)
-        elif args.command == "scan-compact":
-            print(service.scan_compact(cfg).message)
+        elif args.command in _FEATURES:
+            section, insert = _FEATURES[args.command]
+            options = option_values(args.command, args)
+            if options:
+                options = {f"{section}.enabled": "true", **options}
+                cfg = load_config(Path(args.config), args.top, {**overrides, **options})
+            if args.command == "wrap":
+                print(service.wrap(cfg, dry_run=args.dry_run).message)
+            else:
+                print(getattr(service, insert)(cfg).message)
+            # Kept once it worked: the next commands read the same design.
+            if options and not getattr(args, "dry_run", False):
+                set_config_options(Path(args.config), options)
+                print(f"{args.config}: {describe_options(options)}")
+        elif args.command == "synth":
+            print(service.synthesize(cfg).message)
+        elif args.command == "report":
+            print(service.write_report(cfg).message)
+        elif args.command == "write-netlist":
+            print(
+                service.write_netlist(
+                    cfg,
+                    scan=args.scan,
+                    techmap=args.techmap,
+                    verify=args.verify,
+                    output=args.output,
+                ).message
+            )
+        elif args.command == "check-cells":
+            return _handle_check_cells(args, cfg)
+        elif args.command == "add-tp":
+            comparison, netlist = service.add_test_points(
+                cfg,
+                Runner(cfg).find_netlist(),
+                metric=args.metric,
+                threshold=args.threshold,
+                max_points=args.max_points,
+            )
+            print(json.dumps(comparison, indent=2))
+            print(
+                f"netlist with the test points: {netlist}\n"
+                f"use it: ff.py set-option design.netlist {netlist} -c {args.config}"
+            )
+        elif args.command == "reject-tp":
+            message, netlist = service.reject_test_points(cfg.output_dir)
+            print(f"{message}: {netlist}")
         elif args.command == "shell-coverage":
             print(service.shell_coverage(cfg, args.patterns, args.output).message)
         elif args.command == "write-patterns":
@@ -880,6 +1095,42 @@ def main(argv: list[str] | None = None) -> int:
         # programming bugs (TypeError, KeyError, ...) still traceback.
         parser.exit(2, f"error: {exc}\n")
     return 0
+
+
+# Commands whose flags set a feature's options: its section, and what inserts it.
+_FEATURES = {
+    "wrap": ("wrap", "wrap"),
+    "scan-compress": ("compression", "scan_compress"),
+    "scan-compact": ("compaction", "scan_compact"),
+}
+
+
+def _overrides(values: list[str]) -> dict[str, str]:
+    """--set's SECTION.KEY=VALUE arguments."""
+    try:
+        return pairs(values, "--set")
+    except ValueError:
+        raise ConfigError(
+            "--set takes SECTION.KEY=VALUE, each option once: " + ", ".join(values)
+        ) from None
+
+
+def _handle_check_cells(args: argparse.Namespace, cfg: FaultflowConfig) -> int:
+    from faultflow.reporter.cell_audit import cell_report
+
+    netlist = Runner(cfg).find_netlist()
+    found = cell_report(netlist, cfg.cell_lib, cfg.top, args.allow)
+    print(f"{netlist}: {found['total_cells']} cells, {found['unique_types']} types")
+    for title, kind in (
+        ("not in the cell map", "uncovered"),
+        ("not in the cell map, allowed", "allowed_uncovered"),
+        ("memory-like", "memory_like"),
+    ):
+        for entry in found[kind]:
+            print(f"  {title}: {entry['type']} x{entry['count']}")
+    if found["ok"]:
+        print("every cell is in the cell map")
+    return 0 if found["ok"] else 1
 
 
 def _handle_project_action(args: Any, parser: argparse.ArgumentParser) -> int:

@@ -11,6 +11,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 
+def stack_path(output_dir: Path) -> Path:
+    """Where a design's version stack is, in its output directory."""
+    return output_dir / "tp" / "state.json"
+
+
 @dataclass
 class TPVersion:
     iter: int

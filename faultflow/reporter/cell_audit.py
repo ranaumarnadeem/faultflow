@@ -10,14 +10,16 @@ Given a synthesized Yosys JSON netlist and a faultflow JSON cell map, report --
     ``blackbox`` policy, or hard-fail under ``fail``).
 
 This module owns the glob-match and counting logic; it backs the ``check_cells``
-shell command.
+shell command and ``ff.py check-cells``.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 MEMORY_KEYWORDS = ("mem", "ram", "rom", "sram", "dpram", "macro", "fifo", "regfile")
 
@@ -83,6 +85,28 @@ def _top_module(net: dict, requested: str | None) -> tuple[str, dict]:
     # Fall back to the only / first module.
     name = next(iter(modules))
     return name, modules[name]
+
+
+def cell_report(
+    netlist: Path, cellmap: Path, top: str, allow: list[str]
+) -> dict[str, Any]:
+    """audit_netlist's result as plain values (check-cells, the shell's check_cells)."""
+    result = audit_netlist(netlist, cellmap, allow, top=top)
+
+    def counts(cells: Iterable[tuple[str, int]]) -> list[dict[str, object]]:
+        return [{"type": cell, "count": count} for cell, count in cells]
+
+    return {
+        "netlist": str(result.netlist),
+        "cellmap": str(result.cellmap),
+        "top": result.top,
+        "total_cells": result.total_cells,
+        "unique_types": result.unique_types,
+        "uncovered": counts(result.uncovered),
+        "allowed_uncovered": counts(result.allowed_uncovered),
+        "memory_like": counts(result.mem_like),
+        "ok": result.ok,
+    }
 
 
 def audit_netlist(

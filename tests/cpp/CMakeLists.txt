@@ -14,7 +14,9 @@ add_executable(
   scan/test_scan_setup.cpp
   sim/test_bit_parallel.cpp
   sim/test_bit_parallel_batches.cpp
+  sim/test_pattern_grade.cpp
   sim/test_sequence_grade.cpp
+  sim/test_sequence_replay.cpp
   sim/test_blackbox_boundary.cpp
   ir/test_parsed_graph.cpp
   ir/test_normalized_graph.cpp
@@ -43,6 +45,7 @@ add_executable(
   fixtures/test_tiny_fixtures.cpp
   benchmarks/test_c17.cpp
   sim/test_golden_ref_tiny.cpp
+  helpers/random_design.cpp
   helpers/test_helpers.cpp
 )
 
