@@ -5,9 +5,12 @@ import json
 import os
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
+from faultflow.command_args import describe_options
 from faultflow.config import (
+    OPTION_SECTIONS,
+    SKY130_CELL_LIB,
     WALL_CLOCK_SAT_KEYS,
     AtpgConfig,
     ClockSpec,
@@ -21,6 +24,7 @@ from faultflow.config import (
     parse_conflict_schedule,
     parse_timeout_schedule,
     resolve_conflict_schedule,
+    with_options,
 )
 from faultflow.project.profiles import TechnologyProfile, get_profile
 from faultflow.service import ArtifactPolicy, FlowService, OperationResult
@@ -270,36 +274,20 @@ class ProjectSession:
         if self.profile is None:
             raise precondition("run use_lib_cells first", "PROFILE_REQUIRED")
 
-        from faultflow.reporter.cell_audit import audit_netlist
+        from faultflow.reporter.cell_audit import cell_report
 
-        result = audit_netlist(
-            self.source,
-            self.profile.cell_map,
-            list(allow or []),
-            top=self.top,
+        return cell_report(
+            self.source, self.profile.cell_map, self.top, list(allow or [])
         )
-        return {
-            "netlist": str(result.netlist),
-            "cellmap": str(result.cellmap),
-            "top": result.top,
-            "total_cells": result.total_cells,
-            "unique_types": result.unique_types,
-            "uncovered": [{"type": t, "count": n} for t, n in result.uncovered],
-            "allowed_uncovered": [
-                {"type": t, "count": n} for t, n in result.allowed_uncovered
-            ],
-            "memory_like": [{"type": t, "count": n} for t, n in result.mem_like],
-            "ok": result.ok,
-        }
 
     # ---------------------------------------------------------------------- #
     # Test-point insertion (Path A — add_tp / reject_tp)
     # ---------------------------------------------------------------------- #
 
-    def _tp_stack_path(self) -> Path:
+    def _design_output(self) -> Path:
         if self.top is None:
             raise precondition("run read_netlist first", "NO_DESIGN")
-        return self.output_root / self.top / "tp" / "state.json"
+        return self.output_root / self.top
 
     def add_tp(
         self,
@@ -314,115 +302,38 @@ class ProjectSession:
         if not self.synthesized:
             raise precondition("run synth first", "SYNTH_REQUIRED")
 
-        cfg = self.materialize_config()
-        tp_cfg = cfg.testpoint
-
-        # Ensure baseline campaign exists.
-        from faultflow.db import connect, init_schema, latest_campaign_id
-
-        if not cfg.db_path.exists():
-            raise precondition(
-                "run sim first to establish a baseline campaign",
-                "NO_BASELINE_CAMPAIGN",
-            )
-        with connect(cfg.db_path) as conn:
-            baseline_campaign = latest_campaign_id(conn, "comb")
-        if baseline_campaign is None:
-            raise precondition(
-                "no combinational campaign found; run sim first",
-                "NO_BASELINE_CAMPAIGN",
-            )
-
-        from faultflow.testpoint.versions import TestpointVersionStack
-
-        stack = TestpointVersionStack.load_or_create(self._tp_stack_path())
-        if stack.current is None:
-            stack.push(self.source, baseline_campaign, label="baseline")
-
-        # Determine output path for TPI netlist.
-        tp_dir = self._tp_stack_path().parent / f"iter{len(stack.all())}"
-        tp_dir.mkdir(parents=True, exist_ok=True)
-        tp_netlist = tp_dir / f"{self.top}_tp.json"
-
-        from faultflow.testpoint.opentest_driver import insert_test_points
-
-        _lib = str(cfg.cell_lib.name).lower()
-        _tech = "osu035" if ("osu035" in _lib or "osu" in _lib) else "sky130"
-
-        result = insert_test_points(
-            tp_cfg.opentest,
+        comparison, _ = self.service.add_test_points(
+            self.materialize_config(),
             self.source,
-            tp_netlist,
-            metric=metric or tp_cfg.metric,
-            threshold=threshold if threshold is not None else tp_cfg.threshold,
-            max_points=max_points if max_points is not None else tp_cfg.max_points,
-            tech=_tech,
+            metric=metric,
+            threshold=threshold,
+            max_points=max_points,
         )
-
-        # Run ATPG on TPI netlist.
-        import dataclasses
-
-        tp_sim_cfg = dataclasses.replace(cfg, netlist=tp_netlist)
-        self.service.initialize(tp_sim_cfg)
-        self.service.run_atpg(tp_sim_cfg)
-
-        with connect(tp_sim_cfg.db_path) as conn:
-            tp_campaign = latest_campaign_id(conn, "comb")
-        if tp_campaign is None:
-            raise RuntimeError("TPI ATPG produced no campaign")
-
-        stack.push(
-            tp_netlist,
-            tp_campaign,
-            label=f"tp_iter{len(stack.all()) - 1}",
-        )
-
-        # Build comparison.
-        from faultflow.testpoint.compare import (
-            build_comparison,
-            compute_rescued,
-            load_summary,
-        )
-
-        with connect(tp_sim_cfg.db_path) as conn:
-            init_schema(conn)
-            baseline_sum = load_summary(conn, baseline_campaign)
-            tp_sum = load_summary(conn, tp_campaign)
-            rescued = compute_rescued(conn, baseline_campaign, tp_campaign)
-
-        comparison = build_comparison(
-            baseline_sum,
-            tp_sum,
-            rescued,
-            tp_report={
-                "total": result.total_count,
-                "obs": result.obs_count,
-                "ctrl": result.ctrl_count,
-            },
-        )
-
         self.checkpoint()
         return comparison
 
     def reject_tp(self) -> str:
         """Revert to the previous TP iteration (or baseline)."""
-        from faultflow.testpoint.versions import TestpointVersionStack
-
-        stack = TestpointVersionStack.load_or_create(self._tp_stack_path())
-        if stack.current is None or len(stack.all()) <= 1:
-            raise ShellError(
-                "no test-point iteration to reject (already at baseline)",
-                "TP",
-                "NO_TP_TO_REJECT",
-            )
-        popped = stack.pop()
-        prev = stack.current
-        if prev is not None:
-            self.source = Path(prev.netlist_path)
+        message, netlist = self.service.reject_test_points(self._design_output())
+        self.source = netlist
         self.checkpoint()
-        return (
-            f"rejected {popped.label}; "
-            f"restored to {prev.label if prev else 'baseline'}"
+        return message
+
+    @staticmethod
+    def _default_config(top: str, netlist: Path, cell_lib: Path) -> FaultflowConfig:
+        return FaultflowConfig(
+            path=Path("<shell>"),
+            top=top,
+            netlist=netlist,
+            cell_lib=cell_lib,
+            liberty=None,
+            verilog_models=None,
+            yosys_ver="",
+            fault_model=FaultModelConfig(),
+            simulation=SimulationConfig(),
+            atpg=AtpgConfig(),
+            report=ReportConfig(output=Path("coverage.rpt")),
+            scan=ScanConfig(run_techmap=False),
         )
 
     def materialize_config(self) -> FaultflowConfig:
@@ -447,21 +358,12 @@ class ProjectSession:
                 autombist_manifest=self.autombist_manifest,
             )
         else:
-            cfg = FaultflowConfig(
-                path=Path("<shell>"),
-                top=self.top,
-                netlist=self.source,
-                cell_lib=self.profile.cell_map,
+            cfg = replace(
+                self._default_config(self.top, self.source, self.profile.cell_map),
                 liberty=self.profile.liberty,
                 verilog_models=self.profile.verilog_models,
                 liberty_files=self.profile.liberty_files,
                 extra_libraries=self.profile.extra_libraries,
-                yosys_ver="",
-                fault_model=FaultModelConfig(),
-                simulation=SimulationConfig(),
-                atpg=AtpgConfig(),
-                report=ReportConfig(output=Path("coverage.rpt")),
-                scan=ScanConfig(run_techmap=False),
                 output_root=self.output_root,
                 clocks=tuple(self.declared_clocks),
                 blackbox_instances=tuple(self.declared_blackbox),
@@ -619,6 +521,7 @@ class ProjectSession:
                     scan_test_access=self.scan_test_access,
                 ),
             )
+        cfg = with_options(cfg, self._flow_options())
         return cfg
 
     def synthesize(self) -> OperationResult:
@@ -917,6 +820,41 @@ class ProjectSession:
             self.materialize_config(), patterns, output, overlap=overlap
         )
 
+    def scan_compress(self, options: Mapping[str, str]) -> OperationResult:
+        """Put the decompressor around the checked scan design, with `options`
+        ([compression]'s) and the ones set before."""
+        return self._compose(self.service.scan_compress, "compression", options)
+
+    def scan_compact(self, options: Mapping[str, str]) -> OperationResult:
+        """Put the compactor behind the checked scan design ([compaction])."""
+        return self._compose(self.service.scan_compact, "compaction", options)
+
+    def _compose(
+        self,
+        insert: Callable[[FaultflowConfig], OperationResult],
+        section: str,
+        options: Mapping[str, str],
+    ) -> OperationResult:
+        if not self.scan_checked:
+            raise precondition("run check_scan first", "SCAN_CHECK_REQUIRED")
+        before = dict(self.options)
+        self.set_options({f"{section}.enabled": "true", **options})
+        try:
+            return insert(self.materialize_config())
+        except Exception:
+            self.options = before
+            self.checkpoint()
+            raise
+
+    def shell_coverage(self, patterns: Path, output: Path | None) -> OperationResult:
+        return self.service.shell_coverage(self.materialize_config(), patterns, output)
+
+    def rule_check(self, *, strict: bool, advisory: bool) -> OperationResult:
+        result = self.service.rule_check(self.materialize_config(), strict=strict)
+        if not result.passed and not advisory:
+            raise ShellError(result.message, "RULE_CHECK", "VIOLATIONS")
+        return result
+
     def write_cnf(self, *, site: str, fault_type: str, output: Path) -> OperationResult:
         return self.service.write_cnf(
             self.materialize_config(), site, fault_type, output
@@ -963,6 +901,8 @@ class ProjectSession:
             "simulation.verify",
             "simulation.verify_use_power_pins",
         }
+        if key.partition(".")[0] in OPTION_SECTIONS:
+            return self.set_options({key: value})
         if key not in allowed:
             raise ShellError(f"unsupported option: {key}", "CONFIG", "INVALID_OPTION")
         if key == "simulation.sim_threads":
@@ -1064,6 +1004,30 @@ class ProjectSession:
         if self.top is not None:
             self.checkpoint()
         return OperationResult("set_option", self.top or "", f"{key}={value}")
+
+    def set_options(self, options: Mapping[str, str]) -> OperationResult:
+        """Set options of the sections config.with_options reads, checked together."""
+        try:
+            with_options(self._options_base(), {**self._flow_options(), **options})
+        except ConfigError as exc:
+            raise ShellError(str(exc), "CONFIG", "INVALID_VALUE") from exc
+        self.options.update(options)
+        if self.top is not None:
+            self.checkpoint()
+        return OperationResult("set_option", self.top or "", describe_options(options))
+
+    def _flow_options(self) -> dict[str, str]:
+        return {
+            key: value
+            for key, value in self.options.items()
+            if key.partition(".")[0] in OPTION_SECTIONS
+        }
+
+    def _options_base(self) -> FaultflowConfig:
+        """A config to check options on before a design is loaded."""
+        if self.baseline_config is not None:
+            return self.baseline_config
+        return self._default_config("", Path(), SKY130_CELL_LIB)
 
     def unset_option(self, key: str) -> OperationResult:
         self.options.pop(key, None)

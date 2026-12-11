@@ -53,6 +53,19 @@ struct CompiledSimGraph {
   // function of the (immutable) topology, so it is computed once at compile and
   // reused by the ATPG cone extraction instead of being rebuilt per fault.
   std::vector<int> driver_index;
+  // Every gate comes after the gates driving it (false: a combinational loop), so a part
+  // of the design closed under fan-in can be evaluated on its own. Set by GraphCompiler,
+  // as the three lists below are; they are empty without it.
+  bool ordered = false;
+  // A graph without state (first_detections): per node, one more than the deepest node
+  // driving it, 0 for none.
+  std::vector<uint32_t> gate_depth;
+  // A graph with state (SequenceReplay): the gates the flops' clocks, sets, resets, data
+  // enables and scan enables depend on, and every clock gate; then the further ones that
+  // what an edge latches depends on while every scan flop shifts -- scan inputs, and the
+  // data of flops without scan.
+  std::vector<uint32_t> control_nodes;
+  std::vector<uint32_t> shift_nodes;
   // True when no node holds state from one evaluation to the next (no flop, no
   // clock gate): evaluating the graph again on the same inputs changes nothing.
   // Set by GraphCompiler; a graph built any other way keeps false, which is
@@ -61,6 +74,13 @@ struct CompiledSimGraph {
 };
 
 std::string canonical_site_key(const CompiledSimGraph& cg, uint32_t cidx);
+
+// The gates `nets` depend on back to inputs and flops, in evaluation order: those not in
+// `seen` (by node index), which then has them too. The gates already in it must be closed
+// under fan-in.
+std::vector<uint32_t> fanin_nodes(const CompiledSimGraph& cg,
+                                  const std::vector<uint32_t>& nets,
+                                  std::vector<uint8_t>& seen);
 
 class GraphCompiler {
  public:

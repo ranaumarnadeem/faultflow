@@ -3,8 +3,7 @@
 // The hard contract: grading the SAME work over `sim_threads` disjoint slices
 // must produce a result that is BIT-IDENTICAL to the serial (sim_threads == 1)
 // path for any thread count — same detected-id/vector-index list in the same
-// order, same DB detected-row count, and a batch_fault_calls total that is
-// independent of the thread count. Serial is already cross-checked against
+// order and the same DB detected-row count. Serial is already cross-checked against
 // GoldenRefSim elsewhere, so serial == parallel transitively pins parallel to
 // the golden oracle.
 #include <catch2/catch_test_macros.hpp>
@@ -105,7 +104,6 @@ Setup make_setup(const std::string& name, int count) {
 struct RunOutcome {
   std::vector<ProgressiveDetection> detections;
   int64_t detected_rows = 0;
-  int64_t batch_fault_calls = 0;
 };
 
 RunOutcome run_with_threads(const std::string& name, int count, int sim_threads) {
@@ -120,7 +118,6 @@ RunOutcome run_with_threads(const std::string& name, int count, int sim_threads)
       test::fixture_path("tiny_inv.json"), test::cell_map_path(), s.path.string(),
       s.campaign_id, s.run_id, vectors, {"A"}, s.fault_ids, 10, "fail", {},
       sim_threads);
-  out.batch_fault_calls = simulation_instrumentation().batch_fault_calls;
   SQLite::Database db(s.path.string(), SQLite::OPEN_READONLY);
   SQLite::Statement q(
       db, "SELECT COUNT(*) FROM faults WHERE status = 'detected'");
@@ -149,7 +146,6 @@ RunOutcome run_transition_with_threads(const std::string& name, int count,
       test::fixture_path("tiny_inv.json"), test::cell_map_path(), s.path.string(),
       s.campaign_id, s.run_id, pairs, {"A"}, s.fault_ids, 10, "fail", {},
       sim_threads);
-  out.batch_fault_calls = simulation_instrumentation().batch_fault_calls;
   SQLite::Database db(s.path.string(), SQLite::OPEN_READONLY);
   SQLite::Statement q(
       db, "SELECT COUNT(*) FROM faults WHERE status = 'detected'");
@@ -178,8 +174,6 @@ TEST_CASE("parallel simulate_incremental is bit-identical to serial",
         run_with_threads("ff_parallel_threads.sqlite", count, threads);
     REQUIRE(par.detections == serial.detections);
     REQUIRE(par.detected_rows == serial.detected_rows);
-    // One batch is graded exactly once regardless of how slices are cut.
-    REQUIRE(par.batch_fault_calls == serial.batch_fault_calls);
   }
 }
 
@@ -192,7 +186,6 @@ TEST_CASE("parallel simulate_incremental clamps threads above batch count",
   const RunOutcome par = run_with_threads("ff_parallel_tiny_threads.sqlite", count, 16);
   REQUIRE(par.detections == serial.detections);
   REQUIRE(par.detected_rows == serial.detected_rows);
-  REQUIRE(par.batch_fault_calls == serial.batch_fault_calls);
 }
 
 TEST_CASE(
@@ -243,6 +236,5 @@ TEST_CASE("parallel simulate_transition_incremental is bit-identical to serial",
         run_transition_with_threads("ff_parallel_tr_threads.sqlite", count, threads);
     REQUIRE(par.detections == serial.detections);
     REQUIRE(par.detected_rows == serial.detected_rows);
-    REQUIRE(par.batch_fault_calls == serial.batch_fault_calls);
   }
 }

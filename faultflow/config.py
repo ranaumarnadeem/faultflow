@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import difflib
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from configparser import ConfigParser
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from faultflow.scan.ring_generator import (
     default_ring_width,
@@ -240,21 +241,35 @@ def _bool(parser: ConfigParser, section: str, key: str, default: bool) -> bool:
     return parse_bool_value(parser.get(section, key), key)
 
 
+_N = TypeVar("_N", int, float)
+
+
+def _number(
+    parser: ConfigParser, section: str, key: str, number: Callable[[str], _N], what: str
+) -> _N:
+    value = parser.get(section, key)
+    try:
+        return number(value)
+    except ValueError:
+        raise ConfigError(f"[{section}] {key} must be {what}, got '{value}'") from None
+
+
 def _float(parser: ConfigParser, section: str, key: str, default: float) -> float:
     if not parser.has_option(section, key):
         return default
-    return parser.getfloat(section, key)
+    return _number(parser, section, key, float, "a number")
 
 
 def _int(parser: ConfigParser, section: str, key: str, default: int) -> int:
     if not parser.has_option(section, key):
         return default
-    return parser.getint(section, key)
+    return _number(parser, section, key, int, "an integer")
 
 
 def _optional_int(parser: ConfigParser, section: str, key: str) -> int | None:
-    value = parser.get(section, key, fallback="").strip()
-    return int(value) if value else None
+    if not parser.get(section, key, fallback="").strip():
+        return None
+    return _number(parser, section, key, int, "an integer")
 
 
 def _port_name(
@@ -999,6 +1014,15 @@ def _parse_wrap(parser: ConfigParser) -> WrapConfig:
     )
 
 
+def _parse_testpoint(parser: ConfigParser) -> TestpointConfig:
+    return TestpointConfig(
+        opentest=Path(parser.get("testpoint", "opentest", fallback="opentest")),
+        metric=parser.get("testpoint", "metric", fallback="scoap"),
+        threshold=_int(parser, "testpoint", "threshold", 50),
+        max_points=_int(parser, "testpoint", "max_points", 10),
+    )
+
+
 def _parse_jtag(parser: ConfigParser) -> JtagConfig:
     if not parser.has_section("jtag"):
         return JtagConfig()
@@ -1069,9 +1093,7 @@ def add_clock_to_config(path: str | Path, port: str, *, off_state: int = 0) -> N
     Mirrors the Tcl shell's ``add_clock`` (dedup by port; redeclaring a port
     replaces its off_state), but persists directly to the config file since a
     one-shot CLI invocation has no interactive session to hold the declaration
-    in. Edits only the ``ports``/``off`` lines of ``[clocks]`` (adding the
-    section if absent) so the rest of the file, including comments, is left
-    untouched -- unlike a full ``ConfigParser.write()`` round-trip.
+    in (set_config_options: the rest of the file stays as it is).
     """
     if off_state not in (0, 1):
         raise ConfigError(f"add_clock: off_state must be 0 or 1, got {off_state}")
@@ -1091,38 +1113,25 @@ def add_clock_to_config(path: str | Path, port: str, *, off_state: int = 0) -> N
         ClockSpec(port=port, off_state=off_state),
     )
 
-    ports_line = "ports = " + ", ".join(cs.port for cs in updated)
-    off_tokens = [f"{cs.port}:{cs.off_state}" for cs in updated if cs.off_state != 0]
-    off_line = "off = " + ", ".join(off_tokens) if off_tokens else None
-
-    text = cfg_path.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    section_start = next(
-        (i for i, ln in enumerate(lines) if re.match(r"^\s*\[clocks\]\s*$", ln)), None
+    off = [f"{cs.port}:{cs.off_state}" for cs in updated if cs.off_state != 0]
+    set_config_options(
+        cfg_path,
+        {
+            "clocks.ports": ", ".join(cs.port for cs in updated),
+            "clocks.off": ", ".join(off) or None,
+        },
     )
 
-    if section_start is None:
-        block = ["", "[clocks]", ports_line]
-        if off_line:
-            block.append(off_line)
-        new_text = text.rstrip("\n") + "\n" + "\n".join(block) + "\n"
-    else:
-        section_end = len(lines)
-        for i in range(section_start + 1, len(lines)):
-            if re.match(r"^\s*\[[^\]]+\]\s*$", lines[i]):
-                section_end = i
-                break
-        body = lines[section_start + 1 : section_end]
-        kept = [
-            ln
-            for ln in body
-            if not re.match(r"^\s*ports\s*=", ln) and not re.match(r"^\s*off\s*=", ln)
-        ]
-        new_body = [ports_line] + ([off_line] if off_line else []) + kept
-        lines[section_start + 1 : section_end] = new_body
-        new_text = "\n".join(lines) + ("\n" if text.endswith("\n") else "")
 
-    cfg_path.write_text(new_text, encoding="utf-8")
+def add_blackbox_to_config(path: str | Path, instance: str) -> None:
+    """Add an instance to a config.ofs file's ``[blackbox] instances``, in place."""
+    parser = ConfigParser()
+    if not parser.read(path):
+        raise ConfigError(f"config file not found: {path}")
+    instances = _parse_blackbox(parser)
+    if instance.strip() not in instances:
+        instances += (instance.strip(),)
+    set_config_options(path, {"blackbox.instances": ", ".join(instances)})
 
 
 def _parse_blackbox(parser: ConfigParser) -> tuple[str, ...]:
@@ -1247,7 +1256,154 @@ def _library(parser: ConfigParser) -> tuple[str, str, Any, list[Any]]:
     return pdk, library, resolved, extras
 
 
-def load_config(path: str | Path, top: str) -> FaultflowConfig:
+# Every key of a config.ofs, by section (test_config_options holds it to what
+# load_config reads).
+CONFIG_KEYS: dict[str, frozenset[str]] = {
+    section: frozenset(keys.split())
+    for section, keys in {
+        "design": "top netlist cell_lib liberty verilog_models yosys_ver output_root "
+        "pdk std_cell_library pdk_root corner extra_libraries dont_use",
+        "fault_model": "model type launch collapsing include_clock_faults "
+        "include_reset_faults",
+        "simulation": "unsupported_cells verify verify_tool verify_use_power_pins "
+        "verilog_models sim_threads",
+        "atpg": "tool mode output random_vectors random_stop_coverage random_only "
+        "sat_conflict_limit max_rounds sat_timeout_seconds sat_timeout_schedule "
+        "sat_conflict_schedule sat_ceiling_seconds compaction fault_drop_sat "
+        "cone_restrict incremental_sat pack_orders order_by_cone_size workers "
+        "preflight preflight_tech easy_fault_reserve",
+        "report": "output threshold",
+        "scan": "chains max_chain_length scan_in scan_out scan_enable run_techmap "
+        "test_mode_port share_scan_in share_scan_out share_scan_enable nonscan_cells "
+        "hold shift_controls wrapper_chains test_setup scan_test_access golden_engine",
+        "compression": "enabled channels scan_enable clock channel_port ring_width "
+        "warmup bypass bypass_port",
+        "compaction": "enabled channels channel_port bypass",
+        "clocks": "ports off groups",
+        "blackbox": "instances output_value",
+        "testpoint": "opentest metric threshold max_points",
+        "testmode": "mode",
+        "wrap": "enabled clock intest_pin extest_pin exclude control "
+        "extest_instruction",
+        "autombist": "manifest",
+        "jtag": "tck tms tdi trst_n tdo hold program ir_width idcode margin "
+        "exhaustive_opcodes",
+        "wsp": "program margin exhaustive_opcodes",
+    }.items()
+}
+
+
+def option_key(name: str) -> tuple[str, str]:
+    """A `section.key` name's section and key; ConfigError unless CONFIG_KEYS has it."""
+    section, dot, key = name.partition(".")
+    if not dot:
+        raise ConfigError(f"an option is section.key, e.g. scan.chains: '{name}'")
+    if key not in CONFIG_KEYS.get(section, ()):
+        near = difflib.get_close_matches(
+            name, [f"{s}.{k}" for s, keys in CONFIG_KEYS.items() for k in keys], 1
+        )
+        hint = f" (did you mean {near[0]}?)" if near else ""
+        raise ConfigError(f"no option {name}{hint}")
+    return section, key
+
+
+def _apply_options(parser: ConfigParser, options: Mapping[str, str | None]) -> None:
+    """Set `section.key` options on a parsed file; None removes one."""
+    for name, value in options.items():
+        section, key = option_key(name)
+        if value is None:
+            if parser.has_section(section):
+                parser.remove_option(section, key)
+            continue
+        if not parser.has_section(section):
+            parser.add_section(section)
+        parser.set(section, key, value.replace("%", "%%"))
+
+
+def set_config_options(path: str | Path, options: Mapping[str, str | None]) -> None:
+    """Set `section.key` options in a config.ofs, in place (None removes one): only
+    their lines change, so comments and everything else stay. The result is checked
+    first; a file it would break is left as it was."""
+    cfg_path = Path(path)
+    parser = ConfigParser()
+    if not parser.read(cfg_path):
+        raise ConfigError(f"config file not found: {cfg_path}")
+    _apply_options(parser, options)
+    _parse_config(parser, cfg_path, parser.get("design", "top", fallback="top"))
+    text = cfg_path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    for name, value in options.items():
+        section, key = option_key(name)
+        header = re.compile(rf"^\s*\[{re.escape(section)}\]\s*$")
+        start = next((i for i, ln in enumerate(lines) if header.match(ln)), None)
+        line = [] if value is None else [f"{key} = " + value.replace("%", "%%")]
+        if start is None:
+            if line:
+                lines += ["", f"[{section}]", *line]
+            continue
+        end = start + 1
+        while end < len(lines) and not re.match(r"^\s*\[[^\]]+\]\s*$", lines[end]):
+            end += 1
+        at = next(
+            (
+                i
+                for i in range(start + 1, end)
+                if re.match(rf"^\s*{re.escape(key)}\s*[=:]", lines[i], re.IGNORECASE)
+            ),
+            None,
+        )
+        if at is None:
+            lines[start + 1 : start + 1] = line
+            continue
+        # The value's continuation lines go with it.
+        after = at + 1
+        while after < end and re.match(r"^\s+\S", lines[after]):
+            after += 1
+        lines[at:after] = line
+    cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# The sections with_options sets, and what reads each.
+OPTION_SECTIONS: dict[str, Callable[[ConfigParser], Any]] = {
+    "scan": _parse_scan,
+    "compression": _compression_config,
+    "compaction": _compaction_config,
+    "wrap": _parse_wrap,
+    "jtag": _parse_jtag,
+    "wsp": _parse_wsp,
+    "testpoint": _parse_testpoint,
+}
+
+
+def with_options(cfg: FaultflowConfig, options: Mapping[str, str]) -> FaultflowConfig:
+    """`cfg` with options of OPTION_SECTIONS set, each read and checked as its file
+    would be. Only what an option says changes: a value the Tcl session gave `cfg`
+    stays."""
+    before, after = ConfigParser(), ConfigParser()
+    before.read(cfg.path)
+    after.read(cfg.path)
+    _apply_options(after, options)
+    set_keys: dict[str, set[str]] = {}
+    for name in options:
+        section, key = option_key(name)
+        set_keys.setdefault(section, set()).add(key)
+    for section, keys in set_keys.items():
+        read = OPTION_SECTIONS[section]
+        old, new = read(before), read(after)
+        changed = {
+            f.name: getattr(new, f.name)
+            for f in fields(new)
+            if f.name in keys or getattr(new, f.name) != getattr(old, f.name)
+        }
+        value = replace(getattr(cfg, section), **changed)
+        cfg = replace(cfg, **{section: value})
+    return cfg
+
+
+def load_config(
+    path: str | Path, top: str, options: Mapping[str, str] | None = None
+) -> FaultflowConfig:
+    """Read a config.ofs; `options` (`section.key`) override it for this load."""
     cfg_path = Path(path)
     parser = ConfigParser()
     read = parser.read(cfg_path)
@@ -1256,6 +1412,11 @@ def load_config(path: str | Path, top: str) -> FaultflowConfig:
 
     if not top:
         raise ConfigError("--top is required")
+    _apply_options(parser, options or {})
+    return _parse_config(parser, cfg_path, top)
+
+
+def _parse_config(parser: ConfigParser, cfg_path: Path, top: str) -> FaultflowConfig:
 
     unsupported = parser.get("simulation", "unsupported_cells", fallback="fail")
     if unsupported not in {"fail", "blackbox"}:
@@ -1406,12 +1567,7 @@ def load_config(path: str | Path, top: str) -> FaultflowConfig:
         clock_groups=_parse_clock_groups(parser),
         blackbox_instances=blackbox_instances,
         blackbox_output_values=blackbox_output_values,
-        testpoint=TestpointConfig(
-            opentest=Path(parser.get("testpoint", "opentest", fallback="opentest")),
-            metric=parser.get("testpoint", "metric", fallback="scoap"),
-            threshold=_int(parser, "testpoint", "threshold", 50),
-            max_points=_int(parser, "testpoint", "max_points", 10),
-        ),
+        testpoint=_parse_testpoint(parser),
         test_mode=test_mode,
         wrap=_parse_wrap(parser),
         autombist_manifest=_autombist_manifest(parser),

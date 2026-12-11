@@ -625,11 +625,12 @@ def test_session_add_tp_db_without_comb_campaign_raises_no_baseline_campaign(
 def test_session_reject_tp_at_baseline_only_raises_no_tp_to_reject(
     tmp_path: Path,
 ) -> None:
-    from faultflow.testpoint.versions import TestpointVersionStack
+    from faultflow.testpoint.versions import TestpointVersionStack, stack_path
 
     session = _loaded_session(tmp_path)
     assert session.source is not None
-    stack = TestpointVersionStack.load_or_create(session._tp_stack_path())
+    path = stack_path(session.output_root / str(session.top))
+    stack = TestpointVersionStack.load_or_create(path)
     stack.push(session.source, campaign_id=1, label="baseline")
     assert len(stack.all()) == 1
 

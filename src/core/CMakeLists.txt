@@ -20,7 +20,9 @@ add_library(
   scan/scan_pattern_sim.cpp
   sim/golden_ref/golden_ref_sim.cpp
   sim/engine/bit_parallel_sim.cpp
+  sim/engine/pattern_grade.cpp
   sim/engine/sequence_grade.cpp
+  sim/engine/sequence_replay.cpp
   sim/state/test_vector.cpp
 )
 

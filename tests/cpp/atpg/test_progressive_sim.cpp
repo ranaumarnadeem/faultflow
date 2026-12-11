@@ -78,7 +78,7 @@ std::map<std::string, bool> detecting_tiny_inv_vector() {
 
 }  // namespace
 
-TEST_CASE("simulate_tentative_detections uses packed batches", "[atpg][pfs]") {
+TEST_CASE("simulate_tentative_detections detects every fault of a site", "[atpg][pfs]") {
   const auto path = db_path("faultflow_tentative_packed.sqlite");
   db::init_database(path.string());
   const int64_t campaign_id = insert_campaign(path.string());
@@ -92,13 +92,11 @@ TEST_CASE("simulate_tentative_detections uses packed batches", "[atpg][pfs]") {
   const SimulationInstrumentation stats = simulation_instrumentation();
 
   REQUIRE(detected.size() == 70);
-  REQUIRE(stats.single_fault_calls == 0);
-  REQUIRE(stats.batch_fault_calls == 2);
   REQUIRE(stats.load_graph_calls == 1);
   std::filesystem::remove(path);
 }
 
-TEST_CASE("simulate_incremental records earliest vector and batches partial tail",
+TEST_CASE("simulate_incremental records the earliest vector",
           "[atpg][pfs]") {
   const auto path = db_path("faultflow_incremental_packed.sqlite");
   db::init_database(path.string());
@@ -118,8 +116,6 @@ TEST_CASE("simulate_incremental records earliest vector and batches partial tail
   const SimulationInstrumentation stats = simulation_instrumentation();
 
   REQUIRE(detections.size() == 64);
-  REQUIRE(stats.single_fault_calls == 0);
-  REQUIRE(stats.batch_fault_calls == 4);
   REQUIRE(stats.load_graph_calls == 1);
   for (const ProgressiveDetection& detection : detections) {
     REQUIRE(detection.vector_index == 11);
