@@ -126,10 +126,6 @@ Decided against for now, so that the limits are written down:
   It adds no over-credit. It matters only to chips with bidirectional buses. The work is
   a tester driver on each pad in the scan protocol, the ATPG view and the pattern
   formats. See [Inout pads](user_guide/mbist.md#inout-pads).
-- **A scan over-credit on a boundary-scan chip on the X engine.** The test chip
-  `boundary.yml` has 9 scan credits (Q-stem and Q-mux faults) the scalar X protocol does
-  not show. It predates inout pads and is a strict expected failure in the tests. Not
-  fixed.
 
 ## Scope boundaries
 

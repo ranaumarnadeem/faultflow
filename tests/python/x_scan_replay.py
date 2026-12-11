@@ -116,17 +116,20 @@ class Protocol:
 
 
 def protocol(cfg: Any, top: str, intest: bool) -> Protocol:
-    from faultflow.runner.runner import _load_core
+    from faultflow.runner.runner import _load_core, _positional_bus_bits
     from faultflow.scan.cell_map import resolve_scan_cell_map
     from faultflow.scan.x_mask import instance_output_nets
     from faultflow.wrap.environment import with_environment
 
     manifest = json.loads(cfg.scan_manifest_path.read_text(encoding="utf-8"))
     view = json.loads((cfg.intermediate_dir / "scan_atpg_view.json").read_text())
+    # Every bit of a bus output by position, "q[i]": the core reads a bare bus
+    # name as its bit 0.
     outputs = [
-        name
+        bit
         for name, port in view["modules"][top]["ports"].items()
         if port["direction"] == "output" and not name.startswith("__")
+        for bit in _positional_bus_bits(name, len(port["bits"]))
     ]
     if intest:
         harness = cfg.intermediate_dir / f"{top}_intest.json"

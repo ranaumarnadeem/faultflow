@@ -136,18 +136,11 @@ def test_with_nothing_unknown_it_grades_as_the_two_valued_engine(
     assert _found(x_cfg, x_out, "jtag_possible") == set()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "found by the inout tests: the X engine's scan campaign of a boundary chip "
-        "credits nine faults the scalar X scan protocol doesn't show (the Q stems of "
-        "the scan flops that drive q, and their branches into the mode muxes); the "
-        "two-valued campaign of the same chip reproduces all of its credits"
-    ),
-)
 def test_the_x_scan_campaign_of_a_boundary_chip_is_reproduced(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Nine of its credits are seen only at q[1..3], through the mode muxes: the
+    replay compares every bit of the bus (test_x_scan_replay)."""
     from x_scan_replay import not_reproduced
 
     steps = (*SCAN[:3], ["sim", "--scan", "--export-patterns", "patterns.json"])
