@@ -32,6 +32,36 @@ flavor two ways: combinational **broadside** capture, and â€” for scan designs â
 `[fault_model] model = transition`, and cannot be combined with fault collapsing
 (the stuck-at equivalence rules do not hold for transition faults).
 
+### How far to trust launch-on-shift
+
+Production transition testing is launch-on-capture. Treat launch-on-shift coverage as a
+supplement to it, not as the number to sign off on. faultflow grades LOS as carefully as
+LOC: every credit is reproduced by the full scan protocol, and every exported pattern
+replays on the library's cells. What it doesn't check are two assumptions every LOS
+test makes about the silicon:
+
+- **The scan enable switches at speed.** The launch is the last shift and the capture
+  comes one functional clock later, so scan enable has to fall between the two. faultflow
+  assumes it does. It doesn't check the scan-enable net's timing, and its scan insertion
+  doesn't pipeline scan enable. On a chip whose scan enable can't switch that fast, the
+  LOS patterns aren't valid at speed.
+- **The launch state is one the chip can reach.** The state the launch starts from is a
+  shift of the load, which may be a state the chip never reaches in normal operation. A
+  path tested only from such a state can fail a good chip (over-testing, lost yield).
+  faultflow doesn't check whether a launch state is reachable.
+
+faultflow refuses LOS in three cases:
+
+- Combinational broadside refuses `los`: it is for scan designs only.
+- A shared scan input or scan enable (`[scan] share_scan_in`, `share_scan_enable`)
+  refuses it, since the launch shift would drive the shared pins differently from what
+  the capture assumes.
+- The unknown-value engine (`[simulation] engine = x`) refuses it in a design with more
+  than one capture set.
+
+EXTEST launches only on shift (on capture it launches nothing at the boundary), so an
+EXTEST transition number carries both assumptions above.
+
 ## Fault sites and the checkpoint model
 
 Rather than placing a fault on every pin of every gate, faultflow uses the

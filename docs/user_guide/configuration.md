@@ -136,7 +136,7 @@ libraries) and the decompressor's and compactor's, each mapping only onto
 | Key | Allowed values | Default | Meaning |
 |---|---|---|---|
 | `model` (alias `type`) | `stuck_at`, `transition` | `stuck_at` | Fault model. `model` is preferred; `type` is a back-compat alias |
-| `launch` | `loc`, `los` | `loc` | Transition launch style for **scan** transition ATPG. `los` (launch-on-shift) is supported for the scan flow only; combinational broadside transition rejects `los` |
+| `launch` | `loc`, `los` | `loc` | Transition launch style for **scan** transition ATPG. `los` (launch-on-shift) is supported for the scan flow only; combinational broadside transition rejects `los`. LOS rests on assumptions faultflow doesn't check (see [How far to trust launch-on-shift](../getting_started/concepts.md#how-far-to-trust-launch-on-shift)); use `loc` for the number you sign off on |
 | `collapsing` | bool | `true` (see note) | Enable equivalence-only fault collapsing — never dominance, so coverage is provably unchanged (see [Collapsing rules](../collapsing_rules.md)). `transition` + `collapsing=true` is an error |
 | `include_clock_faults` | bool | `false` | Count clock-net faults in the denominator |
 | `include_reset_faults` | bool | `false` | Grade async reset/set-tree faults via implication instead of excluding them. In a scan test a pattern may then set a reset input active, in the capture only: the input stays inactive while the chains shift (`shift_pi_values` in exported patterns). Fingerprinted — toggling it forces a fresh campaign |
