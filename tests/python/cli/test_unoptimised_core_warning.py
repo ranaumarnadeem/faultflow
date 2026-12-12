@@ -33,6 +33,17 @@ def test_warning(
     assert ("CMAKE_BUILD_TYPE=Release" in err) is warned
 
 
+def test_core_older_than_the_flag_warns_instead_of_crashing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A core built before the flag existed has no `optimized` attribute.
+    monkeypatch.setattr(cli, "_load_core", lambda: SimpleNamespace())
+    cli.warn_unoptimised_core("sim")
+    err = capsys.readouterr().err
+    assert "predates" in err
+    assert "CMAKE_BUILD_TYPE=Release" in err
+
+
 def test_no_core_is_not_this_warnings_business(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

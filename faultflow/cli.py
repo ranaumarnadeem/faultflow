@@ -791,15 +791,27 @@ _SIMULATING = frozenset(
 
 
 def warn_unoptimised_core(command: str) -> None:
-    """Say so when a command that simulates runs a core built without optimisation."""
+    """Say so when a command that simulates runs a core built without optimisation.
+
+    A core built before the ``optimized`` flag existed gets a warning too, not an error.
+    """
     if command not in _SIMULATING:
         return
     core = _load_core()
-    if core is not None and not core.optimized:
+    if core is None:
+        return
+    rebuild = "cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build"
+    optimized = getattr(core, "optimized", None)
+    if optimized is None:
+        print(
+            "warning: the C++ core predates this FaultFlow (it doesn't say how it "
+            f"was built); rebuild it with {rebuild}",
+            file=sys.stderr,
+        )
+    elif not optimized:
         print(
             "warning: the C++ core was built without optimisation, so runs take "
-            "about five times longer; rebuild it with "
-            "cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build",
+            f"about five times longer; rebuild it with {rebuild}",
             file=sys.stderr,
         )
 
