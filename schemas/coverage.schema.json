@@ -312,6 +312,12 @@
                 "denominator": { "type": "integer", "minimum": 0 },
                 "detected": { "type": "integer", "minimum": 0 },
                 "redundant": { "type": "integer", "minimum": 0 },
+                "possible": {
+                  "description": "Faults no test detects but scan or JTAG possibly does, credited at possible_credit_percent in the percentage (the X engine)",
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "possible_credit_percent": { "type": "number", "minimum": 0, "maximum": 100 },
                 "test_coverage_percent": { "type": ["number", "null"] }
               }
             }
@@ -441,6 +447,12 @@
             "denominator": { "type": "integer", "minimum": 0 },
             "detected": { "type": "integer", "minimum": 0 },
             "redundant": { "type": "integer", "minimum": 0 },
+            "possible": {
+              "description": "Faults the scan only possibly detects and the WSP doesn't detect, credited at possible_credit_percent in the percentage (the X engine)",
+              "type": "integer",
+              "minimum": 1
+            },
+            "possible_credit_percent": { "type": "number", "minimum": 0, "maximum": 100 },
             "test_coverage_percent": { "type": ["number", "null"] }
           }
         }

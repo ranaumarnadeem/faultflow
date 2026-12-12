@@ -744,11 +744,15 @@ class Runner:
                     return match.group(1).strip()
         return self.cfg.yosys_ver
 
-    def _fingerprint(self, netlist: Path | None = None) -> dict[str, object]:
-        netlist_path = netlist if netlist is not None else self.cfg.netlist
-        config_hash = _hash_text(
+    def config_hash(self) -> str:
+        """The config's part of a campaign's fingerprint (campaigns.config_hash)."""
+        return _hash_text(
             json.dumps(self._config_fingerprint_payload(), sort_keys=True)
         )
+
+    def _fingerprint(self, netlist: Path | None = None) -> dict[str, object]:
+        netlist_path = netlist if netlist is not None else self.cfg.netlist
+        config_hash = self.config_hash()
         return {
             "top": self.cfg.top,
             "netlist_hash": _hash_file(netlist_path),

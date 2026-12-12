@@ -136,6 +136,53 @@ def test_with_nothing_unknown_it_grades_as_the_two_valued_engine(
     assert _found(x_cfg, x_out, "jtag_possible") == set()
 
 
+@pytest.fixture(scope="module")
+def engine_given(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Any]:
+    """The unreset chip on a two-valued config, its scan campaign run with
+    ``sim --scan --engine x``."""
+    steps = (*SCAN[:3], ["sim", "--scan", "--engine", "x"], ["jtag"])
+    return flow(tmp_path_factory, "boundary_unreset.yml", steps)
+
+
+def test_jtag_grades_on_the_engine_the_campaign_was_run_with(
+    engine_given: tuple[Path, Any], unreset: tuple[Path, Any]
+) -> None:
+    """The campaign's faults are the X engine's graph's: graded and reported as with
+    [simulation] engine = x in the config (the two-valued engine refuses the chip)."""
+    out, cfg = engine_given
+    x_out, x_cfg = unreset
+    assert cfg.simulation.engine == "two_valued"
+    detected = _found(cfg, out, "jtag_detections")
+    assert detected and detected == _found(x_cfg, x_out, "jtag_detections")
+    assert _found(cfg, out, "jtag_possible") == _found(x_cfg, x_out, "jtag_possible")
+    assert _report(cfg, out)["policy"].get("engine") == "x"
+
+
+def test_jtag_finds_the_campaigns_faults_by_site_key(
+    engine_given: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fault's compiled index is its campaign's graph's: the grade looks each one
+    up by site key in the graph it simulates, so wrong stored indices change
+    nothing."""
+    from faultflow.jtag.command import run_jtag
+
+    out, cfg = engine_given
+    monkeypatch.chdir(out)
+    before = _found(cfg, out, "jtag_detections")
+    flip = (
+        "UPDATE faults SET compiled_net_index = "
+        "(SELECT MAX(compiled_net_index) FROM faults) - compiled_net_index"
+    )
+    with sqlite3.connect(_db(cfg, out)) as conn:
+        conn.execute(flip)
+    try:
+        run_jtag(cfg, force=True)
+        assert _found(cfg, out, "jtag_detections") == before
+    finally:
+        with sqlite3.connect(_db(cfg, out)) as conn:
+            conn.execute(flip)
+
+
 def test_the_x_scan_campaign_of_a_boundary_chip_is_reproduced(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:

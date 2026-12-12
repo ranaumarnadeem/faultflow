@@ -2,8 +2,9 @@
 network-integrity program played through the TAP of the stitched netlist.
 
 The grade runs on the scan campaign's own netlist (the scan manifest's
-``generic_json``), cell map and blackboxes, so its fault rows -- ids and compiled net
-indices -- are used as they are. In order: the X-isolation proof
+``generic_json``), cell map, blackboxes and engine (``sim --engine`` picks one for a
+run: the campaign's config hash says which). Its fault rows' ids are used as they
+are, each found by site key in the graph graded. In order: the X-isolation proof
 (:mod:`faultflow.jtag.xcheck`), the golden gate
 (:func:`faultflow.jtag.grade.golden_gate`), then the faults; the credit lands in side
 tables (:mod:`faultflow.jtag.store`) and the coverage report is rewritten with ``jtag``
@@ -24,6 +25,7 @@ engine leaves it out: it can't hold the memories' data out of the grade.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import time
@@ -158,6 +160,33 @@ def _require_scan_campaign(conn: Any) -> int:
             "the scan campaign has no completed run: finish 'ff.py sim --scan'"
         )
     return int(campaign_id)
+
+
+def _on_campaign_engine(
+    conn: Any, campaign_id: int, cfg: FaultflowConfig
+) -> FaultflowConfig:
+    """``cfg`` on the engine the scan campaign was graded on: ``sim --engine``
+    overrides [simulation] engine for one run, and the campaign's faults, credits and
+    report are that engine's. Found by its config hash; ``cfg`` as it is when
+    neither engine's matches (the graph is then checked site by site)."""
+    from faultflow.config import ENGINES
+    from faultflow.runner.runner import Runner
+
+    row = conn.execute(
+        "SELECT config_hash FROM campaigns WHERE id = ?", (campaign_id,)
+    ).fetchone()
+    stored = str(row["config_hash"])
+    if Runner(cfg).config_hash() == stored:
+        return cfg
+    for engine in ENGINES:
+        if engine == cfg.simulation.engine:
+            continue
+        other = dataclasses.replace(
+            cfg, simulation=dataclasses.replace(cfg.simulation, engine=engine)
+        )
+        if Runner(other).config_hash() == stored:
+            return other
+    return cfg
 
 
 def _test_access(cfg: FaultflowConfig) -> AutombistTestAccess | None:
@@ -337,7 +366,8 @@ def _in_graph(
     faults: list[FaultRow],
 ) -> list[FaultRow]:
     """``faults`` with the compiled indices of the graph ``policy`` builds, found by
-    site key: the campaign's indices are its own graph's."""
+    site key: the campaign's indices are its own graph's (another with tester
+    drivers on inout pads, or another engine's)."""
     index = {
         str(row["site_key"]): int(row["compiled_net_index"])
         for row in core.list_site_keys(str(netlist), str(cell_map), policy, blackbox)
@@ -345,8 +375,9 @@ def _in_graph(
     missing = [f.site_key for f in faults if f.site_key not in index]
     if missing:
         raise JtagError(
-            f"the graph with tester drivers has no fault site {missing[0]}: the "
-            "campaign and the netlist disagree"
+            f"the graph ff.py jtag grades ({policy}) has no fault site {missing[0]}: "
+            "the scan campaign and this config disagree (rerun 'ff.py sim --scan' "
+            "with it)"
         )
     return [f._replace(compiled_net_index=index[f.site_key]) for f in faults]
 
@@ -482,10 +513,6 @@ def run_jtag(
     manifest = json.loads(cfg.scan_manifest_path.read_text(encoding="utf-8"))
     netlist = Path(str(manifest["generic_json"]))
     cell_map = resolve_scan_cell_map(cfg)
-    # The scan campaign's graph policy: its faults' compiled indices are that
-    # graph's ("+x" with [simulation] engine = x, whose x/z bits are unknown).
-    unsupported = cfg.simulation.graph_policy
-    blackbox = list(cfg.blackbox_instances)
     access = _test_access(cfg)
     try:
         program = _program(cfg, program_path, access)
@@ -495,6 +522,13 @@ def run_jtag(
         export.write_text(
             json.dumps(program.to_json(), indent=1) + "\n", encoding="utf-8"
         )
+    with connect(cfg.db_path) as conn:
+        campaign_id = _require_scan_campaign(conn)
+        cfg = _on_campaign_engine(conn, campaign_id, cfg)
+    # The scan campaign's graph policy ("+x" on the X engine, whose x/z bits are
+    # unknown).
+    unsupported = cfg.simulation.graph_policy
+    blackbox = list(cfg.blackbox_instances)
 
     start = time.perf_counter()
     # The X engine grades a chip with unknown values; the two-valued one doesn't
@@ -541,7 +575,6 @@ def run_jtag(
     periods = sum(len(run.program) for run in runs)
     credit = cfg.fault_model.possible_credit
     with connect(cfg.db_path) as conn:
-        campaign_id = _require_scan_campaign(conn)
         previous = latest_run(conn, campaign_id)
         if previous is not None and previous["run_key"] == key and not force:
             return JtagOutcome(
@@ -589,8 +622,7 @@ def run_jtag(
         left = faults
         if grade is not None:
             left = [f for f in faults if f.id not in grade.detected]
-        if run.setup.inouts:
-            left = _in_graph(core, netlist, cell_map, run.policy, blackbox, left)
+        left = _in_graph(core, netlist, cell_map, run.policy, blackbox, left)
         part = grade_faults(
             core,
             netlist,

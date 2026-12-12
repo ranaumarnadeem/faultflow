@@ -435,10 +435,10 @@ def grade_faults(
 ) -> JtagGrade:
     """Grade ``faults`` (after :func:`golden_gate` passed): the first TDO sample, or
     checked pin, at which each differs from the fault-free machine. ``reference``
-    grades each with the scalar simulator instead (slow; for checking). With
-    ``unknowns``, a fault that only possibly differs is decided over multiple
-    observation times, else reported possible; without, it contradicts the
-    X-isolation proof and refuses the grade."""
+    grades each with the scalar simulator instead (slow; for checking). A fault that
+    definitely differs somewhere is detected there. With ``unknowns``, one that only
+    possibly differs is decided over multiple observation times, else reported
+    possible; without, it contradicts the X-isolation proof and refuses the grade."""
     graded = [
         f for f in faults if (f.site_key, f.fault_type) not in setup.reset_path_faults
     ]
@@ -467,16 +467,6 @@ def grade_faults(
             outputs,
             unknown_nets,
         )
-        unknown = next(
-            (f for f, possible in zip(graded, run["first_possible"]) if possible >= 0),
-            None,
-        )
-        if unknown is not None and not unknowns:
-            raise JtagGradeError(
-                f"fault {unknown.site_key} {unknown.fault_type}'s detection depends on "
-                "the flops' initial state (an output unknown where the good one is "
-                "known), which the X-isolation proof rules out"
-            )
         maybe = [m or p >= 0 for m, p in zip(maybe, run["first_possible"])]
         column = program.shift if strobe is None else strobe
         periods = [p for p, bit in enumerate(column) if bit == "1"]
@@ -487,7 +477,17 @@ def grade_faults(
             if first_period[index] < 0 or period < first_period[index]:
                 first_period[index] = period
     # Only possibly different somewhere: decided over multiple observation times.
+    # (A fault that differs definitely somewhere is detected there, whatever the
+    # flops power up to, an unknown output elsewhere or not.)
     open_ = [k for k in range(len(graded)) if maybe[k] and first_period[k] < 0]
+    if open_ and not unknowns:
+        unknown = graded[open_[0]]
+        raise JtagGradeError(
+            f"fault {unknown.site_key} {unknown.fault_type}'s detection depends on "
+            "the flops' initial state (an output unknown where the good one is "
+            "known, and nowhere a definite difference), which the X-isolation proof "
+            "rules out"
+        )
     if open_:
         decided = _multiple_observation(
             core,

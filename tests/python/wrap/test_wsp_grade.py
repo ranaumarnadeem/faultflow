@@ -274,6 +274,86 @@ def test_a_fault_every_power_up_state_shows_at_some_care_bit_is_credited(
     assert grade.init_dependent == () and grade.undecided == ()
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("credit", [50.0, 100.0])
+def test_the_combined_coverages_credit_the_possible_faults(
+    tmp_path: Path, credit: float
+) -> None:
+    """Scan (X engine): 6 of its 10 faults detected, 2 only possibly; 2 more left to
+    the WSP, which detects one; 1 left to JTAG, which only possibly detects it.
+    Combined -- the WSP block's, and the graded_by block's over every test -- the
+    possible ones count at the possible credit, as in the scan's own coverage and
+    the JTAG block."""
+    from faultflow.db import connect, init_schema, summary
+    from faultflow.jtag.store import ensure_tables
+    from faultflow.reporter.graded_by import graded_by_block
+    from faultflow.wrap.wsp_grade import WspGrade, record_run, report_block
+
+    conn = connect(tmp_path / "ff.db")
+    init_schema(conn)
+    conn.execute(
+        "INSERT INTO campaigns(campaign_type, top, netlist_hash, cell_lib_hash, "
+        "config_hash, template_hash, yosys_version, faultflow_version, collapsing, "
+        "unsupported_cells, include_clock_faults, include_reset_faults) "
+        "VALUES ('scan', 't', '', '', '', '', '', '', 0, 'fail', 0, 0)"
+    )
+    statuses = ["detected"] * 6 + ["possible"] * 2 + ["undetected"] * 5
+    exclusions = ["none"] * 10 + ["wsp"] * 2 + ["jtag"]
+    conn.executemany(
+        "INSERT INTO faults(campaign_id, fault_site_key, net_id, net_name, "
+        "compiled_net_index, fault_type, status, exclusion) "
+        "VALUES (1, ?, ?, 'n', ?, 'SA0', ?, ?)",
+        [
+            (f"net:{k}:stem", k, k, status, exclusion)
+            for k, (status, exclusion) in enumerate(zip(statuses, exclusions))
+        ],
+    )
+    conn.commit()
+    wsp_fault = conn.execute(
+        "SELECT MIN(id) FROM faults WHERE exclusion = 'wsp'"
+    ).fetchone()[0]
+    grade = WspGrade(graded=2, detected={wsp_fault: ("shift", 3)}, init_dependent=())
+    record_run(conn, 1, "key", _masked_steps(), grade)
+    ensure_tables(conn)
+    jtag_fault = conn.execute(
+        "SELECT id FROM faults WHERE exclusion = 'jtag'"
+    ).fetchone()[0]
+    with conn:
+        conn.execute(
+            "INSERT INTO jtag_runs(campaign_id, run_key, program_digest, tests, "
+            "periods, graded, reset_path, holds) "
+            "VALUES (1, 'key', 'digest', '[]', 1, 1, 0, '[]')"
+        )
+        conn.execute(
+            "INSERT INTO jtag_possible(run_id, fault_id) VALUES (1, ?)", (jtag_fault,)
+        )
+    totals = summary(conn, campaign_id=1, possible_credit=credit)
+    block = report_block(conn, 1, totals)
+    assert block is not None
+    combined = block["combined"]
+    assert (combined["denominator"], combined["detected"]) == (12, 7)
+    assert combined["possible"] == 2
+    assert combined["possible_credit_percent"] == credit
+    assert combined["test_coverage_percent"] == pytest.approx(
+        100.0 * (7 + 2 * credit / 100.0) / 12
+    )
+    graded_by = graded_by_block(conn, 1, totals)
+    every = graded_by["combined"]
+    assert (every["denominator"], every["detected"]) == (13, 7)
+    assert every["possible"] == 3
+    assert every["possible_credit_percent"] == credit
+    assert every["test_coverage_percent"] == pytest.approx(
+        100.0 * (7 + 3 * credit / 100.0) / 13
+    )
+    conn.close()
+    jsonschema = pytest.importorskip("jsonschema")
+    path = Path(__file__).resolve().parents[3] / "schemas" / "coverage.schema.json"
+    schema = json.loads(path.read_text(encoding="utf-8"))
+    for name, value in (("wsp", block), ("graded_by", graded_by)):
+        part = {**schema["properties"][name], "$defs": schema["$defs"]}
+        jsonschema.validate(value, part)
+
+
 @pytest.fixture
 def flow_tools() -> None:
     import shutil

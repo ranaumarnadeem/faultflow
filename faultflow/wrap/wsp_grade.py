@@ -431,7 +431,11 @@ def report_block(
 ) -> dict[str, Any] | None:
     """The coverage report's ``wsp`` block for the campaign's latest WSP grade, or
     None without one: what the program detected, and the scan's and its credit
-    together over the scan's faults and those it left to the WSP."""
+    together over the scan's faults and those it left to the WSP (a fault the scan
+    only possibly detects, and the WSP doesn't detect, counts at the scan's possible
+    credit, ``summary``'s)."""
+    from faultflow.db.sqlite import DEFAULT_POSSIBLE_CREDIT
+
     run = latest_run(conn, campaign_id)
     if run is None:
         return None
@@ -444,6 +448,8 @@ def report_block(
           SUM(CASE WHEN {eligible} AND (f.status = 'detected'
                     OR w.fault_id IS NOT NULL) THEN 1 ELSE 0 END),
           SUM(CASE WHEN {eligible} AND f.status = 'redundant'
+                    AND w.fault_id IS NULL THEN 1 ELSE 0 END),
+          SUM(CASE WHEN {eligible} AND f.status = 'possible'
                     AND w.fault_id IS NULL THEN 1 ELSE 0 END)
         FROM faults f
         LEFT JOIN wsp_detections w ON w.fault_id = f.id AND w.run_id = ?
@@ -451,7 +457,9 @@ def report_block(
         """,
         (run_id, campaign_id),
     ).fetchone()
-    wsp_detected, detected, redundant = (int(v or 0) for v in row)
+    wsp_detected, detected, redundant, possible = (int(v or 0) for v in row)
+    credit = float(summary.get("possible_credit_percent", DEFAULT_POSSIBLE_CREDIT))
+    credited = detected + possible * credit / 100.0
     by_test = {
         str(r[0]): int(r[1])
         for r in conn.execute(
@@ -464,6 +472,18 @@ def report_block(
         summary.get("excluded_wsp", 0)
     )
     denominator = structural - redundant
+    combined: dict[str, Any] = {
+        "structural_eligible": structural,
+        "denominator": denominator,
+        "detected": detected,
+        "redundant": redundant,
+        "test_coverage_percent": (
+            100.0 * credited / denominator if denominator else None
+        ),
+    }
+    if possible:
+        combined["possible"] = possible
+        combined["possible_credit_percent"] = credit
     return {
         "program_digest": str(run["program_digest"]),
         "cycles": int(run["cycles"]),
@@ -472,15 +492,7 @@ def report_block(
         "detected": wsp_detected,
         "init_dependent": int(run["init_dependent"]),
         "detected_by_test": {t: by_test.get(t, 0) for t in tests},
-        "combined": {
-            "structural_eligible": structural,
-            "denominator": denominator,
-            "detected": detected,
-            "redundant": redundant,
-            "test_coverage_percent": (
-                100.0 * detected / denominator if denominator else None
-            ),
-        },
+        "combined": combined,
     }
 
 
@@ -488,7 +500,7 @@ def wsp_lines(block: Mapping[str, Any]) -> list[str]:
     """The coverage report's text for its ``wsp`` block."""
     combined = block["combined"]
     percent = combined["test_coverage_percent"]
-    return [
+    lines = [
         f"wsp (integrity program, {block['cycles']} cycles, "
         f"{len(block['tests'])} tests):",
         f"  graded:              {block['graded']}",
@@ -497,6 +509,12 @@ def wsp_lines(block: Mapping[str, Any]) -> list[str]:
         f"  combined coverage:   {combined['detected']} / {combined['denominator']} "
         + ("n/a" if percent is None else f"{percent:.3f}%"),
     ]
+    if "possible" in combined:
+        lines.append(
+            f"  combined possible:   {combined['possible']}  (credited "
+            f"{combined['possible_credit_percent']:g}% each)"
+        )
+    return lines
 
 
 def _campaign(conn: sqlite3.Connection, campaign_type: str) -> int:
@@ -661,12 +679,13 @@ def run_wsp(
         ).encode("utf-8")
     ).hexdigest()
     campaign_type = "scan_extest" if cfg.test_mode == "extest" else "scan"
+    credit = cfg.fault_model.possible_credit
     with connect(cfg.db_path) as conn:
         conn.row_factory = sqlite3.Row
         campaign_id = _campaign(conn, campaign_type)
         previous = latest_run(conn, campaign_id)
         if previous is not None and previous["run_key"] == key and not force:
-            totals = summary(conn, campaign_id=campaign_id)
+            totals = summary(conn, campaign_id=campaign_id, possible_credit=credit)
             block = report_block(conn, campaign_id, totals)
             assert block is not None
             return WspOutcome(
@@ -705,7 +724,8 @@ def run_wsp(
     with connect(cfg.db_path) as conn:
         conn.row_factory = sqlite3.Row
         record_run(conn, campaign_id, key, steps, grade)
-        block = report_block(conn, campaign_id, summary(conn, campaign_id=campaign_id))
+        totals = summary(conn, campaign_id=campaign_id, possible_credit=credit)
+        block = report_block(conn, campaign_id, totals)
     assert block is not None
     report = cfg.intermediate_dir / "wsp_report.json"
     report.write_text(json.dumps(block, indent=2) + "\n", encoding="utf-8")

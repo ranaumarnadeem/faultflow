@@ -246,6 +246,43 @@ def test_a_fault_that_only_all_0_and_all_1_flops_detect_is_refused(
         )
 
 
+def test_a_fault_detected_whatever_the_flops_power_up_to_is_credited(
+    tmp_path, require_cpp_core
+):
+    """TDO = t1 | (m & (u0 XNOR u1)) | (m & t0), m held at 0. Stuck at 1, m shows
+    u0 XNOR u1 at the first sample (TDO unknown there, its good value 0) and t0 at
+    the second: a 1 against the good 0 from every power-up state. Detected there --
+    an unknown TDO elsewhere doesn't refuse it."""
+    netlist = _masked(tmp_path)
+    design = json.loads(netlist.read_text(encoding="utf-8"))
+    module = design["modules"][TOP]
+    module["cells"]["o"] = _cell("a221o_1", A1=7, A2=13, B1=7, B2=8, C1=9, X=10)
+    netlist.write_text(json.dumps(design), encoding="utf-8")
+    setup = _masked_setup(0)
+    core = _load_core()
+    assert golden_gate(core, netlist, CELL_MAP, _program(), setup, unsupported="fail")
+    stuck = [
+        f
+        for f in _faults(netlist)
+        if (f.site_key, f.fault_type) == ("net:7:stem", "sa1")
+    ]
+    assert len(stuck) == 1
+    for reference in (False, True):
+        grade = grade_faults(
+            core,
+            netlist,
+            CELL_MAP,
+            _program(),
+            setup,
+            stuck,
+            unsupported="fail",
+            reference=reference,
+        )
+        # Period 3: t0 = t1 = 0 (TDO unknown); period 4: t0 = 1, t1 = 0.
+        assert grade.detected == {stuck[0].id: ("shift", 4)}
+        assert grade.possible == ()
+
+
 def test_faults_are_credited_to_their_first_detecting_test(tmp_path, require_cpp_core):
     netlist = _netlist(tmp_path)
     setup = _setup(netlist)
