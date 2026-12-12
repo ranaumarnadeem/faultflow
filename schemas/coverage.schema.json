@@ -228,6 +228,7 @@
               "compaction_unresolved",
               "blackbox_unresolved",
               "hold_unresolved",
+              "unknown_unresolved",
               "structurally_uncontrollable",
               "sat_hard",
               "sat_timeout",

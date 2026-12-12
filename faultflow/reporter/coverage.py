@@ -208,9 +208,11 @@ def _undetected_reason(
     hold_unresolved that it has one only if the [scan] hold inputs, and the
     non-scan flops they keep in reset, were free (Tessent's AU.PC), both
     counted the same way;
-    a recorded SAT verdict gives timeout/unknown; no record at all means it
-    was never SAT-attempted (or its pattern was rejected without a verdict).
-    Tier C refines the residue into structurally_uncontrollable."""
+    a recorded SAT verdict gives timeout/unknown, or (the X engine) possible --
+    unknown_unresolved: a test shows it only for some value of an unknown no test
+    sets (a latch's or loop's state, a floating bus, an x bit); no record at all
+    means it was never SAT-attempted (or its pattern was rejected without a
+    verdict). Tier C refines the residue into structurally_uncontrollable."""
     if protocol_unresolved:
         return "structurally_unresolved"
     if compression_unresolved:
@@ -221,6 +223,8 @@ def _undetected_reason(
         return "blackbox_unresolved"
     if hold_unresolved:
         return "hold_unresolved"
+    if sat_outcome == "possible":
+        return "unknown_unresolved"
     if sat_outcome == "timeout":
         return "sat_timeout"
     if sat_outcome == "unknown":

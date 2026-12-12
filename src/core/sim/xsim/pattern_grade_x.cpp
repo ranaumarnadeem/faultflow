@@ -279,14 +279,21 @@ XFirstDetections first_detections_x(const CompiledSimGraph& cg,
   const bool cone = !cg.gate_depth.empty() &&
                     std::none_of(capture.begin(), capture.end(),
                                  [](const TestVector& v) { return v.is_sequential(); });
-  XRunOptions options;
-  options.initial_state = Logic::X;
-  if (!unknown.empty()) {
-    if (!launch.empty()) {
-      options.unknown_inputs.emplace_back();
+  // The whole-design engine's options for one capture vector: `unknown` X in each of
+  // its cycles (a sequence's every one), or, after a launch, in the capture frame.
+  const auto options_for = [&](const TestVector& vec) {
+    XRunOptions options;
+    options.initial_state = Logic::X;
+    if (!unknown.empty()) {
+      if (!launch.empty()) {
+        options.unknown_inputs.emplace_back();
+        options.unknown_inputs.push_back(unknown);
+      } else {
+        options.unknown_inputs.assign(std::max<size_t>(1, vec.cycles.size()), unknown);
+      }
     }
-    options.unknown_inputs.push_back(unknown);
-  }
+    return options;
+  };
   XFirstDetections out;
   out.definite.assign(faults.size(), kNotDetected);
   out.possible.assign(faults.size(), kNotDetected);
@@ -321,6 +328,7 @@ XFirstDetections first_detections_x(const CompiledSimGraph& cg,
                         }
                       });
     } else {
+      const XRunOptions options = options_for(capture[v]);
       parallel_slices(
           active.size(), kBatchSize, kBatchSize, sim_threads, [&](size_t begin, size_t end) {
             const BitParallelSimX sim;

@@ -1318,6 +1318,9 @@ def run_progressive_native_atpg(
                 stats.possible += 1
                 round_tracker.sat_outcomes.append("POSSIBLE")
                 x_bounded.add(fault_id)
+                # Left undetected, it is reported as only possibly testable
+                # (unknown_unresolved); a credited fault never reads it.
+                _sat_outcomes[fault_id] = "possible"
                 candidate = dict(solved["vector"])
                 key = pattern_key(candidate, input_order)
                 if (
@@ -1944,6 +1947,9 @@ def run_progressive_transition_atpg(
                 stats.possible += 1
                 round_tracker.sat_outcomes.append("POSSIBLE")
                 x_bounded.add(fault_id)
+                # Left undetected, it is reported as only possibly testable
+                # (unknown_unresolved); a credited fault never reads it.
+                _sat_outcomes[fault_id] = "possible"
                 launch = dict(solved["launch"])
                 capture = dict(solved["capture"])
                 key = transition_pattern_key(launch, capture, input_order)

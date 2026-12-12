@@ -210,6 +210,7 @@ def compact_run(
     unsupported: str,
     blackbox_instances: Sequence[str] = (),
     possible_credit: float = DEFAULT_POSSIBLE_CREDIT,
+    visible: Callable[[dict[str, bool], set[int]], set[int]] | None = None,
 ) -> tuple[VectorSet, int, int]:
     """Reverse-order fault-simulation static compaction.
 
@@ -218,6 +219,9 @@ def compact_run(
     ``(compacted_vectors, new_run_id, raw_count)``. Coverage is unchanged because
     every fault detected by the full set is still detected by the kept subset
     (with the X engine, every possibly detected one still possibly detected).
+    ``visible(vector, kept)``: of the targets a vector keeps, those it keeps as the
+    campaign credited them -- a scan design's through its XOR compactor
+    (detection_pipeline.compactor_visibility); None: every one.
     """
     raw_count = vectors.count
     input_order = vectors.input_order
@@ -256,6 +260,8 @@ def compact_run(
             # earlier vector is redundant.
             break
         detected = detect(vectors.vectors[idx], remaining)
+        if visible is not None:
+            detected = visible(vectors.vectors[idx], set(detected) & remaining)
         newly = [fid for fid in sorted(detected) if fid in remaining]
         if newly:
             kept_indices.append(idx)

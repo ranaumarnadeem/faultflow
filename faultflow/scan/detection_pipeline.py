@@ -10,7 +10,7 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field, replace
 from multiprocessing import get_context
 from pathlib import Path
-from typing import Any, Collection, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from faultflow.atpg import VectorSet
 from faultflow.config import (
@@ -1489,6 +1489,11 @@ def _compaction_fold_x(
     (or a functional output does), "possible" if none does but one has a known
     good and an X faulty value, else "none". A compacted bit is known when every
     chain bit it folds in is known and compared."""
+    if str(lane.get("outcome", "none")) == "none":
+        # Nothing compared shows the fault. (A compacted bit can't show what no
+        # chain bit does; and a transition lane whose launch the good machine
+        # doesn't hold known keeps its unload differences, credited nowhere.)
+        return "none"
     po = str(lane.get("po_outcome", "none"))
     if po == "definite":
         return "definite"
@@ -1581,6 +1586,193 @@ def _check_compaction_distinguishable_x(
             scan_pattern.unload_mask,
         )
     return verdict
+
+
+def _seen_through_compactor(
+    core: Any,
+    scan_ctx: ScanPipelineContext,
+    scan_pattern: ScanPattern,
+    generic_cell_map: str,
+    unsupported: str,
+    rows: list[_FaultRow],
+    site_index: dict[str, int],
+    passed: Sequence[int],
+    possible: Collection[int] = (),
+    *,
+    is_loc: bool = False,
+    is_los: bool = False,
+    head_bits: dict[int, bool] | None = None,
+    unknown_outputs: Collection[str] = (),
+) -> tuple[list[int], set[int], list[int]]:
+    """What a tester sees of a pattern's detections through ``scan_ctx``'s XOR
+    compactor: (the ``passed`` faults it still detects, in their order; the
+    possibly detected ones -- on the X engine a ``passed`` one an unknown folds into,
+    and a ``possible`` one still possibly or better seen; the ``passed`` ones it
+    loses altogether). Without a compactor, or with nothing to check, as they are.
+    The forward pass and every compaction regrade credit through it."""
+    head_bits = head_bits or {}
+    if scan_ctx.compaction_map is None:
+        return list(passed), set(possible), []
+    if _x_engine(scan_ctx):
+        if not passed and not possible:
+            return [], set(), []
+        # No better than the protocol saw, and no better than the compacted bits
+        # show -- an X folded into a bit makes it unknown.
+        seen = _check_compaction_distinguishable_x(
+            core,
+            scan_ctx,
+            scan_pattern,
+            generic_cell_map,
+            unsupported,
+            rows,
+            site_index,
+            [*passed, *sorted(possible)],
+            unknown_outputs,
+            _launch_kwargs(is_loc, is_los, head_bits) if is_loc or is_los else None,
+        )
+        verdict = {fid: seen.get(fid, "definite") for fid in [*passed, *possible]}
+        return (
+            [fid for fid in passed if verdict[fid] == "definite"],
+            {
+                fid
+                for fid in {*possible, *passed}
+                if verdict[fid] == "possible"
+                or (fid in possible and verdict[fid] == "definite")
+            },
+            [fid for fid in passed if verdict[fid] == "none"],
+        )
+    if not passed:
+        return [], set(possible), []
+    observable = _check_compaction_distinguishable(
+        core,
+        scan_ctx,
+        scan_pattern,
+        generic_cell_map,
+        unsupported,
+        is_loc,
+        is_los,
+        head_bits,
+        rows,
+        site_index,
+        list(passed),
+    )
+    return (
+        [fid for fid in passed if fid in observable],
+        set(possible),
+        [fid for fid in passed if fid not in observable],
+    )
+
+
+def compactor_visibility(
+    core: Any,
+    *,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    generic_cell_map: str,
+    unsupported: str,
+    input_order: list[str],
+    targets: Sequence[_FaultRow],
+) -> Callable[[dict[str, bool], set[int]], set[int]] | None:
+    """Scan stuck-at compaction's view of a compactor (runner.compaction.compact_run's
+    ``visible``): of the ``targets`` a reduced vector keeps, those a tester sees
+    through ``scan_ctx``'s XOR compactor -- a detected one definitely, a possibly
+    detected one (the X engine's) at least possibly -- built and graded as the
+    forward pass builds and grades the vector's pattern. None without a compactor:
+    the view's regrade is then the whole story."""
+    if scan_ctx.compaction_map is None:
+        return None
+    rows = list(targets)
+    possible_ids = {row.fault_id for row in rows if row.status == "possible"}
+    site_index = build_site_key_index(
+        core,
+        scan_ctx.generic_json,
+        generic_cell_map,
+        unsupported,
+        scan_ctx.cfg.blackbox_instances,
+    )
+    x_engine = _x_engine(scan_ctx)
+
+    def visible(vector: dict[str, bool], kept: set[int]) -> set[int]:
+        if not kept:
+            return set()
+        unknown_outputs: frozenset[str] = frozenset()
+        if x_engine:
+            materialized, unknown_outputs = _materialize_reduced_outputs_x(
+                core,
+                reduced_json_path,
+                reduced_cell_map,
+                vector,
+                input_order,
+                scan_ctx.functional_output_order,
+                scan_ctx.pseudo_port_map,
+                unsupported,
+            )
+        else:
+            materialized = _materialize_reduced_outputs(
+                core,
+                reduced_json_path,
+                reduced_cell_map,
+                vector,
+                input_order,
+                scan_ctx.functional_output_order,
+                scan_ctx.pseudo_port_map,
+                unsupported,
+            )
+        pattern = _serialize(scan_ctx, materialized, unknown_outputs)
+        if scan_ctx.decompressor is not None:
+            pattern = _decompressed(scan_ctx, vector, pattern, {})
+        passed, possible, _ = _seen_through_compactor(
+            core,
+            scan_ctx,
+            pattern,
+            generic_cell_map,
+            unsupported,
+            rows,
+            site_index,
+            sorted(kept - possible_ids),
+            sorted(kept & possible_ids),
+            unknown_outputs=unknown_outputs,
+        )
+        # A detected target needs a definite detection; a possible one either.
+        return set(passed) | (possible & possible_ids)
+
+    return visible
+
+
+def campaign_compactor_visibility(
+    core: Any,
+    *,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    generic_cell_map: str,
+    unsupported: str,
+    input_order: list[str],
+    db_path: str,
+    campaign_id: int,
+) -> Callable[[dict[str, bool], set[int]], set[int]] | None:
+    """compactor_visibility over the campaign's credited faults: its detected and
+    (the X engine's) possibly detected ones. None without a compactor."""
+    if scan_ctx.compaction_map is None:
+        return None
+    with connect(db_path) as conn:
+        init_schema(conn)
+        targets = [
+            replace(row, status=status)
+            for status in ("detected", "possible")
+            for row in _detected_fault_rows(conn, campaign_id, status=status)
+        ]
+    return compactor_visibility(
+        core,
+        scan_ctx=scan_ctx,
+        reduced_json_path=reduced_json_path,
+        reduced_cell_map=reduced_cell_map,
+        generic_cell_map=generic_cell_map,
+        unsupported=unsupported,
+        input_order=input_order,
+        targets=targets,
+    )
 
 
 def _derive_loc_capture(
@@ -2374,65 +2566,25 @@ def _process_scan_candidate(
 
     # A definite detection outranks a possible one.
     possible -= set(passed_fault_ids)
-    if (
-        x_engine
-        and scan_ctx.compaction_map is not None
-        and (passed_fault_ids or possible)
-    ):
-        # Through the compactor: no better than the view saw, and no better than
-        # the compacted bits show -- an X folded into a bit makes it unknown.
-        seen = _check_compaction_distinguishable_x(
-            core,
-            scan_ctx,
-            scan_pattern,
-            generic_cell_map,
-            unsupported,
-            active_rows,
-            generic_site_index,
-            [*passed_fault_ids, *sorted(possible)],
-            unknown_outputs,
-            _launch_kwargs(is_loc, is_los, head_bits) if transition else None,
+    passed_fault_ids, possible, indistinguishable = _seen_through_compactor(
+        core,
+        scan_ctx,
+        scan_pattern,
+        generic_cell_map,
+        unsupported,
+        active_rows,
+        generic_site_index,
+        passed_fault_ids,
+        possible,
+        is_loc=is_loc,
+        is_los=is_los,
+        head_bits=head_bits,
+        unknown_outputs=unknown_outputs,
+    )
+    if indistinguishable:
+        _reject_compaction_indistinguishable(
+            indistinguishable, track_key, protocol_sim_rejections, blocked
         )
-        indistinguishable = [
-            fid for fid in passed_fault_ids if seen.get(fid, "definite") == "none"
-        ]
-        if indistinguishable:
-            _reject_compaction_indistinguishable(
-                indistinguishable, track_key, protocol_sim_rejections, blocked
-            )
-        possible = {
-            fid
-            for fid in possible | set(passed_fault_ids)
-            if seen.get(fid, "definite") == "possible"
-            or (fid in possible and seen.get(fid, "definite") == "definite")
-        }
-        passed_fault_ids = [
-            fid for fid in passed_fault_ids if seen.get(fid, "definite") == "definite"
-        ]
-    elif scan_ctx.compaction_map is not None and passed_fault_ids:
-        observable_ids = _check_compaction_distinguishable(
-            core,
-            scan_ctx,
-            scan_pattern,
-            generic_cell_map,
-            unsupported,
-            is_loc,
-            is_los,
-            head_bits,
-            active_rows,
-            generic_site_index,
-            passed_fault_ids,
-        )
-        indistinguishable = [
-            fid for fid in passed_fault_ids if fid not in observable_ids
-        ]
-        if indistinguishable:
-            _reject_compaction_indistinguishable(
-                indistinguishable, track_key, protocol_sim_rejections, blocked
-            )
-            passed_fault_ids = [
-                fid for fid in passed_fault_ids if fid in observable_ids
-            ]
 
     # The X engine: a possible detection is progress only for a fault not yet
     # possibly detected.
@@ -2790,7 +2942,7 @@ def run_progressive_scan_atpg(
         )
         if twin is not None
     ]
-    unresolved = {"hold": 0, "blackbox": 0, "compression": 0}
+    unresolved = {"hold": 0, "blackbox": 0, "unknown": 0, "compression": 0}
 
     generic_site_index = build_site_key_index(
         core, scan_ctx.generic_json, generic_cell_map, unsupported, bb
@@ -3000,10 +3152,10 @@ def run_progressive_scan_atpg(
     def untestable_by(row: _FaultRow, tier: SatTier, *, proven: bool) -> str | None:
         """What only keeps a fault the view can't test from a test: "hold" if
         the hold twin has one, "blackbox" if only the blackbox-transparent twin
-        has, or None. `proven`: SAT proved the view has no test (UNSAT), so None
-        means redundant; else (the X engine: a POSSIBLE solve whose candidate
-        earned no credit) a test exists for some value of the unknowns, and
-        what no twin settles is "blackbox" -- an unknown value blocks it."""
+        has, "unknown" (the X engine) if some value of an unknown no twin frees
+        would show it, or None. `proven`: SAT proved the view has no test
+        (UNSAT), so None means redundant; else (a POSSIBLE solve whose candidate
+        earned no credit) a test exists for some value of the unknowns."""
         unknown_blocks = not proven
         for label, twin in twins:
             verdict = _twin_result(
@@ -3030,19 +3182,27 @@ def run_progressive_scan_atpg(
                 continue
             if verdict != "UNSAT":
                 return label
-        return "blackbox" if unknown_blocks else None
+        # An unknown no twin frees -- a latch's or loop's state, a floating bus,
+        # an x bit -- not a blackbox: the blackbox twin makes those transparent.
+        return "unknown" if unknown_blocks else None
 
-    def settle_possible(row: _FaultRow, tier: SatTier) -> None:
+    def settle_possible(
+        row: _FaultRow, tier: SatTier, outcomes: dict[int, str]
+    ) -> None:
         """After a POSSIBLE solve (the X engine): a target its candidate left
         undetected -- graded where the good machine is unknown too -- is, like an
-        UNSAT fault, classified by what the twins free; never redundant."""
+        UNSAT fault, classified by what the twins free; never redundant. One only
+        an unknown blocks gets the SAT outcome "possible" in `outcomes`, which
+        the report reads (unknown_unresolved)."""
         if _fault_status(effective_db_path, row.fault_id) != "undetected":
             return
-        label = untestable_by(row, tier, proven=False) or "blackbox"
+        label = untestable_by(row, tier, proven=False) or "unknown"
         if label == "hold":
             core.mark_fault_hold_unresolved(effective_db_path, row.fault_id)
-        else:
+        elif label == "blackbox":
             core.mark_fault_blackbox_unresolved(effective_db_path, row.fault_id)
+        else:
+            outcomes[row.fault_id] = "possible"
         unresolved[label] += 1
 
     def random_key(vector: dict[str, bool], heads: dict[int, bool]) -> str:
@@ -3428,7 +3588,7 @@ def run_progressive_scan_atpg(
                     stats.protocol_no_progress_rounds += 1
                     if sat_possible:
                         # Graded already, with the pattern that made it.
-                        settle_possible(row, tier)
+                        settle_possible(row, tier, _sat_outcomes)
                     continue
                 candidate_counter += 1
                 vector_index = len(vectors) + 1
@@ -3467,7 +3627,7 @@ def run_progressive_scan_atpg(
                     )
                 fault_sim_seconds += time.perf_counter() - sim_started
                 if sat_possible:
-                    settle_possible(row, tier)
+                    settle_possible(row, tier, _sat_outcomes)
                 if accepted:
                     seen_patterns.add(key)
                     vectors.append(candidate)
@@ -3538,6 +3698,12 @@ def run_progressive_scan_atpg(
                         core.mark_fault_hold_unresolved(effective_db_path, fault_id)
                     elif untestable == "blackbox":
                         core.mark_fault_blackbox_unresolved(effective_db_path, fault_id)
+                    elif untestable == "unknown":
+                        # A twin shows it for some value of an unknown: not
+                        # redundant, only possibly testable; not targeted
+                        # again this run.
+                        _sat_outcomes[fault_id] = "possible"
+                        x_bounded.add(fault_id)
                     else:
                         core.mark_fault_redundant(
                             effective_db_path, fault_id, redundancy_model
@@ -3622,6 +3788,12 @@ def run_progressive_scan_atpg(
             "atpg   %d faults are testable only through a blackbox "
             "(blackbox_unresolved)",
             unresolved["blackbox"],
+        )
+    if unresolved["unknown"]:
+        log.info(
+            "atpg   %d faults are testable only for some value of an unknown no "
+            "scan test sets (unknown_unresolved)",
+            unresolved["unknown"],
         )
     if unresolved["compression"]:
         log.info(
@@ -3789,11 +3961,26 @@ def _grade_launch_candidate(
         for batch in result.get("batches", [])
         for lane in batch.get("lanes", [])
     ]
-    passed: set[int] = set()
-    for fault_id, lane in zip(sim_ids, lanes):
-        if str(lane.get("outcome")) == "pass":
-            passed.add(fault_id)
-    return passed
+    passed = [
+        fault_id
+        for fault_id, lane in zip(sim_ids, lanes)
+        if str(lane.get("outcome")) == "pass"
+    ]
+    # What a tester sees through the compactor, as the forward pass credited it.
+    seen, _, _ = _seen_through_compactor(
+        core,
+        scan_ctx,
+        scan_pattern,
+        generic_cell_map,
+        unsupported,
+        list(row_by_id.values()),
+        generic_site_index,
+        passed,
+        is_loc=is_loc,
+        is_los=is_los,
+        head_bits=head_bits,
+    )
+    return set(seen)
 
 
 def _grade_launch_candidate_x(
@@ -3881,13 +4068,34 @@ def _grade_launch_candidate_x(
         unknown_outputs,
         launch=_launch_kwargs(is_loc, is_los, head_bits),
     )
-    passed: set[int] = set()
-    for fault_id, lane in zip(sim_ids, lanes):
-        if str(lane["outcome"]) == "definite":
-            passed.add(fault_id)
-        elif str(lane["outcome"]) == "possible":
-            possible_out.add(fault_id)
-    return passed
+    passed = [
+        fault_id
+        for fault_id, lane in zip(sim_ids, lanes)
+        if str(lane["outcome"]) == "definite"
+    ]
+    possible = {
+        fault_id
+        for fault_id, lane in zip(sim_ids, lanes)
+        if str(lane["outcome"]) == "possible"
+    }
+    # What a tester sees through the compactor, as the forward pass credited it.
+    seen, seen_possible, _ = _seen_through_compactor(
+        core,
+        scan_ctx,
+        scan_pattern,
+        generic_cell_map,
+        unsupported,
+        list(row_by_id.values()),
+        generic_site_index,
+        passed,
+        possible,
+        is_loc=is_loc,
+        is_los=is_los,
+        head_bits=head_bits,
+        unknown_outputs=unknown_outputs,
+    )
+    possible_out.update(seen_possible)
+    return set(seen)
 
 
 def compact_run_scan_transition(

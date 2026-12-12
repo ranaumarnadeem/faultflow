@@ -340,7 +340,8 @@ def record_sat_outcomes(
     outcomes: dict[int, str],
     round_idx: int,
 ) -> None:
-    """UPSERT per-fault SAT outcomes (``"timeout"`` / ``"unknown"``) for the
+    """UPSERT per-fault SAT outcomes (``"timeout"`` / ``"unknown"``, or the X
+    engine's ``"possible"``: a test only for some value of an unknown) for the
     reason report. Caller owns the transaction (commits). No-op when empty.
     A later detection leaves the stale row in place; the report only reads
     outcomes for faults that are still ``status='undetected'``."""

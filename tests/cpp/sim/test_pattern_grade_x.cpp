@@ -128,3 +128,50 @@ TEST_CASE("With nothing unknown the X grade is the two-valued one", "[pattern_gr
   CHECK(tf.definite == first_detections(d.cg, faults, capture, launch, 1));
   CHECK(count(tf.possible) == 0);
 }
+
+TEST_CASE("X grading keeps the unknown inputs unknown in every cycle of a sequence",
+          "[pattern_grade_x]") {
+  // A sequential vector is graded on the whole-design X engine; its unknown inputs
+  // are unknown in each of its cycles, as the scalar reference reads them.
+  const GoldenRefSimX reference;
+  size_t definite = 0;
+  for (uint32_t seed = 41; seed <= 44; ++seed) {
+    INFO("seed " << seed);
+    const test::Design d = test::random_design(seed, 10, 90, 6, true);
+    std::set<int> unknown = some_inputs(d.cg, seed, 3);
+    for (int clock_or_control : {2, 3, 4}) {  // clk, se, rst_n: leave them known
+      unknown.erase(clock_or_control);
+    }
+    REQUIRE_FALSE(unknown.empty());
+    const auto rows = random_vectors(d.cg, 18, seed);
+    std::vector<TestVector> sequences;
+    for (size_t s = 0; s + 3 <= rows.size(); s += 3) {
+      TestVector sequence;
+      for (size_t c = 0; c < 3; ++c) {
+        TestCycle cycle;
+        cycle.inputs = rows[s + c].inputs;
+        sequence.cycles.push_back(cycle);
+      }
+      sequences.push_back(sequence);
+    }
+    const auto faults = active(d);
+    XRunOptions options;
+    options.unknown_inputs.assign(3, unknown);
+    size_t wrong = 0;
+    for (const TestVector& sequence : sequences) {
+      const auto first = first_detections_x(d.cg, faults, {sequence}, {}, unknown, 1);
+      const auto good = reference.simulate_sequence(d.cg, sequence, nullptr, options);
+      for (size_t i = 0; i < faults.size(); ++i) {
+        const XDetection want = classify_detection(
+            d.cg, good, reference.simulate_sequence(d.cg, sequence, &faults[i], options));
+        const XDetection got = first.definite[i] != kNotDetected   ? XDetection::DEFINITE
+                               : first.possible[i] != kNotDetected ? XDetection::POSSIBLE
+                                                                   : XDetection::NONE;
+        wrong += got != want;
+        definite += want == XDetection::DEFINITE;
+      }
+    }
+    CHECK(wrong == 0);
+  }
+  CHECK(definite > 0);
+}
