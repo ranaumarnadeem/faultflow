@@ -32,6 +32,7 @@ from faultflow.mbist.insert import (
     _read_back,
     _recheck,
     _refuse_unsupported,
+    has_tristate_driver,
 )
 from faultflow.mbist.jtag import (
     WARPTAP_MODULES,
@@ -160,10 +161,12 @@ def access_insert(
     out: Path,
     taken: Iterable[str] = (),
     cells: Sequence[Path] = (),
+    tristate: bool = False,
 ) -> InsertResult:
     """Put the controls of `spec` behind a TAP in the design under `top`, and its
     boundary register on its pins, writing `<top>_mbist.v`, its SDC, manifest, BSDL
-    and, with controls, ICL, setup program and PDL into `out`."""
+    and, with controls, ICL, setup program and PDL into `out`. `tristate`: the
+    design may drive a pad through a tri-state driver (the X engine's)."""
     if spec.reset is None:
         raise InsertError("mbist-insert needs the chip reset: reset: {port, active}")
     if spec.jtag is None:
@@ -171,7 +174,7 @@ def access_insert(
     out.mkdir(parents=True, exist_ok=True)
     work = out / "work"
     design = elaborate(spec.design, top, workdir=work / "design", cells=cells)
-    _refuse_unsupported(design.netlist)
+    _refuse_unsupported(design.netlist, tristate=tristate)
     modules: Modules = design.netlist["modules"]
     taken_names = set(taken)
     check_names(modules, top, taken_names)
@@ -277,4 +280,5 @@ def access_insert(
         setup=setup,
         controls=spec.controls,
         access_pdl=pdl,
+        has_tristate=has_tristate_driver(design.netlist),
     )

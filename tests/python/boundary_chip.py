@@ -48,6 +48,19 @@ def skip_unless_boundary_warptap() -> None:
     pytest.skip(message)
 
 
+def skip_unless_inout_warptap() -> None:
+    """Skip unless warptap's two-state register also serves an inout pad."""
+    skip_unless_boundary_warptap()
+    from warptap import bsr_model  # type: ignore[import-not-found]
+
+    if hasattr(bsr_model.TwoStateBoundaryRegister, "set_pad"):
+        return
+    message = "needs warptap with inout pads in its two-state boundary register"
+    if os.environ.get("FAULTFLOW_REQUIRE_BOUNDARY") == "1":
+        pytest.fail(message)
+    pytest.skip(message)
+
+
 def skip_unless_tools() -> None:
     from faultflow.runner.runner import _load_core
 
@@ -81,10 +94,13 @@ def shared_flow(
 
 
 def flow(
-    tmp_path_factory: pytest.TempPathFactory, insertion: str, steps=STEPS
+    tmp_path_factory: pytest.TempPathFactory,
+    insertion: str,
+    steps=STEPS,
+    extra: str = "",
 ) -> tuple[Path, Any]:
     """Insert ``insertion`` (a file of the access chip) and run ``steps``; returns the
-    output directory and the chip's config."""
+    output directory and the chip's config. ``extra``: more of its base config."""
     from faultflow.mbist.insert import insert_command
 
     skip_unless_tools()
@@ -92,7 +108,8 @@ def flow(
     shutil.copytree(CHIP, tmp / "chip")
     base = tmp / "chip.ofs"
     base.write_text(
-        f"[design]\ncell_lib = {CELL_MAP}\nliberty = {LIBERTY}\n\n[scan]\nchains = 2\n",
+        f"[design]\ncell_lib = {CELL_MAP}\nliberty = {LIBERTY}\n\n[scan]\nchains = 2\n"
+        f"{extra}",
         encoding="utf-8",
     )
     out = tmp / "out"

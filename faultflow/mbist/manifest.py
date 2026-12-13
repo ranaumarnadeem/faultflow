@@ -210,10 +210,12 @@ def chip_manifest(
     reset: ResetSpec | None = None,
     icl: Path | None = None,
     bsdl: Path | None = None,
+    bist_program: Path | None = None,
 ) -> dict[str, Any]:
     """The manifest for the inserted chip, its paths relative to `root` (the
     directory it is written to). With JTAG, `top_cells` are the top module's
-    cells and `reset` the chip reset."""
+    cells and `reset` the chip reset; `bist_program` is the BIST run as the
+    program `ff.py jtag` grades."""
     instances = _instances(shells, rtl, root)
     data: dict[str, Any] = {
         "format": MANIFEST_FORMAT,
@@ -247,4 +249,6 @@ def chip_manifest(
         }
         if jtag.boundary is not None:
             data["test_access"]["boundary_register"] = _boundary_register(jtag.boundary)
+        if bist_program is not None:
+            data["test_access"]["bist_program"] = _relative(bist_program, root)
     return data

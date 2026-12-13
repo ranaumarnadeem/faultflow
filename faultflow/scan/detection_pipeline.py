@@ -10,7 +10,7 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field, replace
 from multiprocessing import get_context
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from faultflow.atpg import VectorSet
 from faultflow.config import (
@@ -43,12 +43,14 @@ from faultflow.runner.progressive_atpg import (
     _escalation_headroom,
     _fault_counts,
     _live_detected,
+    _possible_count,
     _random_stop_reached,
     _should_stall,
     pattern_key,
     schedule_key,
     tier_for,
 )
+from faultflow.runner.compaction import ProtocolRegrade
 from faultflow.runner.runner import RunnerError
 from faultflow.scan.atpg_view import (
     PPI_PREFIX,
@@ -99,8 +101,10 @@ from faultflow.scan.x_mask import (
     XMask,
     apply_x_mask,
     compute_x_mask,
+    instance_output_nets,
     launch_mode_key,
     recorded_x_mask,
+    unmarked_unknown_ties,
     x_source_nets,
 )
 from faultflow.testpoint.preflight import PreflightData, run_preflight
@@ -189,6 +193,10 @@ class ScanPipelineContext:
     # The test setup program ([scan] test_setup, faultflow.scan.setup): every
     # pattern starts with it (_serialize). Empty: none.
     setup: tuple[SetupCycle, ...] = ()
+    # The X engine ([simulation] engine = x): the generic netlist's nets its scan
+    # protocol holds unknown in every cycle -- the outputs of the blackboxes whose
+    # value is unknown (cfg.blackbox_x_instances). Empty two-valued.
+    x_unknown_nets: tuple[int, ...] = ()
     # The view's capture sets (faultflow.scan.capture_sets): with more than one,
     # each pattern pulses the one its select inputs pick (_serialize). Empty or
     # one: every clock.
@@ -202,6 +210,14 @@ class _FaultRow:
     fault_type: str
     net_index: int = -1
     net_id: int = -1
+    # 'undetected', or (the X engine) 'possible': still a target.
+    status: str = "undetected"
+
+
+def _x_engine(ctx: ScanPipelineContext) -> bool:
+    """The campaign runs on the X engine ([simulation] engine = x): unknown values
+    are simulated (x_mask.mark_unknown_ties), not masked."""
+    return ctx.cfg.simulation.engine == "x"
 
 
 def _scan_reset_pi_holds(
@@ -330,6 +346,15 @@ def build_scan_pipeline_context(
             cfg.compaction.channels,
             build_compactor_fanout(cfg.compaction.channels, num_scan_out_chains),
         )
+    x_unknown_nets: tuple[int, ...] = ()
+    if cfg.simulation.engine == "x" and cfg.blackbox_x_instances:
+        _, generic_module = _top_module(
+            json.loads(Path(generic_json).read_text(encoding="utf-8")),
+            str(manifest.get("top", cfg.top)),
+        )
+        x_unknown_nets = tuple(
+            instance_output_nets(generic_module, cfg.blackbox_x_instances)
+        )
     return ScanPipelineContext(
         cfg=cfg,
         manifest=manifest,
@@ -356,6 +381,7 @@ def build_scan_pipeline_context(
         wrapper=wrapper,
         wrapper_scope=wrapper_scope,
         setup=tuple(setup),
+        x_unknown_nets=x_unknown_nets,
         capture_sets=tuple(tuple(members) for members in capture_sets),
     )
 
@@ -379,6 +405,20 @@ def _require_x_mask(
     if not x_source_nets(module, x_instances):
         return
     recorded = recorded_x_mask(view, top)
+    if _x_engine(scan_ctx):
+        # The X engine reads every unknown value from the view's marked ties;
+        # a cone mask would hide what it simulates.
+        unmarked = unmarked_unknown_ties(module, x_instances)
+        if unmarked or recorded or not scan_ctx.x_mask.x_engine:
+            raise ScanError(
+                "the scan ATPG view of an X-engine campaign must mark every tie of "
+                "an unknown value (faultflow.scan.x_mask.mark_unknown_ties) and "
+                "mask nothing"
+                + (f"; unmarked: {', '.join(unmarked[:5])}" if unmarked else "")
+            )
+        return
+    if scan_ctx.x_mask.x_engine:
+        raise ScanError("an X-engine X mask in a two-valued campaign")
     if recorded is None:
         raise ScanError(
             "the scan ATPG view has blackbox outputs of unknown value but no X "
@@ -393,13 +433,15 @@ def _require_x_mask(
 
 
 def _active_fault_rows(conn: sqlite3.Connection, campaign_id: int) -> list[_FaultRow]:
+    # A possibly detected fault (the X engine's) is still a target: a later
+    # pattern may detect it definitely. A two-valued campaign has none.
     rows = conn.execute(
         """
-        SELECT id, fault_site_key, fault_type, net_id,
+        SELECT id, fault_site_key, fault_type, net_id, status,
                COALESCE(atpg_compiled_net_index, compiled_net_index) AS net_index
         FROM faults
         WHERE campaign_id = ?
-          AND status = 'undetected'
+          AND status IN ('undetected', 'possible')
           AND exclusion = 'none'
           AND collapsed_into IS NULL
           AND protocol_unresolved = 0
@@ -418,9 +460,19 @@ def _active_fault_rows(conn: sqlite3.Connection, campaign_id: int) -> list[_Faul
             fault_type=str(row["fault_type"]),
             net_index=int(row["net_index"]),
             net_id=int(row["net_id"]),
+            status=str(row["status"]),
         )
         for row in rows
     ]
+
+
+def _fault_status(db_path: str, fault_id: int) -> str:
+    """A fault's status column now."""
+    with connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT status FROM faults WHERE id = ?", (fault_id,)
+        ).fetchone()
+    return str(row["status"]) if row is not None else ""
 
 
 def _cone_size_map(
@@ -446,18 +498,20 @@ def _cone_size_map(
     return {int(fault_id): int(size) for fault_id, size in sizes.items()}
 
 
-def _detected_fault_rows(conn: sqlite3.Connection, campaign_id: int) -> list[_FaultRow]:
+def _detected_fault_rows(
+    conn: sqlite3.Connection, campaign_id: int, status: str = "detected"
+) -> list[_FaultRow]:
     rows = conn.execute(
         """
         SELECT id, fault_site_key, fault_type
         FROM faults
         WHERE campaign_id = ?
-          AND status = 'detected'
+          AND status = ?
           AND exclusion = 'none'
           AND collapsed_into IS NULL
         ORDER BY id
         """,
-        (campaign_id,),
+        (campaign_id, status),
     ).fetchall()
     return [
         _FaultRow(
@@ -590,26 +644,37 @@ def _boundary_pin_sites(
     )
 
 
-def _observed_outputs(ctx: ScanPipelineContext) -> list[str]:
+def _observed_outputs(
+    ctx: ScanPipelineContext, unknown: Collection[str] = ()
+) -> list[str]:
     """The functional outputs a test may compare: all but the ones a blackbox
-    output's unknown value reaches."""
-    return [p for p in ctx.functional_output_order if p not in ctx.x_mask.outputs]
+    output's unknown value reaches -- by the cone mask, or (the X engine) the
+    pattern's `unknown` outputs."""
+    return [
+        p
+        for p in ctx.functional_output_order
+        if p not in ctx.x_mask.outputs and p not in unknown
+    ]
 
 
 def _serialize(
-    ctx: ScanPipelineContext, serialize_input: dict[str, bool]
+    ctx: ScanPipelineContext,
+    serialize_input: dict[str, bool],
+    unknown: Collection[str] = (),
 ) -> ScanPattern:
-    """serialize_vector, with the X-masked expected bits marked don't-care, the
-    held inputs, which the view ties rather than lists, at their values, the
-    test setup program, the preamble that settles the non-scan flops the scan
-    clock settles, and, testing the reset, the reset holds while the chains
-    shift."""
+    """serialize_vector, with the X-masked expected bits marked don't-care --
+    on the X engine, the outputs and scan flops (`unknown`, PPO ports) the view
+    computes X for this pattern -- the held inputs, which the view ties rather
+    than lists, at their values, the test setup program, the preamble that
+    settles the non-scan flops the scan clock settles, and, testing the reset,
+    the reset holds while the chains shift."""
+    unknown = frozenset(unknown)
     pattern = serialize_vector(
         {**serialize_input, **ctx.input_holds},
         ctx.pseudo_port_map,
         ctx.manifest,
-        masked_ppo_ports=ctx.x_mask.ppo_ports,
-        masked_outputs=ctx.x_mask.outputs,
+        masked_ppo_ports=ctx.x_mask.ppo_ports | unknown,
+        masked_outputs=ctx.x_mask.outputs | unknown,
         capture_sets=ctx.capture_sets,
     )
     preamble = ctx.nonscan.preamble if ctx.nonscan is not None else 0
@@ -942,7 +1007,8 @@ def _build_hold_twin(
     _, module = _top_module(view, top)
     module.get("attributes", {}).pop(UNOBSERVED_NETS_ATTR, None)
     x_instances = scan_ctx.cfg.blackbox_x_instances
-    if x_instances:
+    # On the X engine the blackbox ties stay marked unknown; nothing to mask.
+    if x_instances and not _x_engine(scan_ctx):
         twin_path.write_text(json.dumps(view) + "\n", encoding="utf-8")
         mask = compute_x_mask(
             core,
@@ -1005,7 +1071,7 @@ def _build_blackbox_twin(
     )
 
 
-def _testable_on_twin(
+def _twin_result(
     core: Any,
     twin: _Twin,
     *,
@@ -1022,14 +1088,15 @@ def _testable_on_twin(
     los_couple_ports: list[tuple[str, str]],
     los_head_ports: list[str],
     los_selects: dict[str, int] | None = None,
-) -> bool:
+) -> str:
     """Re-solve a fault that is UNSAT in the scan ATPG view on a twin of it,
-    where what the view ties is free and what it leaves unread observed: False
-    only if it is UNSAT there too. SAT means only what the twin frees could test
-    it: the holds (Tessent's AU.PC), or a blackbox (AU.BB). TIMEOUT and UNKNOWN
-    also return True -- whether such a fault is redundant is unknown, a
+    where what the view ties is free and what it leaves unread observed, and
+    return the solve's result. Anything but UNSAT means only what the twin
+    frees could test it: the holds (Tessent's AU.PC), or a blackbox (AU.BB) --
+    TIMEOUT and UNKNOWN too: whether such a fault is redundant is unknown, a
     redundant verdict needs a proof, and the fault is untestable in the scan
-    view either way."""
+    view either way. POSSIBLE (the X engine): with what the twin frees, still
+    only for some value of an unknown it doesn't free."""
     index = twin.net_index_by_site[site_key]
     if los:
         solved = core.solve_scan_los_transition_fault_atpg(
@@ -1072,7 +1139,7 @@ def _testable_on_twin(
             unsupported,
             net_index_override=index,
         )
-    return str(solved["result"]) != "UNSAT"
+    return str(solved["result"])
 
 
 def _fault_has_raw_scan_diff(diff_unload_seqs: dict[int, list[bool]]) -> bool:
@@ -1264,6 +1331,597 @@ def _materialize_reduced_outputs(
     return materialized
 
 
+def _materialize_reduced_outputs_x(
+    core: Any,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    vector: dict[str, bool],
+    input_order: list[str],
+    functional_output_order: list[str],
+    pseudo_port_map: dict[str, dict[str, Any]],
+    unsupported: str,
+    unknown_inputs: Collection[str] = (),
+    launch_vector: dict[str, bool] | None = None,
+) -> tuple[dict[str, bool], frozenset[str]]:
+    """_materialize_reduced_outputs on the X engine: also the outputs (functional
+    and PPO ports) the view's unknown values make X for this vector, False in the
+    returned values. Those are don't-care in the pattern, no observation.
+    `unknown_inputs`: inputs unknown whatever their value in `vector` (a LOC
+    capture's pseudo-inputs whose launch-frame next state is X).
+    `launch_vector`: `vector` is a transition's capture frame and this its launch:
+    the outputs are the capture sample of the pair, as the two-frame grade
+    (compaction_pair_detections_preloaded_x) sees them -- a latch the capture
+    closes keeps its launch-frame value, not the X it powers up to."""
+    ppo_order = [
+        str(entry["ppo_port"])
+        for _, entry in sorted(pseudo_port_map.items())
+        if entry.get("ppo_port") is not None
+    ]
+    output_order = [*functional_output_order, *ppo_order]
+    filled = dict(vector)
+    for name in input_order:
+        filled.setdefault(name, False)
+    if launch_vector is not None:
+        launch = dict(launch_vector)
+        for name in input_order:
+            launch.setdefault(name, False)
+        samples = [
+            core.fault_free_pair_outputs_x(
+                reduced_json_path,
+                reduced_cell_map,
+                launch,
+                filled,
+                input_order,
+                output_order,
+                unsupported,
+                capture_unknown=sorted(unknown_inputs),
+            )
+        ]
+    else:
+        samples = list(
+            core.fault_free_outputs_x(
+                reduced_json_path,
+                reduced_cell_map,
+                [filled],
+                input_order,
+                output_order,
+                unsupported,
+                unknown_inputs=sorted(unknown_inputs),
+            )
+        )
+    if len(samples) != 1:
+        raise RunnerError(
+            "simulator_error: reduced fault-free simulation returned "
+            f"{len(samples)} samples for one candidate"
+        )
+    materialized = dict(filled)
+    unknown: set[str] = set()
+    for name, value in dict(samples[0]).items():
+        if value is None:
+            unknown.add(str(name))
+        materialized[str(name)] = bool(value)
+    return materialized, frozenset(unknown)
+
+
+def _protocol_faults_x(
+    core: Any,
+    scan_ctx: ScanPipelineContext,
+    scan_pattern: ScanPattern,
+    generic_cell_map: str,
+    unsupported: str,
+    specs: list[tuple[int, int]],
+    unknown_outputs: Collection[str],
+    *,
+    capture_diffs: bool = False,
+    launch: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """The X engine's scan protocol grade of `specs` ((generic compiled index,
+    0/1) stuck-ats, or transitions under a `launch`) under `scan_pattern`, one
+    lane dict per spec in order: "outcome" definite / possible / none, and with
+    `capture_diffs` the per-lane "po_outcome", "diff_unload_seqs" and
+    "faulty_unknown_seqs". Every flop powers up unknown, the unknown blackboxes'
+    outputs stay unknown, and what the pattern leaves don't-care (the view's X
+    outputs, its unload_mask) is not compared. `launch`: _launch_kwargs, for a
+    transition pattern (a lane credited only with its launch known)."""
+    kwargs = _protocol_fault_sim_kwargs(scan_ctx, scan_pattern)
+    kwargs["functional_output_ports"] = _observed_outputs(scan_ctx, unknown_outputs)
+    kwargs.update(launch or {})
+    result = dict(
+        core.simulate_scan_protocol_faults_x(
+            str(scan_ctx.generic_json),
+            generic_cell_map,
+            faults=specs,
+            unsupported_policy=unsupported,
+            sim_threads=resolve_sim_threads(scan_ctx.cfg.simulation.sim_threads),
+            capture_diffs=capture_diffs,
+            unknown_nets=list(scan_ctx.x_unknown_nets),
+            **kwargs,
+        )
+    )
+    lanes = [dict(lane) for lane in result.get("lanes", [])]
+    if len(lanes) != len(specs):
+        raise RunnerError("X scan protocol grade returned a lane count mismatch")
+    return lanes
+
+
+def _load_active_ids(
+    core: Any,
+    scan_ctx: ScanPipelineContext,
+    generic_cell_map: str,
+    unsupported: str,
+    active_rows: list[_FaultRow],
+    generic_site_index: dict[str, int],
+    fault_ids: Collection[int],
+) -> list[int]:
+    """Of `fault_ids` (stuck-ats), sorted, the ones the X scan protocol runs in
+    the load (core.scan_load_active_x): off the scan path, in a graph holding a
+    latch or a loop. None in any other graph. A fault with no generic site index
+    isn't one."""
+    row_by_id = {row.fault_id: row for row in active_rows}
+    ids: list[int] = []
+    nets: list[int] = []
+    for fault_id in sorted(fault_ids):
+        row = row_by_id.get(fault_id)
+        index = generic_site_index.get(row.fault_site_key) if row else None
+        if index is not None:
+            ids.append(fault_id)
+            nets.append(index)
+    if not nets:
+        return []
+    flags = core.scan_load_active_x(
+        str(scan_ctx.generic_json),
+        generic_cell_map,
+        nets=nets,
+        unsupported_policy=unsupported,
+        blackbox_instances=list(scan_ctx.cfg.blackbox_instances),
+    )
+    return [fault_id for fault_id, on in zip(ids, flags) if on]
+
+
+def _compaction_fold_x(
+    lane: dict[str, Any],
+    golden_unknown: dict[int, list[bool]],
+    fanout: list[list[int]],
+    max_chain_length: int,
+    unload_mask: dict[int, list[bool]] | None,
+) -> str:
+    """_compaction_diff_observable on the X engine, for one lane: "definite" if a
+    compacted output bit has a known good and a known, different faulty value
+    (or a functional output does), "possible" if none does but one has a known
+    good and an X faulty value, else "none". A compacted bit is known when every
+    chain bit it folds in is known and compared."""
+    if str(lane.get("outcome", "none")) == "none":
+        # Nothing compared shows the fault. (A compacted bit can't show what no
+        # chain bit does; and a transition lane whose launch the good machine
+        # doesn't hold known keeps its unload differences, credited nowhere.)
+        return "none"
+    po = str(lane.get("po_outcome", "none"))
+    if po == "definite":
+        return "definite"
+    diff = {int(k): list(v) for k, v in dict(lane.get("diff_unload_seqs", {})).items()}
+    faulty_x = {
+        int(k): list(v) for k, v in dict(lane.get("faulty_unknown_seqs", {})).items()
+    }
+    mask = unload_mask or {}
+
+    def bit(table: dict[int, list[bool]], chain_id: int, cycle: int) -> bool:
+        bits = table.get(chain_id)
+        return bool(bits and cycle < len(bits) and bits[cycle])
+
+    def compared(chain_id: int, cycle: int) -> bool:
+        bits = mask.get(chain_id)
+        return bits is None or cycle >= len(bits) or bits[cycle]
+
+    best = "possible" if po == "possible" else "none"
+    for cycle in range(max_chain_length):
+        for row in fanout:
+            if not all(
+                compared(c, cycle) and not bit(golden_unknown, c, cycle) for c in row
+            ):
+                continue  # the good compacted bit is unknown or don't-care
+            if any(bit(faulty_x, c, cycle) for c in row):
+                best = "possible"
+                continue
+            if sum(bit(diff, c, cycle) for c in row) % 2 == 1:
+                return "definite"
+    return best
+
+
+def _check_compaction_distinguishable_x(
+    core: Any,
+    scan_ctx: ScanPipelineContext,
+    scan_pattern: ScanPattern,
+    generic_cell_map: str,
+    unsupported: str,
+    active_rows: list[_FaultRow],
+    generic_site_index: dict[str, int],
+    fault_ids: list[int],
+    unknown_outputs: Collection[str],
+    launch: dict[str, Any] | None = None,
+) -> dict[int, str]:
+    """_check_compaction_distinguishable on the X engine: per fault of
+    `fault_ids`, what a tester sees through the compactor -- "definite",
+    "possible" or "none" (_compaction_fold_x). A fault with no generic site
+    index passes as "definite" (under-flag, as the two-valued check does).
+    `launch`: _launch_kwargs, for a transition pattern."""
+    assert scan_ctx.compaction_map is not None
+    row_by_id = {row.fault_id: row for row in active_rows}
+    ids: list[int] = []
+    specs: list[tuple[int, int]] = []
+    for fault_id in fault_ids:
+        row = row_by_id.get(fault_id)
+        cidx = generic_site_index.get(row.fault_site_key) if row else None
+        if row is None or cidx is None:
+            continue
+        ids.append(fault_id)
+        specs.append((cidx, fault_type_to_sa_code(row.fault_type)))
+    verdict = {fault_id: "definite" for fault_id in fault_ids}
+    if not specs:
+        return verdict
+    kwargs = _protocol_fault_sim_kwargs(scan_ctx, scan_pattern)
+    kwargs["functional_output_ports"] = _observed_outputs(scan_ctx, unknown_outputs)
+    kwargs.update(launch or {})
+    result = dict(
+        core.simulate_scan_protocol_faults_x(
+            str(scan_ctx.generic_json),
+            generic_cell_map,
+            faults=specs,
+            unsupported_policy=unsupported,
+            sim_threads=resolve_sim_threads(scan_ctx.cfg.simulation.sim_threads),
+            capture_diffs=True,
+            unknown_nets=list(scan_ctx.x_unknown_nets),
+            **kwargs,
+        )
+    )
+    golden_unknown = {
+        int(chain): [bit is None for bit in bits]
+        for chain, bits in dict(result.get("golden_unload_seqs", {})).items()
+    }
+    max_chain_length = int(scan_ctx.manifest.get("max_chain_length", 0))
+    for fault_id, lane in zip(ids, result.get("lanes", [])):
+        verdict[fault_id] = _compaction_fold_x(
+            dict(lane),
+            golden_unknown,
+            scan_ctx.compaction_map.fanout,
+            max_chain_length,
+            scan_pattern.unload_mask,
+        )
+    return verdict
+
+
+def _seen_through_compactor(
+    core: Any,
+    scan_ctx: ScanPipelineContext,
+    scan_pattern: ScanPattern,
+    generic_cell_map: str,
+    unsupported: str,
+    rows: list[_FaultRow],
+    site_index: dict[str, int],
+    passed: Sequence[int],
+    possible: Collection[int] = (),
+    *,
+    is_loc: bool = False,
+    is_los: bool = False,
+    head_bits: dict[int, bool] | None = None,
+    unknown_outputs: Collection[str] = (),
+) -> tuple[list[int], set[int], list[int]]:
+    """What a tester sees of a pattern's detections through ``scan_ctx``'s XOR
+    compactor: (the ``passed`` faults it still detects, in their order; the
+    possibly detected ones -- on the X engine a ``passed`` one an unknown folds into,
+    and a ``possible`` one still possibly or better seen; the ``passed`` ones it
+    loses altogether). Without a compactor, or with nothing to check, as they are.
+    The forward pass and every compaction regrade credit through it."""
+    head_bits = head_bits or {}
+    if scan_ctx.compaction_map is None:
+        return list(passed), set(possible), []
+    if _x_engine(scan_ctx):
+        if not passed and not possible:
+            return [], set(), []
+        # No better than the protocol saw, and no better than the compacted bits
+        # show -- an X folded into a bit makes it unknown.
+        seen = _check_compaction_distinguishable_x(
+            core,
+            scan_ctx,
+            scan_pattern,
+            generic_cell_map,
+            unsupported,
+            rows,
+            site_index,
+            [*passed, *sorted(possible)],
+            unknown_outputs,
+            _launch_kwargs(is_loc, is_los, head_bits) if is_loc or is_los else None,
+        )
+        verdict = {fid: seen.get(fid, "definite") for fid in [*passed, *possible]}
+        return (
+            [fid for fid in passed if verdict[fid] == "definite"],
+            {
+                fid
+                for fid in {*possible, *passed}
+                if verdict[fid] == "possible"
+                or (fid in possible and verdict[fid] == "definite")
+            },
+            [fid for fid in passed if verdict[fid] == "none"],
+        )
+    if not passed:
+        return [], set(possible), []
+    observable = _check_compaction_distinguishable(
+        core,
+        scan_ctx,
+        scan_pattern,
+        generic_cell_map,
+        unsupported,
+        is_loc,
+        is_los,
+        head_bits,
+        rows,
+        site_index,
+        list(passed),
+    )
+    return (
+        [fid for fid in passed if fid in observable],
+        set(possible),
+        [fid for fid in passed if fid not in observable],
+    )
+
+
+def _vector_scan_pattern(
+    core: Any,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    vector: dict[str, bool],
+    input_order: list[str],
+    unsupported: str,
+) -> tuple[ScanPattern, frozenset[str]]:
+    """A reduced stuck-at vector's scan pattern, as the forward pass builds it
+    (decompressed with a decompressor), and the functional outputs it leaves
+    unknown (the X engine's; none on the two-valued one)."""
+    unknown_outputs: frozenset[str] = frozenset()
+    if _x_engine(scan_ctx):
+        materialized, unknown_outputs = _materialize_reduced_outputs_x(
+            core,
+            reduced_json_path,
+            reduced_cell_map,
+            vector,
+            input_order,
+            scan_ctx.functional_output_order,
+            scan_ctx.pseudo_port_map,
+            unsupported,
+        )
+    else:
+        materialized = _materialize_reduced_outputs(
+            core,
+            reduced_json_path,
+            reduced_cell_map,
+            vector,
+            input_order,
+            scan_ctx.functional_output_order,
+            scan_ctx.pseudo_port_map,
+            unsupported,
+        )
+    pattern = _serialize(scan_ctx, materialized, unknown_outputs)
+    if scan_ctx.decompressor is not None:
+        pattern = _decompressed(scan_ctx, vector, pattern, {})
+    return pattern, unknown_outputs
+
+
+def compactor_visibility(
+    core: Any,
+    *,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    generic_cell_map: str,
+    unsupported: str,
+    input_order: list[str],
+    targets: Sequence[_FaultRow],
+) -> Callable[[dict[str, bool], set[int]], set[int]] | None:
+    """Scan stuck-at compaction's view of a compactor (runner.compaction.compact_run's
+    ``visible``): of the ``targets`` a reduced vector keeps, those a tester sees
+    through ``scan_ctx``'s XOR compactor -- a detected one definitely, a possibly
+    detected one (the X engine's) at least possibly -- built and graded as the
+    forward pass builds and grades the vector's pattern. None without a compactor:
+    the view's regrade is then the whole story."""
+    if scan_ctx.compaction_map is None:
+        return None
+    rows = list(targets)
+    possible_ids = {row.fault_id for row in rows if row.status == "possible"}
+    site_index = build_site_key_index(
+        core,
+        scan_ctx.generic_json,
+        generic_cell_map,
+        unsupported,
+        scan_ctx.cfg.blackbox_instances,
+    )
+
+    def visible(vector: dict[str, bool], kept: set[int]) -> set[int]:
+        if not kept:
+            return set()
+        pattern, unknown_outputs = _vector_scan_pattern(
+            core,
+            scan_ctx,
+            reduced_json_path,
+            reduced_cell_map,
+            vector,
+            input_order,
+            unsupported,
+        )
+        passed, possible, _ = _seen_through_compactor(
+            core,
+            scan_ctx,
+            pattern,
+            generic_cell_map,
+            unsupported,
+            rows,
+            site_index,
+            sorted(kept - possible_ids),
+            sorted(kept & possible_ids),
+            unknown_outputs=unknown_outputs,
+        )
+        # A detected target needs a definite detection; a possible one either.
+        return set(passed) | (possible & possible_ids)
+
+    return visible
+
+
+def campaign_compactor_visibility(
+    core: Any,
+    *,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    generic_cell_map: str,
+    unsupported: str,
+    input_order: list[str],
+    db_path: str,
+    campaign_id: int,
+) -> Callable[[dict[str, bool], set[int]], set[int]] | None:
+    """compactor_visibility over the campaign's credited faults: its detected and
+    (the X engine's) possibly detected ones. None without a compactor."""
+    if scan_ctx.compaction_map is None:
+        return None
+    with connect(db_path) as conn:
+        init_schema(conn)
+        targets = [
+            replace(row, status=status)
+            for status in ("detected", "possible")
+            for row in _detected_fault_rows(conn, campaign_id, status=status)
+        ]
+    return compactor_visibility(
+        core,
+        scan_ctx=scan_ctx,
+        reduced_json_path=reduced_json_path,
+        reduced_cell_map=reduced_cell_map,
+        generic_cell_map=generic_cell_map,
+        unsupported=unsupported,
+        input_order=input_order,
+        targets=targets,
+    )
+
+
+def load_regrade(
+    core: Any,
+    *,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    generic_cell_map: str,
+    unsupported: str,
+    input_order: list[str],
+    targets: Sequence[_FaultRow],
+) -> ProtocolRegrade | None:
+    """Scan stuck-at compaction's protocol regrade (runner.compaction.compact_run's
+    ``protocol``), on the X engine: of the ``targets``, those the X scan protocol
+    runs in the load (_load_active_ids), and their outcome there under a vector.
+    The forward pass sends a possible detection of one on the reduced view to the
+    protocol, which finds it definite, possible or none (the view powers each
+    latch and loop up unknown at the capture; the load leaves a value there), so
+    compaction decides it the same way. The vector's pattern is built as the
+    forward pass builds it; with a decompressor its channel words are solved
+    from the vector, as compactor_visibility's are. None on the two-valued
+    engine, or with no such target (no latch or loop)."""
+    if not _x_engine(scan_ctx) or not targets:
+        return None
+    rows = list(targets)
+    site_index = build_site_key_index(
+        core,
+        scan_ctx.generic_json,
+        generic_cell_map,
+        unsupported,
+        scan_ctx.cfg.blackbox_instances,
+    )
+    decided = frozenset(
+        _load_active_ids(
+            core,
+            scan_ctx,
+            generic_cell_map,
+            unsupported,
+            rows,
+            site_index,
+            [row.fault_id for row in rows],
+        )
+    )
+    if not decided:
+        return None
+    row_by_id = {row.fault_id: row for row in rows}
+
+    def grade(
+        vector: dict[str, bool], fault_ids: set[int]
+    ) -> tuple[set[int], set[int]]:
+        ids = sorted(fault_ids & decided)
+        if not ids:
+            return set(), set()
+        pattern, unknown_outputs = _vector_scan_pattern(
+            core,
+            scan_ctx,
+            reduced_json_path,
+            reduced_cell_map,
+            vector,
+            input_order,
+            unsupported,
+        )
+        specs = [
+            (
+                site_index[row_by_id[fault_id].fault_site_key],
+                fault_type_to_sa_code(row_by_id[fault_id].fault_type),
+            )
+            for fault_id in ids
+        ]
+        lanes = _protocol_faults_x(
+            core,
+            scan_ctx,
+            pattern,
+            generic_cell_map,
+            unsupported,
+            specs,
+            unknown_outputs,
+        )
+        outcomes = {
+            fault_id: str(lane["outcome"]) for fault_id, lane in zip(ids, lanes)
+        }
+        return (
+            {fault_id for fault_id, o in outcomes.items() if o == "definite"},
+            {fault_id for fault_id, o in outcomes.items() if o == "possible"},
+        )
+
+    return ProtocolRegrade(decided, grade)
+
+
+def campaign_load_regrade(
+    core: Any,
+    *,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    generic_cell_map: str,
+    unsupported: str,
+    input_order: list[str],
+    db_path: str,
+    campaign_id: int,
+) -> ProtocolRegrade | None:
+    """load_regrade over the campaign's credited faults: its detected and possibly
+    detected ones. None on the two-valued engine."""
+    if not _x_engine(scan_ctx):
+        return None
+    with connect(db_path) as conn:
+        init_schema(conn)
+        targets = [
+            replace(row, status=status)
+            for status in ("detected", "possible")
+            for row in _detected_fault_rows(conn, campaign_id, status=status)
+        ]
+    return load_regrade(
+        core,
+        scan_ctx=scan_ctx,
+        reduced_json_path=reduced_json_path,
+        reduced_cell_map=reduced_cell_map,
+        generic_cell_map=generic_cell_map,
+        unsupported=unsupported,
+        input_order=input_order,
+        targets=targets,
+    )
+
+
 def _derive_loc_capture(
     materialized_launch: dict[str, bool],
     launch_vector: dict[str, bool],
@@ -1292,6 +1950,31 @@ def _derive_loc_capture(
                 launch_vector.get(str(entry["ppi_port"]), False)
             )
     return capture
+
+
+def _loc_capture_unknown(
+    launch_unknown: Collection[str], pseudo_port_map: dict[str, dict[str, Any]]
+) -> frozenset[str]:
+    """The X engine's LOC capture: the pseudo-inputs whose launch-frame next
+    state (their PPO) the launch leaves unknown -- unknown in the capture frame
+    (_derive_loc_capture gives them a placeholder False)."""
+    return frozenset(
+        str(entry["ppi_port"])
+        for entry in pseudo_port_map.values()
+        if entry.get("ppo_port") is not None
+        and str(entry["ppo_port"]) in launch_unknown
+    )
+
+
+def _launch_kwargs(
+    is_loc: bool, is_los: bool, head_bits: dict[int, bool]
+) -> dict[str, Any]:
+    """A transition pattern's launch, as the scan protocol bindings take it."""
+    return {
+        "loc_two_capture": is_loc,
+        "los_two_capture": is_los,
+        "los_launch_scan_in": dict(head_bits),
+    }
 
 
 def build_los_couples(
@@ -1394,10 +2077,17 @@ def _process_scan_candidate(
     los_head_scan_in: dict[int, bool] | None = None,
     candidate_key: str | None = None,
     seed: Sequence[bool] | None = None,
+    sat_possible: bool = False,
     new_blocks: list[tuple[int, str]] | None = None,
     detections: list[int] | None = None,
 ) -> tuple[bool, bool, ScanPattern | None]:
     """Return (accepted, protocol_no_progress, accepted_pattern).
+
+    On the X engine (_x_engine) every grade is three-valued: a definite detection
+    is detected, a possible one (good value known, faulty X) marks the fault
+    'possible', and a pattern is accepted for either. `sat_possible`: the SAT
+    target has no definite test (a POSSIBLE result), so its possible detection is
+    what the candidate is for.
 
     `accepted_pattern` is the canonical block-level ScanPattern when the
     candidate is accepted (for export/retarget), else None.
@@ -1448,16 +2138,34 @@ def _process_scan_candidate(
     # shift(V1) plus the free head bits, so V1 alone is not unique). Distinct from
     # launch_pattern, which is always the length-N V1 launch frame.
     track_key = candidate_key if candidate_key is not None else pattern_key_str
-    materialized_launch = _materialize_reduced_outputs(
-        core,
-        reduced_json_path,
-        reduced_cell_map,
-        vector,
-        input_order,
-        scan_ctx.functional_output_order,
-        scan_ctx.pseudo_port_map,
-        unsupported,
-    )
+    x_engine = _x_engine(scan_ctx)
+    # The X engine: the view's outputs this vector leaves unknown (don't-care) --
+    # for a transition, those of the capture frame, which the pattern observes.
+    unknown_outputs: frozenset[str] = frozenset()
+    # The X engine's LOC capture: pseudo-inputs the launch leaves unknown.
+    capture_unknown: frozenset[str] = frozenset()
+    if x_engine:
+        materialized_launch, unknown_outputs = _materialize_reduced_outputs_x(
+            core,
+            reduced_json_path,
+            reduced_cell_map,
+            vector,
+            input_order,
+            scan_ctx.functional_output_order,
+            scan_ctx.pseudo_port_map,
+            unsupported,
+        )
+    else:
+        materialized_launch = _materialize_reduced_outputs(
+            core,
+            reduced_json_path,
+            reduced_cell_map,
+            vector,
+            input_order,
+            scan_ctx.functional_output_order,
+            scan_ctx.pseudo_port_map,
+            unsupported,
+        )
     if transition:
         if is_los:
             capture_vector = _derive_los_capture(
@@ -1470,17 +2178,35 @@ def _process_scan_candidate(
             capture_vector = _derive_loc_capture(
                 materialized_launch, vector, scan_ctx.pseudo_port_map
             )
+            if x_engine:
+                capture_unknown = _loc_capture_unknown(
+                    unknown_outputs, scan_ctx.pseudo_port_map
+                )
         # Frame-1 outputs: PPO unload + functional PO response after the launch.
-        reduced_expectation = _materialize_reduced_outputs(
-            core,
-            reduced_json_path,
-            reduced_cell_map,
-            capture_vector,
-            input_order,
-            scan_ctx.functional_output_order,
-            scan_ctx.pseudo_port_map,
-            unsupported,
-        )
+        if x_engine:
+            reduced_expectation, unknown_outputs = _materialize_reduced_outputs_x(
+                core,
+                reduced_json_path,
+                reduced_cell_map,
+                capture_vector,
+                input_order,
+                scan_ctx.functional_output_order,
+                scan_ctx.pseudo_port_map,
+                unsupported,
+                capture_unknown,
+                launch_vector=vector,
+            )
+        else:
+            reduced_expectation = _materialize_reduced_outputs(
+                core,
+                reduced_json_path,
+                reduced_cell_map,
+                capture_vector,
+                input_order,
+                scan_ctx.functional_output_order,
+                scan_ctx.pseudo_port_map,
+                unsupported,
+            )
         # serialize: load from V1's PPIs, unload-expectation from active PPOs.
         serialize_input = dict(vector)
         for entry in scan_ctx.pseudo_port_map.values():
@@ -1498,7 +2224,7 @@ def _process_scan_candidate(
         vector_pattern = pattern_key_str
         launch_pattern = ""
 
-    scan_pattern = _serialize(scan_ctx, serialize_input)
+    scan_pattern = _serialize(scan_ctx, serialize_input, unknown_outputs)
     if scan_ctx.decompressor is not None:
         # What the chip shifts in: the gate, the protocol sims and the export
         # all see the decompressor's whole stream for the candidate's words.
@@ -1538,10 +2264,11 @@ def _process_scan_candidate(
             scan_ctx.generic_json,
             scan_pattern,
             reduced_vector=reduced_expectation,
-            functional_output_order=_observed_outputs(scan_ctx),
+            functional_output_order=_observed_outputs(scan_ctx, unknown_outputs),
             loc_two_capture=is_loc,
             los_two_capture=is_los,
             los_launch_scan_in=head_bits,
+            x_unknown_nets=scan_ctx.x_unknown_nets if x_engine else None,
         )
     except Exception as exc:
         conn.execute(
@@ -1566,7 +2293,21 @@ def _process_scan_candidate(
     reduced_view_rejections: list[CandidateRejection] = []
 
     if source == "sat" and sat_target_fault_id is not None:
-        if transition:
+        if transition and x_engine:
+            # 2 definite, 1 possible: a POSSIBLE solve's candidate needs 1.
+            reduced_detected = int(
+                core.verify_transition_candidate_x(
+                    reduced_json_path,
+                    reduced_cell_map,
+                    db_path,
+                    sat_target_fault_id,
+                    vector,
+                    capture_vector,
+                    unsupported,
+                    capture_unknown=sorted(capture_unknown),
+                )
+            ) >= (1 if sat_possible else 2)
+        elif transition:
             reduced_detected = core.verify_transition_candidate(
                 reduced_json_path,
                 reduced_cell_map,
@@ -1576,6 +2317,18 @@ def _process_scan_candidate(
                 capture_vector,
                 unsupported,
             )
+        elif x_engine:
+            # 2 definite, 1 possible: a POSSIBLE solve's candidate needs 1.
+            reduced_detected = int(
+                core.verify_fault_candidate_x(
+                    reduced_json_path,
+                    reduced_cell_map,
+                    db_path,
+                    sat_target_fault_id,
+                    vector,
+                    unsupported,
+                )
+            ) >= (1 if sat_possible else 2)
         else:
             reduced_detected = core.verify_fault_candidate(
                 reduced_json_path,
@@ -1612,7 +2365,25 @@ def _process_scan_candidate(
         for row in active_rows
     ]
     sim_threads = resolve_sim_threads(scan_ctx.cfg.simulation.sim_threads)
-    if transition:
+    # The X engine's possible detections (good value known, faulty X).
+    possible: set[int] = set()
+    tentative: set[int]
+    if transition and x_engine:
+        found = dict(
+            core.compaction_pair_detections_preloaded_x(
+                reduced_json_path,
+                reduced_cell_map,
+                vector,
+                capture_vector,
+                input_order,
+                _preloaded,
+                unsupported,
+                capture_unknown=sorted(capture_unknown),
+            )
+        )
+        tentative = {int(fault_id) for fault_id in found["definite"]}
+        possible = {int(fault_id) for fault_id in found["possible"]}
+    elif transition:
         tentative = set(
             core.simulate_transition_tentative_preloaded(
                 reduced_json_path,
@@ -1625,6 +2396,19 @@ def _process_scan_candidate(
                 sim_threads=sim_threads,
             )
         )
+    elif x_engine:
+        found = dict(
+            core.compaction_detections_preloaded_x(
+                reduced_json_path,
+                reduced_cell_map,
+                vector,
+                input_order,
+                _preloaded,
+                unsupported,
+            )
+        )
+        tentative = {int(fault_id) for fault_id in found["definite"]}
+        possible = {int(fault_id) for fault_id in found["possible"]}
     else:
         tentative = set(
             core.simulate_tentative_preloaded(
@@ -1653,15 +2437,45 @@ def _process_scan_candidate(
     qstem_active = set(_active_q_stem_fault_ids(active_rows, scan_ctx.q_stem_site_keys))
     if transition:
         reduced_trusted = sorted(tentative - qstem_active)
-        protocol_sim_fault_ids = sorted(qstem_active)
+        # The X engine's possible detections too: the view powers each latch (and
+        # loop) up unknown at the launch, where the load has left a value the
+        # protocol knows -- a definite detection holds whatever that value is,
+        # a possible one may be an unknown the chip does not have.
+        protocol_sim_fault_ids = sorted(qstem_active | possible)
+        view_possible = frozenset(possible)
+        possible = set()  # the protocol grade decides them
     else:
         reduced_trusted = sorted(tentative)
         # Residual = Q-stem faults the reduced sim did not functionally observe;
         # graded below by the capture-value chain-integrity credit, then a
         # protocol-sim fallback for the SAT target only.
         protocol_sim_fault_ids = sorted(qstem_active - tentative)
+    # The X engine: a stuck-at's possible detection the protocol runs in the load
+    # (off the scan path, in a graph holding a latch or a loop) is the protocol's
+    # to decide, as a transition's is. The view powers each latch and loop up
+    # unknown at the capture; on the chip the load, the fault acting in it, has
+    # left a value there: unknown still (an enable stuck closed), or one that
+    # shows the fault, or one that hides it. A definite detection holds whatever
+    # that value is.
+    load_checked: list[int] = []
+    if x_engine and not transition and possible:
+        load_checked = _load_active_ids(
+            core,
+            scan_ctx,
+            generic_cell_map,
+            unsupported,
+            active_rows,
+            generic_site_index,
+            possible,
+        )
+        possible -= set(load_checked)
 
-    if not reduced_trusted and not protocol_sim_fault_ids:
+    if (
+        not reduced_trusted
+        and not protocol_sim_fault_ids
+        and not possible
+        and not load_checked
+    ):
         if source == "sat" and sat_target_fault_id is not None:
             reduced_view_rejections.append(
                 CandidateRejection(sat_target_fault_id, "tier_a_reduced_mismatch")
@@ -1708,7 +2522,8 @@ def _process_scan_candidate(
                 ppo_port = scan_ctx.q_stem_to_ppo.get(row.fault_site_key)
                 if ppo_port is None:
                     continue
-                if ppo_port in scan_ctx.x_mask.ppo_ports:
+                # The X engine: a flop this pattern makes capture X likewise.
+                if ppo_port in scan_ctx.x_mask.ppo_ports or ppo_port in unknown_outputs:
                     protocol_ids.append(fault_id)
                     continue
                 cap_val = bool(reduced_expectation.get(ppo_port, False))
@@ -1732,29 +2547,49 @@ def _process_scan_candidate(
                             f"{row.fault_site_key}"
                         )
                     specs.append((generic_cidx, fault_type_to_sa_code(row.fault_type)))
-                protocol_fault_sim_kwargs = _protocol_fault_sim_kwargs(
-                    scan_ctx, scan_pattern
-                )
-                protocol_fault_sim_result = dict(
-                    core.simulate_scan_protocol_faults(
-                        str(scan_ctx.generic_json),
-                        generic_cell_map,
-                        faults=specs,
-                        unsupported_policy=unsupported,
-                        loc_two_capture=is_loc,
-                        los_two_capture=is_los,
-                        los_launch_scan_in=head_bits,
-                        **protocol_fault_sim_kwargs,
+                if x_engine:
+                    outcome_by_index = {
+                        index: {"definite": "pass", "possible": "possible"}.get(
+                            str(lane["outcome"]), "none"
+                        )
+                        for index, lane in enumerate(
+                            _protocol_faults_x(
+                                core,
+                                scan_ctx,
+                                scan_pattern,
+                                generic_cell_map,
+                                unsupported,
+                                specs,
+                                unknown_outputs,
+                            )
+                        )
+                    }
+                else:
+                    protocol_fault_sim_kwargs = _protocol_fault_sim_kwargs(
+                        scan_ctx, scan_pattern
                     )
-                )
-                outcome_by_index = {
-                    int(dict(lane)["fault_index"]): str(dict(lane).get("outcome"))
-                    for batch in protocol_fault_sim_result.get("batches", [])
-                    for lane in batch.get("lanes", [])
-                }
+                    protocol_fault_sim_result = dict(
+                        core.simulate_scan_protocol_faults(
+                            str(scan_ctx.generic_json),
+                            generic_cell_map,
+                            faults=specs,
+                            unsupported_policy=unsupported,
+                            loc_two_capture=is_loc,
+                            los_two_capture=is_los,
+                            los_launch_scan_in=head_bits,
+                            **protocol_fault_sim_kwargs,
+                        )
+                    )
+                    outcome_by_index = {
+                        int(dict(lane)["fault_index"]): str(dict(lane).get("outcome"))
+                        for batch in protocol_fault_sim_result.get("batches", [])
+                        for lane in batch.get("lanes", [])
+                    }
                 for index, fault_id in enumerate(protocol_ids):
                     if outcome_by_index.get(index) == "pass":
                         passed_fault_ids.append(fault_id)
+                    elif outcome_by_index.get(index) == "possible":
+                        possible.add(fault_id)
                     elif source == "sat" and fault_id == sat_target_fault_id:
                         protocol_sim_rejections.append(
                             CandidateRejection(fault_id, "no_capture_or_unload_effect")
@@ -1786,69 +2621,125 @@ def _process_scan_candidate(
                     (generic_cidx, fault_type_to_sa_code(row.fault_type))
                 )
 
-            protocol_fault_sim_kwargs = _protocol_fault_sim_kwargs(
-                scan_ctx, scan_pattern
-            )
-            protocol_fault_sim_result = dict(
-                core.simulate_scan_protocol_faults(
-                    str(scan_ctx.generic_json),
+            all_lanes: list[dict[str, object]] = []
+            if x_engine:
+                # The X protocol: a lane credited only with its launch known.
+                for lane in _protocol_faults_x(
+                    core,
+                    scan_ctx,
+                    scan_pattern,
                     generic_cell_map,
-                    faults=protocol_fault_specs,
-                    unsupported_policy=unsupported,
-                    loc_two_capture=is_loc,
-                    los_two_capture=is_los,
-                    los_launch_scan_in=head_bits,
-                    sim_threads=sim_threads,
-                    **protocol_fault_sim_kwargs,
+                    unsupported,
+                    protocol_fault_specs,
+                    unknown_outputs,
+                    launch=_launch_kwargs(is_loc, is_los, head_bits),
+                ):
+                    outcome = str(lane["outcome"])
+                    all_lanes.append(
+                        {"outcome": {"definite": "pass"}.get(outcome, outcome)}
+                    )
+            else:
+                protocol_fault_sim_kwargs = _protocol_fault_sim_kwargs(
+                    scan_ctx, scan_pattern
                 )
-            )
-            lanes = (
-                lane
-                for batch in protocol_fault_sim_result.get("batches", [])
-                for lane in batch.get("lanes", [])
-            )
+                protocol_fault_sim_result = dict(
+                    core.simulate_scan_protocol_faults(
+                        str(scan_ctx.generic_json),
+                        generic_cell_map,
+                        faults=protocol_fault_specs,
+                        unsupported_policy=unsupported,
+                        loc_two_capture=is_loc,
+                        los_two_capture=is_los,
+                        los_launch_scan_in=head_bits,
+                        sim_threads=sim_threads,
+                        **protocol_fault_sim_kwargs,
+                    )
+                )
+                for batch in protocol_fault_sim_result.get("batches", []):
+                    for lane in batch.get("lanes", []):
+                        all_lanes.append(dict(lane))
             # A miss is rejected and blocked only where SAT could hand this
             # pattern back for the fault: the fault it targeted, or one the
             # reduced view (SAT's model) predicted it detects. Blocking every
             # missed Q-stem fault stores the pattern once per fault, for faults
             # whose solves could never return it.
-            for fault_id, lane in zip(simulated_fault_ids, lanes):
+            for fault_id, lane in zip(simulated_fault_ids, all_lanes):
                 if str(lane.get("outcome")) == "pass":
                     passed_fault_ids.append(fault_id)
-                elif fault_id in tentative or (
-                    source == "sat" and fault_id == sat_target_fault_id
+                elif str(lane.get("outcome")) == "possible":
+                    possible.add(fault_id)
+                elif (
+                    fault_id in tentative
+                    or fault_id in view_possible
+                    or (source == "sat" and fault_id == sat_target_fault_id)
                 ):
                     protocol_sim_rejections.append(
                         CandidateRejection(fault_id, "no_capture_or_unload_effect")
                     )
                     blocked.append((fault_id, track_key))
 
-    if scan_ctx.compaction_map is not None and passed_fault_ids:
-        observable_ids = _check_compaction_distinguishable(
-            core,
-            scan_ctx,
-            scan_pattern,
-            generic_cell_map,
-            unsupported,
-            is_loc,
-            is_los,
-            head_bits,
-            active_rows,
-            generic_site_index,
-            passed_fault_ids,
-        )
-        indistinguishable = [
-            fid for fid in passed_fault_ids if fid not in observable_ids
-        ]
-        if indistinguishable:
-            _reject_compaction_indistinguishable(
-                indistinguishable, track_key, protocol_sim_rejections, blocked
+    if load_checked:
+        row_by_id = {row.fault_id: row for row in active_rows}
+        load_specs = [
+            (
+                generic_site_index[row_by_id[fault_id].fault_site_key],
+                fault_type_to_sa_code(row_by_id[fault_id].fault_type),
             )
-            passed_fault_ids = [
-                fid for fid in passed_fault_ids if fid in observable_ids
-            ]
+            for fault_id in load_checked
+        ]
+        for fault_id, lane in zip(
+            load_checked,
+            _protocol_faults_x(
+                core,
+                scan_ctx,
+                scan_pattern,
+                generic_cell_map,
+                unsupported,
+                load_specs,
+                unknown_outputs,
+            ),
+        ):
+            outcome = str(lane["outcome"])
+            if outcome == "definite":
+                if fault_id not in passed_fault_ids:  # a Q-stem residual may be too
+                    passed_fault_ids.append(fault_id)
+            elif outcome == "possible":
+                possible.add(fault_id)
+            elif source == "sat" and fault_id == sat_target_fault_id:
+                protocol_sim_rejections.append(
+                    CandidateRejection(fault_id, "no_capture_or_unload_effect")
+                )
+                blocked.append((fault_id, track_key))
 
-    if not passed_fault_ids:
+    # A definite detection outranks a possible one.
+    possible -= set(passed_fault_ids)
+    passed_fault_ids, possible, indistinguishable = _seen_through_compactor(
+        core,
+        scan_ctx,
+        scan_pattern,
+        generic_cell_map,
+        unsupported,
+        active_rows,
+        generic_site_index,
+        passed_fault_ids,
+        possible,
+        is_loc=is_loc,
+        is_los=is_los,
+        head_bits=head_bits,
+        unknown_outputs=unknown_outputs,
+    )
+    if indistinguishable:
+        _reject_compaction_indistinguishable(
+            indistinguishable, track_key, protocol_sim_rejections, blocked
+        )
+
+    # The X engine: a possible detection is progress only for a fault not yet
+    # possibly detected.
+    status_by_id = {row.fault_id: row.status for row in active_rows}
+    new_possible = sorted(
+        fid for fid in possible if status_by_id.get(fid) == "undetected"
+    )
+    if not passed_fault_ids and not new_possible:
         commit = CandidateCommit(
             status="rejected",
             vector_index=vector_index,
@@ -1883,6 +2774,7 @@ def _process_scan_candidate(
         detections=passed_fault_ids,
         protocol_sim_rejections=protocol_sim_rejections,
         blocked_patterns=blocked,
+        possible=new_possible,
     )
     commit_candidate(
         conn,
@@ -1961,7 +2853,11 @@ def run_progressive_scan_atpg(
         cell_map_path if cell_map_path is not None else scan_cell_map
     )
     generic_cell_map = str(scan_cell_map)
-    unsupported = cfg.simulation.unsupported_cells
+    # The graph policy: the unsupported-cell policy, "+x" on the X engine, whose
+    # every load reads unknown values (SimulationConfig.graph_policy).
+    unsupported = cfg.simulation.graph_policy
+    x_engine = cfg.simulation.engine == "x"
+    possible_credit = cfg.fault_model.possible_credit
     # Every GENERIC-netlist load needs the blackbox list: a blackbox instance's
     # cell type is usually absent from the cell map, so a load without it fails
     # outright under unsupported_cells = fail. Reduced-view loads need none --
@@ -1978,6 +2874,13 @@ def run_progressive_scan_atpg(
             len(scan_ctx.x_mask.nets),
             len(scan_ctx.x_mask.ppo_ports),
             len(scan_ctx.x_mask.outputs),
+        )
+    if x_engine:
+        log.info(
+            "atpg   X engine: blackbox outputs and frozen non-scan flops unknown, "
+            "every flop powered up unknown; possibly detected faults credited "
+            "%.0f%%",
+            possible_credit,
         )
 
     execution_map, exclusions = build_scan_execution_map(
@@ -2186,7 +3089,7 @@ def run_progressive_scan_atpg(
         )
         if twin is not None
     ]
-    unresolved = {"hold": 0, "blackbox": 0, "compression": 0}
+    unresolved = {"hold": 0, "blackbox": 0, "unknown": 0, "compression": 0}
 
     generic_site_index = build_site_key_index(
         core, scan_ctx.generic_json, generic_cell_map, unsupported, bb
@@ -2194,7 +3097,7 @@ def run_progressive_scan_atpg(
 
     with connect(effective_db_path) as conn:
         init_schema(conn)
-        _pre = summary(conn, campaign_id=campaign_id)
+        _pre = summary(conn, campaign_id=campaign_id, possible_credit=possible_credit)
         _initial_active = _active_fault_rows(conn, campaign_id)
         # Blocked patterns are read once per run (a resumed campaign's, for the
         # faults still undetected), then kept up to date from the candidates'
@@ -2215,6 +3118,10 @@ def run_progressive_scan_atpg(
     # Blocks committed since db_blocked was last brought up to date.
     new_blocks: list[tuple[int, str]] = []
     candidate_counter = 0
+    # X engine: faults SAT found no definite test for (a POSSIBLE result), or
+    # possibly detected faults SAT proved nothing more of. Neither SAT nor
+    # grading targets them again this run.
+    x_bounded: set[int] = set()
 
     atpg_seconds = 0.0
     fault_sim_seconds = 0.0
@@ -2389,6 +3296,62 @@ def run_progressive_scan_atpg(
 
     head_chain_by_port = {port: chain for chain, port in los_head_by_chain.items()}
 
+    def untestable_by(row: _FaultRow, tier: SatTier, *, proven: bool) -> str | None:
+        """What only keeps a fault the view can't test from a test: "hold" if
+        the hold twin has one, "blackbox" if only the blackbox-transparent twin
+        has, "unknown" (the X engine) if some value of an unknown no twin frees
+        would show it, or None. `proven`: SAT proved the view has no test
+        (UNSAT), so None means redundant; else (a POSSIBLE solve whose candidate
+        earned no credit) a test exists for some value of the unknowns."""
+        unknown_blocks = not proven
+        for label, twin in twins:
+            verdict = _twin_result(
+                core,
+                twin,
+                db_path=effective_db_path,
+                fault_id=row.fault_id,
+                site_key=row.fault_site_key,
+                cell_map=reduced_cell_map,
+                conflict_limit=tier.conflicts,
+                timeout=tier.seconds,
+                unsupported=unsupported,
+                cone_restrict=cfg.atpg.cone_restrict,
+                transition=transition,
+                los=los,
+                los_couple_ports=los_couple_ports,
+                los_head_ports=los_head_ports,
+                los_selects=los_selects,
+            )
+            if verdict == "POSSIBLE":
+                # The X engine: what this twin frees doesn't settle it; an
+                # unknown value it keeps blocks it.
+                unknown_blocks = True
+                continue
+            if verdict != "UNSAT":
+                return label
+        # An unknown no twin frees -- a latch's or loop's state, a floating bus,
+        # an x bit -- not a blackbox: the blackbox twin makes those transparent.
+        return "unknown" if unknown_blocks else None
+
+    def settle_possible(
+        row: _FaultRow, tier: SatTier, outcomes: dict[int, str]
+    ) -> None:
+        """After a POSSIBLE solve (the X engine): a target its candidate left
+        undetected -- graded where the good machine is unknown too -- is, like an
+        UNSAT fault, classified by what the twins free; never redundant. One only
+        an unknown blocks gets the SAT outcome "possible" in `outcomes`, which
+        the report reads (unknown_unresolved)."""
+        if _fault_status(effective_db_path, row.fault_id) != "undetected":
+            return
+        label = untestable_by(row, tier, proven=False) or "unknown"
+        if label == "hold":
+            core.mark_fault_hold_unresolved(effective_db_path, row.fault_id)
+        elif label == "blackbox":
+            core.mark_fault_blackbox_unresolved(effective_db_path, row.fault_id)
+        else:
+            outcomes[row.fault_id] = "possible"
+        unresolved[label] += 1
+
     def random_key(vector: dict[str, bool], heads: dict[int, bool]) -> str:
         """A random candidate's dedup/blocking key: V1, launching on shift
         followed by its launch-shift scan-in bits in head-port order (V1 ‖
@@ -2490,7 +3453,12 @@ def run_progressive_scan_atpg(
         with connect(effective_db_path) as conn:
             init_schema(conn)
             prev_detected, prev_redundant = _fault_counts(conn, campaign_id)
-            active_rows = _active_fault_rows(conn, campaign_id)
+            prev_possible = _possible_count(conn, campaign_id)
+            active_rows = [
+                row
+                for row in _active_fault_rows(conn, campaign_id)
+                if row.fault_id not in x_bounded
+            ]
 
         active_ids = [row.fault_id for row in active_rows]
         if not active_ids:
@@ -2607,7 +3575,11 @@ def run_progressive_scan_atpg(
 
         with connect(effective_db_path) as conn:
             init_schema(conn)
-            active_rows = _active_fault_rows(conn, campaign_id)
+            active_rows = [
+                row
+                for row in _active_fault_rows(conn, campaign_id)
+                if row.fault_id not in x_bounded
+            ]
             rejection_reasons = (
                 load_rejection_reasons(conn, campaign_id)
                 if scan_ctx.compaction_map is not None
@@ -2726,8 +3698,16 @@ def run_progressive_scan_atpg(
                 ceiling.note(result, solve_seconds)
                 _solved_count += 1
                 _solve_hb.tick(_solved_count)
-            if result == "SAT":
-                stats.sat += 1
+            if result in ("SAT", "POSSIBLE"):
+                # POSSIBLE (the X engine): no vector detects the fault definitely;
+                # this one shows it for some value of the unknowns. Its candidate
+                # is graded for that, and the fault not targeted again this run.
+                sat_possible = result == "POSSIBLE"
+                if sat_possible:
+                    stats.possible += 1
+                    x_bounded.add(fault_id)
+                else:
+                    stats.sat += 1
                 # Transition SAT returns launch/capture; the launch (V1) is the
                 # candidate, and V2 is re-derived inside the candidate processor.
                 candidate = dict(solved["launch"] if transition else solved["vector"])
@@ -2749,8 +3729,13 @@ def run_progressive_scan_atpg(
                     key = pattern_key(candidate, input_order)
                 if key in seen_patterns:
                     rejected_patterns.setdefault(fault_id, set()).add(key)
-                    round_tracker.sat_outcomes.append("protocol_no_progress")
+                    round_tracker.sat_outcomes.append(
+                        "POSSIBLE" if sat_possible else "protocol_no_progress"
+                    )
                     stats.protocol_no_progress_rounds += 1
+                    if sat_possible:
+                        # Graded already, with the pattern that made it.
+                        settle_possible(row, tier, _sat_outcomes)
                     continue
                 candidate_counter += 1
                 vector_index = len(vectors) + 1
@@ -2782,16 +3767,19 @@ def run_progressive_scan_atpg(
                             los_head_scan_in=los_head_scan_in_sat,
                             candidate_key=key if los else None,
                             seed=solved.get("seed") or None,
+                            sat_possible=sat_possible,
                             new_blocks=new_blocks,
                             detections=candidate_detections,
                         )
                     )
                 fault_sim_seconds += time.perf_counter() - sim_started
+                if sat_possible:
+                    settle_possible(row, tier, _sat_outcomes)
                 if accepted:
                     seen_patterns.add(key)
                     vectors.append(candidate)
                     stats.accepted_vectors += 1
-                    round_tracker.sat_outcomes.append("SAT")
+                    round_tracker.sat_outcomes.append(result)
                     if accepted_pattern is not None:
                         accepted_patterns.append(accepted_pattern)
                     # Only a candidate's detections change the status of a
@@ -2803,13 +3791,32 @@ def run_progressive_scan_atpg(
                     stats.rejected_candidates += 1
                     rejected_patterns.setdefault(fault_id, set()).add(key)
                     round_tracker.sat_outcomes.append(
-                        "protocol_no_progress" if protocol_no_progress else "SAT"
+                        "POSSIBLE"
+                        if sat_possible
+                        else "protocol_no_progress" if protocol_no_progress else "SAT"
                     )
                     if protocol_no_progress:
                         stats.protocol_no_progress_rounds += 1
             elif result == "UNSAT":
                 stats.unsat += 1
                 q_stem = row.fault_site_key in scan_ctx.q_stem_site_keys
+                if row.status == "possible":
+                    # The X engine possibly detected it. For a Q-stem the view
+                    # says nothing of the shift its stuck Q corrupts: it keeps
+                    # the credit. Otherwise no value of the unknowns shows it in
+                    # the view, so that credit came from the X engine treating
+                    # correlated unknowns as independent: it is classified below
+                    # as an undetected fault is.
+                    x_bounded.add(fault_id)
+                    if q_stem:
+                        continue
+                    with connect(effective_db_path) as conn:
+                        conn.execute(
+                            "UPDATE faults SET status = 'undetected' "
+                            "WHERE id = ? AND status = 'possible'",
+                            (fault_id,),
+                        )
+                        conn.commit()
                 # Through the decompressor UNSAT proves no redundancy: solved
                 # again without it, a test (or no verdict: a redundant one
                 # needs a proof) makes the fault testable, only not through
@@ -2830,32 +3837,20 @@ def run_progressive_scan_atpg(
                 elif _is_compaction_only_rejected(rejection_reasons.get(fault_id)):
                     core.mark_fault_compaction_unresolved(effective_db_path, fault_id)
                 else:
-                    untestable = None
                     # UNSAT with patterns blocked isn't a proof to classify.
-                    for label, twin in [] if blocked else twins:
-                        if _testable_on_twin(
-                            core,
-                            twin,
-                            db_path=effective_db_path,
-                            fault_id=fault_id,
-                            site_key=row.fault_site_key,
-                            cell_map=reduced_cell_map,
-                            conflict_limit=tier.conflicts,
-                            timeout=tier.seconds,
-                            unsupported=unsupported,
-                            cone_restrict=cfg.atpg.cone_restrict,
-                            transition=transition,
-                            los=los,
-                            los_couple_ports=los_couple_ports,
-                            los_head_ports=los_head_ports,
-                            los_selects=los_selects,
-                        ):
-                            untestable = label
-                            break
+                    untestable = (
+                        None if blocked else untestable_by(row, tier, proven=True)
+                    )
                     if untestable == "hold":
                         core.mark_fault_hold_unresolved(effective_db_path, fault_id)
                     elif untestable == "blackbox":
                         core.mark_fault_blackbox_unresolved(effective_db_path, fault_id)
+                    elif untestable == "unknown":
+                        # A twin shows it for some value of an unknown: not
+                        # redundant, only possibly testable; not targeted
+                        # again this run.
+                        _sat_outcomes[fault_id] = "possible"
+                        x_bounded.add(fault_id)
                     else:
                         core.mark_fault_redundant(
                             effective_db_path, fault_id, redundancy_model
@@ -2877,8 +3872,11 @@ def run_progressive_scan_atpg(
             init_schema(conn)
             record_sat_outcomes(conn, campaign_id, _sat_outcomes, round_idx)
             conn.commit()
-            data = summary(conn, campaign_id=campaign_id)
+            data = summary(
+                conn, campaign_id=campaign_id, possible_credit=possible_credit
+            )
             detected, redundant = _fault_counts(conn, campaign_id)
+            possible_now = _possible_count(conn, campaign_id)
             active_rows_end = _active_fault_rows(conn, campaign_id)
             active_remaining = len(active_rows_end)
             active_ids_end = [row.fault_id for row in active_rows_end]
@@ -2911,6 +3909,8 @@ def run_progressive_scan_atpg(
             prev_detected=prev_detected,
             prev_redundant=prev_redundant,
             round_outcomes=round_tracker.sat_outcomes,
+            possible=possible_now,
+            prev_possible=prev_possible,
         ) and not _escalation_headroom(active_ids_end, prior_timeout_count, tiers):
             with connect(effective_db_path) as conn:
                 init_schema(conn)
@@ -2936,6 +3936,12 @@ def run_progressive_scan_atpg(
             "(blackbox_unresolved)",
             unresolved["blackbox"],
         )
+    if unresolved["unknown"]:
+        log.info(
+            "atpg   %d faults are testable only for some value of an unknown no "
+            "scan test sets (unknown_unresolved)",
+            unresolved["unknown"],
+        )
     if unresolved["compression"]:
         log.info(
             "atpg   %d faults are testable, but by no load the decompressor "
@@ -2947,7 +3953,7 @@ def run_progressive_scan_atpg(
         init_schema(conn)
         if terminal == "MAX_ROUNDS":
             _termination_sweep_q_stems(conn, campaign_id, scan_ctx.q_stem_site_keys)
-        data = summary(conn, campaign_id=campaign_id)
+        data = summary(conn, campaign_id=campaign_id, possible_credit=possible_credit)
         if data["denominator"] == 0:
             raise RunnerError("denominator is zero after progressive ATPG")
         core.complete_run_with_atpg(
@@ -2998,14 +4004,35 @@ def _grade_launch_candidate(
     unsupported: str,
     launch_mode: str,
     los_head_scan_in: dict[int, bool] | None,
+    possible_out: set[int] | None = None,
 ) -> set[int]:
     """Re-grade one launch candidate (V1) against  via the two-capture
     scan-protocol sim on the generic netlist. Returns the detected subset. This is
     the same authoritative engine the forward pipeline grades with, so it is safe
-    for coverage-preserving compaction (unlike a single-frame regrade)."""
+    for coverage-preserving compaction (unlike a single-frame regrade). On the X
+    engine the subset detected definitely; those only possibly detected go to
+    `possible_out`."""
     is_los = launch_mode == "los"
     is_loc = launch_mode == "loc"
     head_bits = los_head_scan_in or {}
+    if _x_engine(scan_ctx):
+        return _grade_launch_candidate_x(
+            core,
+            scan_ctx=scan_ctx,
+            reduced_json_path=reduced_json_path,
+            reduced_cell_map=reduced_cell_map,
+            generic_cell_map=generic_cell_map,
+            vector=vector,
+            input_order=input_order,
+            fault_ids=fault_ids,
+            row_by_id=row_by_id,
+            generic_site_index=generic_site_index,
+            unsupported=unsupported,
+            is_loc=is_loc,
+            is_los=is_los,
+            head_bits=head_bits,
+            possible_out=possible_out if possible_out is not None else set(),
+        )
     materialized_launch = _materialize_reduced_outputs(
         core,
         reduced_json_path,
@@ -3081,11 +4108,141 @@ def _grade_launch_candidate(
         for batch in result.get("batches", [])
         for lane in batch.get("lanes", [])
     ]
-    passed: set[int] = set()
-    for fault_id, lane in zip(sim_ids, lanes):
-        if str(lane.get("outcome")) == "pass":
-            passed.add(fault_id)
-    return passed
+    passed = [
+        fault_id
+        for fault_id, lane in zip(sim_ids, lanes)
+        if str(lane.get("outcome")) == "pass"
+    ]
+    # What a tester sees through the compactor, as the forward pass credited it.
+    seen, _, _ = _seen_through_compactor(
+        core,
+        scan_ctx,
+        scan_pattern,
+        generic_cell_map,
+        unsupported,
+        list(row_by_id.values()),
+        generic_site_index,
+        passed,
+        is_loc=is_loc,
+        is_los=is_los,
+        head_bits=head_bits,
+    )
+    return set(seen)
+
+
+def _grade_launch_candidate_x(
+    core: Any,
+    *,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    generic_cell_map: str,
+    vector: dict[str, bool],
+    input_order: list[str],
+    fault_ids: list[int],
+    row_by_id: dict[int, _FaultRow],
+    generic_site_index: dict[str, int],
+    unsupported: str,
+    is_loc: bool,
+    is_los: bool,
+    head_bits: dict[int, bool],
+    possible_out: set[int],
+) -> set[int]:
+    """_grade_launch_candidate on the X engine: the pattern built as the forward
+    pipeline builds it (a LOC capture's unknown pseudo-inputs, the capture
+    frame's unknown outputs don't-care), graded by the X protocol. Returns the
+    definite detections; the possible ones go to `possible_out`."""
+    materialized_launch, launch_unknown = _materialize_reduced_outputs_x(
+        core,
+        reduced_json_path,
+        reduced_cell_map,
+        vector,
+        input_order,
+        scan_ctx.functional_output_order,
+        scan_ctx.pseudo_port_map,
+        unsupported,
+    )
+    capture_unknown: frozenset[str] = frozenset()
+    if is_los:
+        capture_vector = _derive_los_capture(
+            vector, head_bits, scan_ctx.pseudo_port_map
+        )
+    else:
+        capture_vector = _derive_loc_capture(
+            materialized_launch, vector, scan_ctx.pseudo_port_map
+        )
+        capture_unknown = _loc_capture_unknown(launch_unknown, scan_ctx.pseudo_port_map)
+    reduced_expectation, unknown_outputs = _materialize_reduced_outputs_x(
+        core,
+        reduced_json_path,
+        reduced_cell_map,
+        capture_vector,
+        input_order,
+        scan_ctx.functional_output_order,
+        scan_ctx.pseudo_port_map,
+        unsupported,
+        capture_unknown,
+        launch_vector=vector,
+    )
+    serialize_input = dict(vector)
+    for entry in scan_ctx.pseudo_port_map.values():
+        ppo = entry.get("ppo_port")
+        if ppo is not None:
+            serialize_input[str(ppo)] = bool(reduced_expectation.get(str(ppo), False))
+    scan_pattern = _serialize(scan_ctx, serialize_input, unknown_outputs)
+    if scan_ctx.decompressor is not None:
+        scan_pattern = _decompressed(
+            scan_ctx, vector, scan_pattern, head_bits if is_los else {}
+        )
+    sim_ids: list[int] = []
+    specs: list[tuple[int, int]] = []
+    for fault_id in fault_ids:
+        row = row_by_id.get(fault_id)
+        cidx = generic_site_index.get(row.fault_site_key) if row else None
+        if row is None or cidx is None:
+            continue
+        sim_ids.append(fault_id)
+        specs.append((cidx, fault_type_to_sa_code(row.fault_type)))
+    if not specs:
+        return set()
+    lanes = _protocol_faults_x(
+        core,
+        scan_ctx,
+        scan_pattern,
+        generic_cell_map,
+        unsupported,
+        specs,
+        unknown_outputs,
+        launch=_launch_kwargs(is_loc, is_los, head_bits),
+    )
+    passed = [
+        fault_id
+        for fault_id, lane in zip(sim_ids, lanes)
+        if str(lane["outcome"]) == "definite"
+    ]
+    possible = {
+        fault_id
+        for fault_id, lane in zip(sim_ids, lanes)
+        if str(lane["outcome"]) == "possible"
+    }
+    # What a tester sees through the compactor, as the forward pass credited it.
+    seen, seen_possible, _ = _seen_through_compactor(
+        core,
+        scan_ctx,
+        scan_pattern,
+        generic_cell_map,
+        unsupported,
+        list(row_by_id.values()),
+        generic_site_index,
+        passed,
+        possible,
+        is_loc=is_loc,
+        is_los=is_los,
+        head_bits=head_bits,
+        unknown_outputs=unknown_outputs,
+    )
+    possible_out.update(seen_possible)
+    return set(seen)
 
 
 def compact_run_scan_transition(
@@ -3122,11 +4279,20 @@ def compact_run_scan_transition(
             (campaign_id, run_id),
         ).fetchall()
         detected_rows = _detected_fault_rows(conn, campaign_id)
+        # The X engine keeps its possible detections too: a possibly detected
+        # target is kept by either kind, a detected one by a definite one.
+        x_engine = _x_engine(scan_ctx)
+        possible_rows = (
+            _detected_fault_rows(conn, campaign_id, status="possible")
+            if x_engine
+            else []
+        )
     raw_count = len(rows)
     if raw_count == 0:
         return vectors, run_id, float(raw_count)
 
-    row_by_id = {row.fault_id: row for row in detected_rows}
+    row_by_id = {row.fault_id: row for row in [*detected_rows, *possible_rows]}
+    possible_ids = {row.fault_id for row in possible_rows}
     remaining: set[int] = set(row_by_id)
     generic_site_index = build_site_key_index(
         core,
@@ -3160,6 +4326,7 @@ def compact_run_scan_transition(
     for idx in range(raw_count - 1, -1, -1):
         if not remaining:
             break
+        possible: set[int] = set()
         detected = _grade_launch_candidate(
             core,
             scan_ctx=scan_ctx,
@@ -3174,8 +4341,9 @@ def compact_run_scan_transition(
             unsupported=unsupported,
             launch_mode=launch_mode,
             los_head_scan_in=head_bits_list[idx],
+            possible_out=possible,
         )
-        newly = detected & remaining
+        newly = (detected | (possible & possible_ids)) & remaining
         if newly:
             kept_indices.append(idx)
             remaining.difference_update(newly)
@@ -3201,7 +4369,11 @@ def compact_run_scan_transition(
 
     with connect(db_path) as conn:
         init_schema(conn)
-        coverage = summary(conn, campaign_id=campaign_id)["coverage_percent"]
+        coverage = summary(
+            conn,
+            campaign_id=campaign_id,
+            possible_credit=scan_ctx.cfg.fault_model.possible_credit,
+        )["coverage_percent"]
     log.info(
         "compact  %d -> %d scan transition pairs  (-%d)  %.2fs  coverage=%.3f%%",
         raw_count,

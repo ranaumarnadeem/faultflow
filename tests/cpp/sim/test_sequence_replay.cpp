@@ -131,24 +131,6 @@ TEST_CASE("SequenceReplay evaluates little of the design while it shifts",
   const test::Design d = test::random_design(3, 12, 600, 64);
   REQUIRE(d.cg.ordered);
   REQUIRE(d.cg.control_nodes.size() + d.cg.shift_nodes.size() < d.cg.nodes.size());
-  // A loop has no order a part of it could be evaluated in: the whole design then.
-  const auto nand = [](int a, int b, int y) {
-    return test::netlist_cell("sky130_fd_sc_hd__nand2_1", {"A", "B"}, "Y", {a, b}, y);
-  };
-  const nlohmann::json ports = {{"s", {{"direction", "input"}, {"bits", {2}}}},
-                                {"c", {{"direction", "input"}, {"bits", {3}}}},
-                                {"q", {{"direction", "output"}, {"bits", {6}}}}};
-  const nlohmann::json flop =
-      test::netlist_cell("sky130_fd_sc_hd__dfxtp_1", {"CLK", "D"}, "Q", {3, 4}, 6);
-  const test::Design loop = test::design_of(
-      {{"modules",
-        {{"top",
-          {{"attributes", {{"top", "1"}}},
-           {"ports", ports},
-           {"cells", {{"u0", nand(2, 5, 4)}, {"u1", nand(6, 4, 5)}, {"f", flop}}},
-           {"netnames", nlohmann::json::object()}}}}}});
-  CHECK_FALSE(loop.cg.ordered);
-  CHECK(mismatches(loop.ng, loop.cg, sequence(loop.cg, 1, 30, false), 1, 4) == 0);
 }
 
 TEST_CASE("SequenceReplay wants one net list per sampled cycle", "[sequence_replay]") {

@@ -13,10 +13,10 @@ namespace faultflow::test {
 
 using nlohmann::json;
 
-Design design_of(const json& netlist) {
+Design design_of(const json& netlist, bool x) {
   Design d;
-  d.ng = NormalizedGraph::from_parsed(ParsedGraph::from_json(netlist),
-                                      CellMap::load(cell_map_path()));
+  d.ng = NormalizedGraph::from_parsed(ParsedGraph::from_json(netlist, x),
+                                      CellMap::load(cell_map_path()), "fail", {}, x);
   d.cg = GraphCompiler::compile(d.ng);
   return d;
 }
@@ -36,7 +36,7 @@ json netlist_cell(const std::string& type, const std::vector<std::string>& input
           {"connections", connections}};
 }
 
-Design random_design(uint32_t seed, int inputs, int cells, int flops) {
+Design random_design(uint32_t seed, int inputs, int cells, int flops, bool x) {
   std::ifstream in(cell_map_path());
   const json map = json::parse(in);
   std::vector<std::pair<std::string, json>> gates;
@@ -91,7 +91,8 @@ Design random_design(uint32_t seed, int inputs, int cells, int flops) {
       if (below(8) == 0 && !last.is_null()) {
         bit = last;
       } else if (below(40) == 0) {
-        bit = below(2) == 0 ? "0" : "1";
+        const char* constants[] = {"0", "1", "x"};
+        bit = constants[below(x ? 3 : 2)];
       }
       last = bit;
       connections[pin.get<std::string>()] = json::array({bit});
@@ -169,7 +170,7 @@ Design random_design(uint32_t seed, int inputs, int cells, int flops) {
   if (in_chain > 0) {
     port("so" + std::to_string(chain), "output", scan_in);
   }
-  return design_of({{"modules", {{"top", module}}}});
+  return design_of({{"modules", {{"top", module}}}}, x);
 }
 
 std::vector<TestVector> random_vectors(const CompiledSimGraph& cg, int count,

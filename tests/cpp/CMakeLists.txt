@@ -10,6 +10,7 @@ add_executable(
   scan/test_scan_chain.cpp
   scan/test_scan_sequence.cpp
   scan/test_scan_protocol_reference.cpp
+  scan/test_scan_protocol_x.cpp
   scan/test_scan_multiclock_stagger.cpp
   scan/test_scan_setup.cpp
   sim/test_bit_parallel.cpp
@@ -45,6 +46,20 @@ add_executable(
   fixtures/test_tiny_fixtures.cpp
   benchmarks/test_c17.cpp
   sim/test_golden_ref_tiny.cpp
+  sim/test_logic_eval.cpp
+  sim/test_golden_ref_x.cpp
+  sim/test_dual_eval.cpp
+  sim/test_bit_parallel_x.cpp
+  sim/test_sequence_grade_x.cpp
+  sim/test_x_mode.cpp
+  sim/test_pattern_grade_x.cpp
+  sim/test_sequence_replay_x.cpp
+  sim/test_x_latch.cpp
+  sim/test_x_loop.cpp
+  sim/test_x_tristate.cpp
+  sim/test_x_inout.cpp
+  sim/test_x_transition.cpp
+  sim/test_x_mot.cpp
   helpers/random_design.cpp
   helpers/test_helpers.cpp
 )

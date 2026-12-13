@@ -110,8 +110,10 @@ cell type and random designs:
   evaluates only what the flops' clocks, resets and scan enables depend on. After it, only
   what the next edge latches: while every scan flop shifts, its scan input alone.
 
-A design with a combinational loop has no order in which to do this, and is evaluated
-whole.
+The X engine (`src/core/sim/xsim/`) has its own of each, `pattern_grade_x.cpp` and
+`SequenceReplayX`, with the same results as evaluating the whole design. Patterns on a
+design with latches or tristate buses, and anything on one with a combinational loop, are
+still graded that way.
 
 Every result is cross-checked against a scalar **golden-reference simulator**
 (`src/core/sim/golden_ref/`) that simulates one fault at a time with plain maps. If the

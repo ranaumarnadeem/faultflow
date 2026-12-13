@@ -17,7 +17,8 @@ struct Design {
   CompiledSimGraph cg;
 };
 
-Design design_of(const nlohmann::json& netlist);
+// `x`: for the X engine, an x bit an unknown.
+Design design_of(const nlohmann::json& netlist, bool x = false);
 
 // One cell of a Yosys JSON netlist: pin inputs[i] on net in[i], `output` driving `out`.
 nlohmann::json netlist_cell(const std::string& type,
@@ -35,7 +36,9 @@ nlohmann::json netlist_cell(const std::string& type,
 // (3, every scan flop's enable) and rst_n (4), every fourth flop clocked by a clock gate
 // with a random enable, every tenth set or reset by logic, and the scan flops in chains of
 // up to eight, each ending at an output so0, so1, ...
-Design random_design(uint32_t seed, int inputs, int cells, int flops = 0);
+//
+// `x`: for the X engine, its constants 0, 1 or unknown.
+Design random_design(uint32_t seed, int inputs, int cells, int flops = 0, bool x = false);
 
 std::vector<TestVector> random_vectors(const CompiledSimGraph& cg, int count,
                                        uint32_t seed);

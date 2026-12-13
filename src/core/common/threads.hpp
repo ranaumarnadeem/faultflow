@@ -61,4 +61,17 @@ void parallel_ranges(int count, int threads, Fn&& fn) {
   }
 }
 
+// fn(begin, end) on up to `sim_threads` threads, over slices of [0, count): whole `unit`s
+// but for the last one's end, and a thread for every `least` at most.
+template <typename Fn>
+void parallel_slices(size_t count, size_t unit, size_t least, int sim_threads, Fn&& fn) {
+  const size_t threads = std::max<size_t>(
+      1, std::min(static_cast<size_t>(effective_sim_threads(sim_threads)), count / least));
+  const size_t units = (count + unit - 1) / unit;
+  parallel_ranges(static_cast<int>(threads), static_cast<int>(threads), [&](int t) {
+    const size_t i = static_cast<size_t>(t);
+    fn(units * i / threads * unit, std::min(count, units * (i + 1) / threads * unit));
+  });
+}
+
 }  // namespace faultflow

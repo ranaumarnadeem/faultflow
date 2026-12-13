@@ -267,7 +267,7 @@ def test_cli_sim_ext_refuses_model_transition(
     assert "Traceback" not in err
 
 
-def _fixture_config(path: Path, fixture: str) -> None:
+def _fixture_config(path: Path, fixture: str, engine: str = "two_valued") -> None:
     repo = Path(__file__).resolve().parents[3]
     path.write_text(
         f"""
@@ -280,6 +280,7 @@ collapsing = false
 
 [simulation]
 unsupported_cells = fail
+engine = {engine}
 
 [atpg]
 mode = comb
@@ -334,6 +335,28 @@ def test_sim_ext_refuses_a_design_with_flip_flops(
         assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_sim_ext_refuses_a_design_with_flip_flops_on_the_x_engine_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, require_cpp_core: None
+) -> None:
+    """The X engine powers every flop up unknown, but it still grades each
+    external vector on its own with the clock low before it: a vector raising
+    CLK clocks the flop. Let through, it credited all four of tiny_dff's
+    non-clock faults (D and Q stuck-at 0 and 1, the stuck-at-0s by vector 4,
+    CLK = 1 D = 1); a tester applying these vectors in order raises CLK only at
+    vector 3, so it shows two. The X engine refuses a flop design too."""
+    monkeypatch.chdir(tmp_path)
+    cfg = tmp_path / "config.ofs"
+    _fixture_config(cfg, "tiny_dff.json", engine="x")
+    ext = _exhaustive_ext(tmp_path, ["CLK", "D"])
+    runner = Runner(load_config(cfg, "tiny_dff"))
+    runner.init()
+
+    with pytest.raises(RunnerError, match="sequential elements") as exc:
+        runner.sim(ext=ext)
+    assert "--scan" in str(exc.value)
+    assert not runner.cfg.coverage_report_path.exists()
 
 
 def test_cli_sim_ext_on_a_flip_flop_design_gives_clean_scan_hint(

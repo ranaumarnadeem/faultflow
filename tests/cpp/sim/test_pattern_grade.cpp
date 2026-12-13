@@ -168,7 +168,8 @@ TEST_CASE("A design with state or a loop has no gate depth", "[pattern_grade]") 
              {"r", {{"direction", "input"}, {"bits", {3}}}},
              {"q", {{"direction", "output"}, {"bits", {4}}}}}},
            {"cells", {{"u0", nand(2, 5, 4)}, {"u1", nand(3, 4, 5)}}},
-           {"netnames", json::object()}}}}}});
+           {"netnames", json::object()}}}}}},
+      true);  // a two-valued graph refuses a loop
   CHECK(loop.cg.gate_depth.empty());
 }
 

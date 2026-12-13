@@ -86,6 +86,7 @@ In `--out` (default `mbist_<top>`):
 | `insertion.json` | What was inserted where |
 | `<top>_mbist.icl`, `<top>_mbist.bsd` | With `jtag`: the IJTAG network's ICL, and the TAP-only BSDL |
 | `<top>_run_mbist.pdl`, `<top>_run_mbist.vec` | With `jtag`: the program that runs every BIST and checks it, as PDL and as TCK and clock vectors |
+| `<top>_run_mbist.tck.json` | With `jtag`: the same run as the program `ff.py jtag` grades ([below](#grading-the-bist-run)) |
 | `<top>_mbist.ofs`, `synth/` | With `-c`: the synthesized chip, and the `.ofs` for it |
 
 The written RTL is elaborated again before `mbist-insert` returns: Yosys's `check` may
@@ -192,6 +193,30 @@ python3 ff.py jtag --top chip_top -c mbist_chip_top/chip_top_mbist.ofs
 - The coverage report breaks coverage down by category, `mbist_shell` included
   ([Outputs](outputs.md)).
 
+### Grading the BIST run
+
+With `[simulation] engine = x`, `ff.py jtag` also grades the run that tests the
+memories: after the integrity program, it plays `<top>_run_mbist.tck.json` against the
+faults that program didn't detect.
+
+- The program is the vectors of `<top>_run_mbist.vec` behind its own TRST and chip
+  reset. **The memory clock runs only in the run loops**: the tester stops it during
+  TCK periods. That is the protocol graded.
+- The memories' outputs are unknown. So `bist_fail` can't be checked in simulation
+  (`unverified_checks`, one per memory) and nothing is credited at those bits; on
+  silicon the read still tests the memory.
+- As for the integrity program, a fault is credited at any shifted TDO bit that differs
+  from the fault-free value, not only at the bits the PDL reads.
+- Faults first detected here are listed under the test `mbist_run`, and the report's
+  `jtag` block gains `mbist`.
+
+Expect little: the run mostly repeats what scan and the integrity program already
+detect. What it adds is the path scan holds still -- a control TDR bit stuck at its
+reset value, `bist_done` stuck low.
+
+The two-valued engine leaves the run out (`mbist=not_graded`): it has no unknown value
+to give the memories' data.
+
 ---
 
 ## Static controls behind the TAP
@@ -252,7 +277,8 @@ boundary_scan: {clocks: [clk]}       # or true; also {exclude: [some_port]}
 ```
 
 Every bit of every input and output of your chip gets a cell, except the control ports
-and the ports you `exclude` -- an inout is refused, so exclude it. The clocks you list get an
+and the ports you `exclude`. An inout gets two (see Inout pads below; on the X engine
+only). The clocks you list get an
 **observe-only** cell (`BC_4`: it captures the pin and drives nothing), and the chip reset
 an input cell, so every pin of the chip is observed, as IEEE 1149.1 asks. If you
 `exclude` the reset, the clocks get no cell either: the test program moves a clock only
@@ -295,7 +321,61 @@ since the register captures them: every flop an output comes from must be reset 
 chip reset (which the program asserts) or held, and no memory's read data may reach an
 output through logic alone (a memory is unknown to the two-valued simulator).
 Otherwise `ff.py jtag` refuses, naming the outputs an unknown value can reach and the
-memories it comes from. Register such a path, or `exclude` those outputs.
+memories it comes from. Register such a path, or `exclude` those outputs -- or grade
+the chip on the X engine.
+
+With `[simulation] engine = x` an output may be unknown, and so may a memory's read
+data: `ff.py jtag` then needs a known TDO only where the program compares it, credits
+no fault where the fault-free chip is unknown, and decides a fault that only possibly
+differs over multiple observation times (detected if every value of the unknowns shows
+it somewhere, perhaps at a different bit for each). What stays possible is reported as
+`possible` and credited at `[fault_model] possible_credit`.
+
+### Inout pads
+
+A chip may have inout pads its own logic drives through a tri-state driver (`assign pad =
+oe ? v : 1'bz;`) and reads back. That is tri-state logic, which only the X engine models,
+so `mbist-insert` accepts it only when the design's `.ofs` says `[simulation] engine = x`
+(otherwise it refuses, naming the engine), and synthesizes the driver onto the library's
+tri-state buffer.
+
+Each bit of an inout gets a **control cell** (`BC_1`, holding the driver's enable) and a
+**bidirectional cell** (`BC_7`, holding its data and always capturing the pad itself,
+whoever drives it). The chip's own driver is kept: its enable and data come through a
+mode mux each, so under EXTEST the register drives the pad (control cell 1) or releases it
+(0), and the pad -- the net the chip reads -- is never moved.
+
+`ff.py jtag` drives a released pad as a tester does: the integrity program has an `inout`
+pin per pad bit with a `value`, a `drive` column (1 where the tester drives the value,
+the register having released the pad) and a `care` column (1 where the register drives
+the pad and the program checks it). The simulator gives each such pad a tester driver of
+its own, a value and an enable input into the pad's bus, so a pad the register drives and
+the tester drives at once reads X, and one nothing drives floats (X) and is compared
+nowhere. The graph that has these drivers has the same fault sites as the scan
+campaign's, and `ff.py jtag` finds each fault in it by its site key.
+
+An inout in a program graded on the two-valued engine is refused. Scan patterns don't
+drive an inout pad: it is an output the chip drives, and X where it doesn't.
+
+#### Not supported yet
+
+- **Scan on inout pads (deferred).** Only `ff.py jtag` drives a pad as a tester does. The
+  scan flow (`sim --scan`, ATPG, exported patterns, STIL, the replays) never puts a value on
+  a pad whose driver the chip has released, so that pad reads X in a scan pattern and logic
+  behind it is observed only as *possible* where the chip's own driver is off. An inout
+  adds no over-credit to scan: its patterns replay on the sky130 cells. What is lost is
+  coverage of the logic behind a pad, and only a chip with bidirectional buses has any.
+  The register's own EXTEST program, graded by `ff.py jtag`, still tests the pads
+  themselves. Giving the scan protocol and the ATPG view a tester driver on each such pad
+  is a large change and is not planned for now.
+- **Only the pattern above is built and tested**: a pad the chip's own logic drives
+  through one tri-state driver (`assign pad = oe ? v : 1'bz;`) and reads back.
+- **A known gap on a boundary-scan chip (not fixed).** On the X engine, the scan campaign
+  of the test chip `boundary.yml` credits 9 faults (Q-stem and Q-mux faults) that the scalar
+  X scan protocol does not show. It happens without inout pads too, so it predates them; the
+  test that would catch it is a strict expected failure in `test_boundary_x.py`. Until it is
+  fixed, do not trust X-engine scan credit on a chip with a boundary register as
+  protocol-reproduced.
 
 ---
 
@@ -313,3 +393,5 @@ memories it comes from. Register such a path, or `exclude` those outputs.
   buffer or a gate is refused.
 - No credit is given for the BIST run itself: the memories are blackboxes, unknown to
   the two-valued simulator.
+- Inout pads in a boundary register work on the X engine only, and not in the scan flow
+  (see [Inout pads](#inout-pads), "Not supported yet").

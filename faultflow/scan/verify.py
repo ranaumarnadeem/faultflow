@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ def reduced_protocol_matches(
     loc_two_capture: bool = False,
     los_two_capture: bool = False,
     los_launch_scan_in: dict[int, bool] | None = None,
+    x_unknown_nets: Sequence[int] | None = None,
 ) -> bool:
     verify_golden_scan_protocol(
         cfg,
@@ -35,6 +37,7 @@ def reduced_protocol_matches(
         loc_two_capture=loc_two_capture,
         los_two_capture=los_two_capture,
         los_launch_scan_in=los_launch_scan_in,
+        x_unknown_nets=x_unknown_nets,
     )
     return True
 
@@ -52,7 +55,13 @@ def verify_golden_scan_protocol(
     loc_two_capture: bool = False,
     los_two_capture: bool = False,
     los_launch_scan_in: dict[int, bool] | None = None,
+    x_unknown_nets: Sequence[int] | None = None,
 ) -> None:
+    """Raise RunnerError unless the scan protocol on the generic netlist gives
+    the expected bits the reduced view computed. `x_unknown_nets` not None: on the
+    X engine, every flop powered up unknown and those nets (an unknown blackbox's
+    outputs) unknown in every cycle; an expected bit -- every one compared, not
+    the pattern's don't-cares -- must then be known and equal."""
     from faultflow.runner.runner import RunnerError, _load_core
 
     core = _load_core()
@@ -75,48 +84,79 @@ def verify_golden_scan_protocol(
     max_chain_length = int(manifest.get("max_chain_length", 0))
 
     cell_map = resolve_scan_cell_map(cfg)
-    # The same fault-free replay on either engine ([scan] golden_engine).
-    replay = (
-        core.simulate_scan_pattern
-        if cfg.scan.golden_engine == "scalar"
-        else core.simulate_scan_pattern_bit_parallel
-    )
-    result = dict(
-        replay(
-            str(generic_json),
-            str(cell_map),
-            clock_ports,
-            clock_off_states=clock_off_states,
-            scan_enable_port=scan_enable,
-            scan_input_ports=scan_input_ports,
-            scan_output_ports=scan_output_ports,
-            functional_output_ports=functional_output_order,
-            max_chain_length=max_chain_length,
-            load_seqs=pattern.load_seqs,
-            capture_pi_values=pattern.capture_pi_values,
-            unsupported_policy=cfg.simulation.unsupported_cells,
-            blackbox_instances=list(cfg.blackbox_instances),
-            loc_two_capture=loc_two_capture,
-            los_two_capture=los_two_capture,
-            los_launch_scan_in=los_launch_scan_in or {},
-            # Its capture set's clocks alone pulse at its launch and capture.
-            active_clock_ports=list(pattern.capture_clocks or []),
-            preamble_cycles=pattern.preamble_cycles,
-            shift_pi_values=pattern.shift_pi_values,
-            setup_cycles=setup_request(pattern.setup),
-            functional_scan_inputs=shared_scan_inputs(manifest),
+    # Its capture set's clocks alone pulse at its launch and capture.
+    active_clock_ports = list(pattern.capture_clocks or [])
+    if x_unknown_nets is not None:
+        result = dict(
+            core.simulate_scan_pattern_x(
+                str(generic_json),
+                str(cell_map),
+                clock_ports,
+                clock_off_states=clock_off_states,
+                scan_enable_port=scan_enable,
+                scan_input_ports=scan_input_ports,
+                scan_output_ports=scan_output_ports,
+                functional_output_ports=functional_output_order,
+                max_chain_length=max_chain_length,
+                load_seqs=pattern.load_seqs,
+                capture_pi_values=pattern.capture_pi_values,
+                unsupported_policy=cfg.simulation.graph_policy,
+                active_clock_ports=active_clock_ports,
+                blackbox_instances=list(cfg.blackbox_instances),
+                preamble_cycles=pattern.preamble_cycles,
+                shift_pi_values=pattern.shift_pi_values,
+                setup_cycles=setup_request(pattern.setup),
+                unknown_nets=list(x_unknown_nets),
+                loc_two_capture=loc_two_capture,
+                los_two_capture=los_two_capture,
+                los_launch_scan_in=los_launch_scan_in or {},
+                functional_scan_inputs=shared_scan_inputs(manifest),
+            )
         )
-    )
+    else:
+        # The same fault-free replay on either engine ([scan] golden_engine).
+        replay = (
+            core.simulate_scan_pattern
+            if cfg.scan.golden_engine == "scalar"
+            else core.simulate_scan_pattern_bit_parallel
+        )
+        result = dict(
+            replay(
+                str(generic_json),
+                str(cell_map),
+                clock_ports,
+                clock_off_states=clock_off_states,
+                scan_enable_port=scan_enable,
+                scan_input_ports=scan_input_ports,
+                scan_output_ports=scan_output_ports,
+                functional_output_ports=functional_output_order,
+                max_chain_length=max_chain_length,
+                load_seqs=pattern.load_seqs,
+                capture_pi_values=pattern.capture_pi_values,
+                unsupported_policy=cfg.simulation.unsupported_cells,
+                blackbox_instances=list(cfg.blackbox_instances),
+                loc_two_capture=loc_two_capture,
+                los_two_capture=los_two_capture,
+                los_launch_scan_in=los_launch_scan_in or {},
+                active_clock_ports=active_clock_ports,
+                preamble_cycles=pattern.preamble_cycles,
+                shift_pi_values=pattern.shift_pi_values,
+                setup_cycles=setup_request(pattern.setup),
+                functional_scan_inputs=shared_scan_inputs(manifest),
+            )
+        )
+    # The X engine: an unknown bit (None) matches no expected value.
     real_po_values = dict(result.get("real_po_values", {}))
     unload_raw = result.get("unload_seqs", {})
     unload_seqs = {
-        int(chain_id): [bool(bit) for bit in bits]
+        int(chain_id): [None if bit is None else bool(bit) for bit in bits]
         for chain_id, bits in dict(unload_raw).items()
     }
 
     for port in functional_output_order:
         expected = bool(reduced_vector.get(port, False))
-        actual = bool(real_po_values.get(port, False))
+        found = real_po_values.get(port, False)
+        actual = None if found is None else bool(found)
         if expected != actual:
             raise RunnerError(
                 "golden scan protocol mismatch on functional PO "

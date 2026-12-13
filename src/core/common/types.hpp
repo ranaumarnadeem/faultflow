@@ -11,6 +11,10 @@ using CompiledNetIndex = uint32_t;
 
 inline constexpr YosysNetID CONST0_NET_ID = -1;
 inline constexpr YosysNetID CONST1_NET_ID = -2;
+// An x or z bit of the netlist, kept apart only by an X-mode parse (ParsedGraph
+// keep_x): the X engine reads it as an unknown constant (GateType CONSTX). The
+// two-valued path ties x and z to CONST0_NET_ID.
+inline constexpr YosysNetID XZ_NET_ID = -3;
 
 inline constexpr CompiledNetIndex UNUSED_INPUT =
     std::numeric_limits<CompiledNetIndex>::max();
@@ -126,6 +130,27 @@ enum class GateType {
   // whether it lets its flops capture -- what their capture holds on.
   ICG_EN,        // in1 | in2: the root gate of its clock
   ICG_EN_CHAIN,  // in0 & (in1 | in2): in0 the enable of the gate before it
+  // X engine only (an X-mode compile, never a two-valued graph): none has a
+  // two-valued function, so eval_gate and the cell maps never see them.
+  CONSTX,  // an x or z bit of the netlist: unknown
+  // A level-sensitive latch (node_type LATCH): in0 D, in1 the enable, in2
+  // clear, in3 preset (CompiledSimGraph::latch_configs[ff_cfg] has their
+  // levels). Stateful: transparent while the enable is active, holding
+  // otherwise, clear and preset forcing it; it powers up as a flop does.
+  LATCH,
+  // A tristate driver (node_type TBUF): in0 the data, in1 the enable, active high
+  // (_P) or low (_N); TINV drives the data inverted. It drives Z while disabled,
+  // onto a private net only a bus resolver reads.
+  TBUF_P,
+  TBUF_N,
+  TINV_P,
+  TINV_N,
+  // A tristate bus: its drivers' private nets (up to six; BUS_MERGE combines six
+  // into one for a wider bus). Z yields to a driven value, 0 against 1 is X;
+  // BUS_RES drives the bus itself, X where no driver drives it (Z reads as X at
+  // every cell input).
+  BUS_MERGE,
+  BUS_RES,
 };
 
 enum class NodeType { GATE, FF, LATCH, CONST, TBUF, ICG };
@@ -143,6 +168,8 @@ struct FFControlConfig {
 
 struct FFConfig {
   TriggerType trigger = TriggerType::POSEDGE;
+  // A latch (NodeType LATCH): clock_net is its enable, active at this level.
+  Polarity latch_enable_level = Polarity::ACTIVE_HIGH;
   int clock_net = -1;
   int data_net = -1;
   int output_net = -1;
@@ -182,6 +209,9 @@ enum class FaultStatus : uint8_t {
   DETECTED = 1,
   UNDETECTED = 2,
   REDUNDANT = 3,
+  // The X engine saw the faulty output unknown where the good one is known, and
+  // never a definite difference: credited by [fault_model] possible_credit.
+  POSSIBLE = 4,
 };
 
 enum class FaultExclusion : uint8_t {

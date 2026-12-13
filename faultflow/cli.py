@@ -115,6 +115,12 @@ def _parser() -> argparse.ArgumentParser:
         help="Override [fault_model] model for this sim run",
     )
     sim.add_argument(
+        "--engine",
+        choices=["two_valued", "x"],
+        help="Override [simulation] engine for this sim run: x also carries unknown "
+        "values, and models latches, loops and tristate buses",
+    )
+    sim.add_argument(
         "--launch",
         choices=["loc", "los"],
         help="Override [fault_model] launch for this sim run: a scan transition "
@@ -911,12 +917,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "init":
             print(service.initialize(cfg).message)
         elif args.command == "sim":
-            if args.launch is not None:
-                cfg = load_config(
-                    Path(args.config),
-                    args.top,
-                    {**overrides, "fault_model.launch": args.launch},
-                )
+            given = {
+                "fault_model.launch": args.launch,
+                "simulation.engine": args.engine,
+            }
+            if any(given.values()):
+                chosen = {key: value for key, value in given.items() if value}
+                cfg = load_config(Path(args.config), args.top, {**overrides, **chosen})
             if getattr(args, "model", None) is not None:
                 import dataclasses
 

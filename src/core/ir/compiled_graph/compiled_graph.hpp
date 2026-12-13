@@ -31,6 +31,10 @@ struct SimNode {
 struct CompiledSimGraph {
   std::vector<SimNode> nodes;
   std::vector<CompiledFFConfig> ff_configs;
+  // An X-mode graph's latches (GateType LATCH, SimNode::ff_cfg): the enable's
+  // level (enable_polarity), clear and preset. Never in ff_configs, which
+  // pairs with ff_nodes.
+  std::vector<CompiledFFConfig> latch_configs;
   std::vector<int> ff_nodes;
   std::vector<uint32_t> fanout_offsets;
   std::vector<uint32_t> fanout_targets;
@@ -53,23 +57,32 @@ struct CompiledSimGraph {
   // function of the (immutable) topology, so it is computed once at compile and
   // reused by the ATPG cone extraction instead of being rebuilt per fault.
   std::vector<int> driver_index;
+  // Compiled for the X engine (NormalizedGraph::x_mode): it may hold nodes no
+  // two-valued engine evaluates (GateType CONSTX).
+  bool x_mode = false;
+  // An X-mode graph with combinational loops (empty otherwise): in_loop[i] when
+  // node i is on one; loop_levels[l] when level l holds one, which the X engines
+  // settle to a fixed point (every loop is all in one level).
+  std::vector<uint8_t> in_loop;
+  std::vector<uint8_t> loop_levels;
   // Every gate comes after the gates driving it (false: a combinational loop), so a part
   // of the design closed under fan-in can be evaluated on its own. Set by GraphCompiler,
   // as the three lists below are; they are empty without it.
   bool ordered = false;
-  // A graph without state (first_detections): per node, one more than the deepest node
-  // driving it, 0 for none.
+  // A graph of plain gates alone (first_detections): per node, one more than the deepest
+  // node driving it, 0 for none.
   std::vector<uint32_t> gate_depth;
-  // A graph with state (SequenceReplay): the gates the flops' clocks, sets, resets, data
-  // enables and scan enables depend on, and every clock gate; then the further ones that
+  // Any other (SequenceReplay): the gates the flops' clocks, sets, resets, data enables
+  // and scan enables depend on, and every clock gate and latch; then the further ones that
   // what an edge latches depends on while every scan flop shifts -- scan inputs, and the
   // data of flops without scan.
   std::vector<uint32_t> control_nodes;
   std::vector<uint32_t> shift_nodes;
   // True when no node holds state from one evaluation to the next (no flop, no
   // clock gate): evaluating the graph again on the same inputs changes nothing.
-  // Set by GraphCompiler; a graph built any other way keeps false, which is
-  // always correct (the simulator then evaluates as if it held state).
+  // Set by GraphCompiler, never for an X-mode graph; a graph built any other way
+  // keeps false, which is always correct (the simulator then evaluates as if it
+  // held state).
   bool stateless = false;
 };
 

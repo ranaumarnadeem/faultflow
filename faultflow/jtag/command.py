@@ -2,8 +2,9 @@
 network-integrity program played through the TAP of the stitched netlist.
 
 The grade runs on the scan campaign's own netlist (the scan manifest's
-``generic_json``), cell map and blackboxes, so its fault rows -- ids and compiled net
-indices -- are used as they are. In order: the X-isolation proof
+``generic_json``), cell map, blackboxes and engine (``sim --engine`` picks one for a
+run: the campaign's config hash says which). Its fault rows' ids are used as they
+are, each found by site key in the graph graded. In order: the X-isolation proof
 (:mod:`faultflow.jtag.xcheck`), the golden gate
 (:func:`faultflow.jtag.grade.golden_gate`), then the faults; the credit lands in side
 tables (:mod:`faultflow.jtag.store`) and the coverage report is rewritten with ``jtag``
@@ -15,20 +16,32 @@ IDCODE, and the chip reset its control TDRs also clear on: the program is built 
 that TAP, and that reset is pulsed during the program's TRST lead-in. A
 ``boundary_register`` in it makes the program a version 2 one, which drives the
 chip's inputs and checks its outputs too.
+
+With [simulation] engine = x, the BIST run mbist-insert wrote (the manifest's
+``bist_program``, or [jtag] mbist_program) is graded as well, on the faults the
+integrity program doesn't detect, the memories' outputs unknown. The two-valued
+engine leaves it out: it can't hold the memories' data out of the grade.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from faultflow.config import FaultflowConfig, JtagConfig
-from faultflow.jtag.grade import FaultRow, golden_gate, grade_faults
+from faultflow.jtag.grade import (
+    FaultRow,
+    JtagGrade,
+    golden_gate,
+    grade_faults,
+    merge_grades,
+)
 from faultflow.jtag.program import (
     JtagProgramError,
     TckProgram,
@@ -48,6 +61,15 @@ class JtagError(RuntimeError):
     """``ff.py jtag`` can't run as asked; the message says why."""
 
 
+class _Run(NamedTuple):
+    """A program to grade: its setup, graph policy and fault-free TDO."""
+
+    program: TckProgram
+    setup: JtagSetup
+    policy: str
+    golden: list[int | None]
+
+
 @dataclass(frozen=True)
 class JtagOutcome:
     graded: int
@@ -58,6 +80,11 @@ class JtagOutcome:
     up_to_date: bool
     verified: bool
     combined_coverage: float | None = None  # scan + jtag test coverage, percent
+    possible: int = 0  # only possibly detected (the X engine)
+    # The BIST run: graded (its checks the simulation couldn't verify), or there but
+    # left out by the two-valued engine.
+    mbist_unverified: int | None = None
+    mbist_left_out: bool = False
 
     def message(self, top: str) -> str:
         combined = (
@@ -68,7 +95,14 @@ class JtagOutcome:
         return (
             f"jtag top={top} periods={self.periods} graded={self.graded} "
             f"detected={self.detected} reset_path_ungraded={self.reset_path} "
-            f"combined_coverage={combined}"
+            + (f"possible={self.possible} " if self.possible else "")
+            + (
+                ""
+                if self.mbist_unverified is None
+                else f"mbist=graded unverified_checks={self.mbist_unverified} "
+            )
+            + ("mbist=not_graded(needs engine=x) " if self.mbist_left_out else "")
+            + f"combined_coverage={combined}"
             + (" verified=true" if self.verified else "")
             + (
                 " up_to_date=true"
@@ -78,12 +112,37 @@ class JtagOutcome:
         )
 
 
-def _combined_coverage(conn: Any, campaign_id: int) -> float | None:
+def _combined_coverage(
+    conn: Any, campaign_id: int, possible_credit: float
+) -> float | None:
     from faultflow.db import summary
     from faultflow.jtag.store import report_blocks
 
-    blocks = report_blocks(conn, campaign_id, summary(conn, campaign_id=campaign_id))
+    data = summary(conn, campaign_id=campaign_id, possible_credit=possible_credit)
+    blocks = report_blocks(conn, campaign_id, data)
     return None if blocks is None else blocks[1]["test_coverage_percent"]
+
+
+def _possible_count(conn: Any, run_id: int) -> int:
+    from faultflow.jtag.store import ensure_tables
+
+    ensure_tables(conn)  # a run recorded before possible detections were
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM jtag_possible WHERE run_id = ?", (run_id,)
+        ).fetchone()[0]
+    )
+
+
+def _unknown_nets(cfg: FaultflowConfig, netlist: Path, top: str) -> list[int]:
+    """With [simulation] engine = x, the nets an unknown blackbox drives: unknown in
+    every cycle, as the scan protocol holds them."""
+    if cfg.simulation.engine != "x" or not cfg.blackbox_x_instances:
+        return []
+    from faultflow.scan.x_mask import instance_output_nets
+
+    module = json.loads(netlist.read_text(encoding="utf-8"))["modules"][top]
+    return list(instance_output_nets(module, cfg.blackbox_x_instances))
 
 
 def _require_scan_campaign(conn: Any) -> int:
@@ -101,6 +160,33 @@ def _require_scan_campaign(conn: Any) -> int:
             "the scan campaign has no completed run: finish 'ff.py sim --scan'"
         )
     return int(campaign_id)
+
+
+def _on_campaign_engine(
+    conn: Any, campaign_id: int, cfg: FaultflowConfig
+) -> FaultflowConfig:
+    """``cfg`` on the engine the scan campaign was graded on: ``sim --engine``
+    overrides [simulation] engine for one run, and the campaign's faults, credits and
+    report are that engine's. Found by its config hash; ``cfg`` as it is when
+    neither engine's matches (the graph is then checked site by site)."""
+    from faultflow.config import ENGINES
+    from faultflow.runner.runner import Runner
+
+    row = conn.execute(
+        "SELECT config_hash FROM campaigns WHERE id = ?", (campaign_id,)
+    ).fetchone()
+    stored = str(row["config_hash"])
+    if Runner(cfg).config_hash() == stored:
+        return cfg
+    for engine in ENGINES:
+        if engine == cfg.simulation.engine:
+            continue
+        other = dataclasses.replace(
+            cfg, simulation=dataclasses.replace(cfg.simulation, engine=engine)
+        )
+        if Runner(other).config_hash() == stored:
+            return other
+    return cfg
 
 
 def _test_access(cfg: FaultflowConfig) -> AutombistTestAccess | None:
@@ -196,15 +282,16 @@ def _pin_map(
     module: Mapping[str, Any],
     program: TckProgram,
     access: AutombistTestAccess | None,
-) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    """The program's pins as netlist port bits: (drive, observe), each (pin name,
-    port bit). A pin names a bit by its HDL number; the ranges the manifest records
-    (or the netlist's own offset and upto) give its position."""
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]]]:
+    """The program's pins as netlist port bits: (drive, observe, inouts), each (pin
+    name, port bit). A pin names a bit by its HDL number; the ranges the manifest
+    records (or the netlist's own offset and upto) give its position."""
     ranges: dict[str, tuple[int, int, bool]] = {}
     if access is not None and access.boundary is not None:
         ranges = {p.name: (p.width, p.offset, p.upto) for p in access.boundary.ports}
     drive: list[tuple[str, str]] = []
     observe: list[tuple[str, str]] = []
+    inouts: list[tuple[str, str]] = []
     ports = module.get("ports", {})
     for pin in program.pins:
         port = ports.get(pin.port)
@@ -225,8 +312,9 @@ def _pin_map(
         if not 0 <= position < width:
             raise JtagError(f"the chip's {pin.port} has no bit for pin {pin.name}")
         bit = pin.port if width == 1 else f"{pin.port}[{position}]"
-        (drive if pin.direction == "input" else observe).append((pin.name, bit))
-    return drive, observe
+        group = {"input": drive, "output": observe}.get(pin.direction, inouts)
+        group.append((pin.name, bit))
+    return drive, observe, inouts
 
 
 def _build_setup(
@@ -244,9 +332,10 @@ def _build_setup(
     top = str(manifest["top"])
     drive: list[tuple[str, str]] = []
     observe: list[tuple[str, str]] = []
+    inouts: list[tuple[str, str]] = []
     if program.pins:
         data = json.loads(netlist.read_text(encoding="utf-8"))
-        drive, observe = _pin_map(data["modules"][top], program, access)
+        drive, observe, inouts = _pin_map(data["modules"][top], program, access)
     jcfg = cfg.jtag
     return analyze(
         core,
@@ -263,7 +352,34 @@ def _build_setup(
         drive=drive,
         observe=observe,
         clocks=_clock_pins(access, drive),
+        allow_unknown=cfg.simulation.engine == "x",
+        inouts=inouts,
     )
+
+
+def _in_graph(
+    core: Any,
+    netlist: Path,
+    cell_map: Path,
+    policy: str,
+    blackbox: list[str],
+    faults: list[FaultRow],
+) -> list[FaultRow]:
+    """``faults`` with the compiled indices of the graph ``policy`` builds, found by
+    site key: the campaign's indices are its own graph's (another with tester
+    drivers on inout pads, or another engine's)."""
+    index = {
+        str(row["site_key"]): int(row["compiled_net_index"])
+        for row in core.list_site_keys(str(netlist), str(cell_map), policy, blackbox)
+    }
+    missing = [f.site_key for f in faults if f.site_key not in index]
+    if missing:
+        raise JtagError(
+            f"the graph ff.py jtag grades ({policy}) has no fault site {missing[0]}: "
+            "the scan campaign and this config disagree (rerun 'ff.py sim --scan' "
+            "with it)"
+        )
+    return [f._replace(compiled_net_index=index[f.site_key]) for f in faults]
 
 
 def _clock_pins(
@@ -323,6 +439,35 @@ def _program(
     return manifest_program(access, cfg.jtag)
 
 
+def _mbist_program(
+    cfg: FaultflowConfig, access: AutombistTestAccess | None, unknowns: bool
+) -> tuple[TckProgram | None, bool]:
+    """The BIST run to grade with the integrity program, and whether there is one
+    the two-valued engine leaves out."""
+    path = cfg.jtag.mbist_program
+    if path is not None and not unknowns:
+        raise JtagError(
+            "[jtag] mbist_program is graded on the X engine only ([simulation] "
+            "engine = x): the memories' outputs are unknown"
+        )
+    if path is None and access is not None:
+        path = access.bist_program
+    if path is None or not unknowns:
+        return None, path is not None
+    try:
+        return load_program(path), False
+    except JtagProgramError as exc:
+        raise JtagError(str(exc)) from exc
+
+
+def _unverified(program: TckProgram, golden: list[int | None]) -> int:
+    """The care bits the fault-free simulation has no value for (a memory's)."""
+    return sum(
+        program.care[period] == "1" and value is None
+        for period, value in zip(program.shift_periods(), golden)
+    )
+
+
 def _file_digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -368,8 +513,6 @@ def run_jtag(
     manifest = json.loads(cfg.scan_manifest_path.read_text(encoding="utf-8"))
     netlist = Path(str(manifest["generic_json"]))
     cell_map = resolve_scan_cell_map(cfg)
-    unsupported = cfg.simulation.unsupported_cells
-    blackbox = list(cfg.blackbox_instances)
     access = _test_access(cfg)
     try:
         program = _program(cfg, program_path, access)
@@ -379,28 +522,59 @@ def run_jtag(
         export.write_text(
             json.dumps(program.to_json(), indent=1) + "\n", encoding="utf-8"
         )
-
-    start = time.perf_counter()
-    setup = _build_setup(core, cfg, netlist, access, program)
-    golden = golden_gate(
-        core,
-        netlist,
-        cell_map,
-        program,
-        setup,
-        unsupported=unsupported,
-        blackbox=blackbox,
-    )
-    verified = False
-    if verify:
-        from faultflow.jtag.verify import verify_on_gate_level
-
-        verify_on_gate_level(cfg, manifest, program, setup, golden)
-        verified = True
-
-    key = run_key(program, _file_digest(netlist), setup, blackbox)
     with connect(cfg.db_path) as conn:
         campaign_id = _require_scan_campaign(conn)
+        cfg = _on_campaign_engine(conn, campaign_id, cfg)
+    # The scan campaign's graph policy ("+x" on the X engine, whose x/z bits are
+    # unknown).
+    unsupported = cfg.simulation.graph_policy
+    blackbox = list(cfg.blackbox_instances)
+
+    start = time.perf_counter()
+    # The X engine grades a chip with unknown values; the two-valued one doesn't
+    # (the setup proof refuses it).
+    unknowns = cfg.simulation.engine == "x"
+    unknown_nets = _unknown_nets(cfg, netlist, str(manifest["top"]))
+    mbist, mbist_left_out = _mbist_program(cfg, access, unknowns)
+    if mbist is not None and mbist.digest() == program.digest():
+        mbist = None  # asked for as the program itself
+    runs: list[_Run] = []
+    for played in (program, mbist):
+        if played is None:
+            continue
+        setup = _build_setup(core, cfg, netlist, access, played)
+        # The tester drives each inout pad through a driver of its own, in a graph
+        # that has it ("+io"): the same sites as the campaign's, other indices.
+        policy = (
+            f"{cfg.simulation.unsupported_cells}+io+x" if setup.inouts else unsupported
+        )
+        golden = golden_gate(
+            core,
+            netlist,
+            cell_map,
+            played,
+            setup,
+            unsupported=policy,
+            blackbox=blackbox,
+            unknowns=unknowns,
+            unknown_nets=unknown_nets,
+        )
+        if verify:
+            from faultflow.jtag.verify import verify_on_gate_level
+
+            verify_on_gate_level(cfg, manifest, played, setup, golden)
+        runs.append(_Run(played, setup, policy, golden))
+    verified = verify
+    setup = runs[0].setup
+    beside = (mbist, runs[1].setup) if mbist is not None else None
+    unverified = None if mbist is None else _unverified(mbist, runs[1].golden)
+
+    key = run_key(
+        program, _file_digest(netlist), setup, blackbox, unknowns, mbist=beside
+    )
+    periods = sum(len(run.program) for run in runs)
+    credit = cfg.fault_model.possible_credit
+    with connect(cfg.db_path) as conn:
         previous = latest_run(conn, campaign_id)
         if previous is not None and previous["run_key"] == key and not force:
             return JtagOutcome(
@@ -412,11 +586,14 @@ def run_jtag(
                     ).fetchone()[0]
                 ),
                 reset_path=int(previous["reset_path"]),
-                periods=len(program),
+                periods=periods,
                 seconds=time.perf_counter() - start,
                 up_to_date=True,
                 verified=verified,
-                combined_coverage=_combined_coverage(conn, campaign_id),
+                combined_coverage=_combined_coverage(conn, campaign_id, credit),
+                possible=_possible_count(conn, int(previous["id"])),
+                mbist_unverified=unverified,
+                mbist_left_out=mbist_left_out,
             )
         faults = [
             FaultRow(
@@ -439,20 +616,32 @@ def run_jtag(
     threads = resolve_sim_threads(
         sim_threads if sim_threads is not None else cfg.simulation.sim_threads
     )
-    grade = grade_faults(
-        core,
-        netlist,
-        cell_map,
-        program,
-        setup,
-        faults,
-        unsupported=unsupported,
-        blackbox=blackbox,
-        sim_threads=threads,
-        reference=reference,
-    )
+    grade: JtagGrade | None = None
+    for run in runs:
+        # The BIST run grades what the integrity program didn't detect.
+        left = faults
+        if grade is not None:
+            left = [f for f in faults if f.id not in grade.detected]
+        left = _in_graph(core, netlist, cell_map, run.policy, blackbox, left)
+        part = grade_faults(
+            core,
+            netlist,
+            cell_map,
+            run.program,
+            run.setup,
+            left,
+            unsupported=run.policy,
+            blackbox=blackbox,
+            sim_threads=threads,
+            reference=reference,
+            unknowns=unknowns,
+            unknown_nets=unknown_nets,
+        )
+        grade = part if grade is None else merge_grades(grade, part, len(faults))
+    assert grade is not None  # there is always the integrity program
     with connect(cfg.db_path) as conn:
-        record_run(conn, campaign_id, key, program, setup, grade)
+        graded_beside = None if beside is None else (beside[0], unverified or 0)
+        record_run(conn, campaign_id, key, program, setup, grade, mbist=graded_beside)
         write_reports(
             conn,
             cfg,
@@ -462,14 +651,17 @@ def run_jtag(
             },
             campaign_id=campaign_id,
         )
-        combined = _combined_coverage(conn, campaign_id)
+        combined = _combined_coverage(conn, campaign_id, credit)
     return JtagOutcome(
         graded=grade.graded,
         detected=len(grade.detected),
         reset_path=len(grade.reset_path),
-        periods=len(program),
+        periods=periods,
         seconds=time.perf_counter() - start,
         up_to_date=False,
         verified=verified,
         combined_coverage=combined,
+        possible=len(grade.possible),
+        mbist_unverified=unverified,
+        mbist_left_out=mbist_left_out,
     )

@@ -459,6 +459,156 @@ void split_fanout_branches(CompiledSimGraph& cg, const NormalizedGraph& ng,
   }
 }
 
+// The strongly connected components of the nodes: an edge from a net's driver to
+// each node reading it, none into a flop (a loop through one is sequential, not
+// combinational). `comp[i]` numbers node i's component in topological order (an
+// edge never goes to a lower number); `cyclic[c]`: c is a loop -- more than one
+// node, or one reading its own output. Iterative Tarjan.
+struct Components {
+  std::vector<int> comp;
+  std::vector<char> cyclic;
+  int count = 0;
+  std::vector<std::vector<int>> succ;
+};
+
+Components strongly_connected(const CompiledSimGraph& cg, size_t net_count) {
+  const size_t n = cg.nodes.size();
+  Components out;
+  std::vector<int> driver(net_count, -1);
+  for (size_t i = 0; i < n; ++i) {
+    if (cg.nodes[i].out < net_count) {
+      driver[cg.nodes[i].out] = static_cast<int>(i);
+    }
+  }
+  out.succ.assign(n, {});
+  std::vector<char> self(n, 0);
+  for (size_t v = 0; v < n; ++v) {
+    const SimNode& sn = cg.nodes[v];
+    if (sn.type == GateType::DFF || sn.type == GateType::INPUT) {
+      continue;
+    }
+    for (uint32_t slot : {sn.in0, sn.in1, sn.in2, sn.in3, sn.in4, sn.in5}) {
+      if (slot == UNUSED_INPUT || slot >= net_count || driver[slot] < 0) {
+        continue;
+      }
+      const auto u = static_cast<size_t>(driver[slot]);
+      out.succ[u].push_back(static_cast<int>(v));
+      self[v] = static_cast<char>(self[v] || u == v);
+    }
+  }
+  std::vector<int> index(n, -1);
+  std::vector<int> low(n, 0);
+  std::vector<char> on_stack(n, 0);
+  std::vector<int> stack;
+  std::vector<std::vector<int>> found;  // components, sinks first
+  int next = 0;
+  for (size_t root = 0; root < n; ++root) {
+    if (index[root] >= 0) {
+      continue;
+    }
+    std::vector<std::pair<int, size_t>> work{{static_cast<int>(root), 0}};
+    index[root] = low[root] = next++;
+    stack.push_back(static_cast<int>(root));
+    on_stack[root] = 1;
+    while (!work.empty()) {
+      auto& [v, edge] = work.back();
+      if (edge < out.succ[static_cast<size_t>(v)].size()) {
+        const int w = out.succ[static_cast<size_t>(v)][edge++];
+        if (index[static_cast<size_t>(w)] < 0) {
+          index[static_cast<size_t>(w)] = low[static_cast<size_t>(w)] = next++;
+          stack.push_back(w);
+          on_stack[static_cast<size_t>(w)] = 1;
+          work.emplace_back(w, 0);
+        } else if (on_stack[static_cast<size_t>(w)] != 0) {
+          low[static_cast<size_t>(v)] =
+              std::min(low[static_cast<size_t>(v)], index[static_cast<size_t>(w)]);
+        }
+        continue;
+      }
+      const int done = v;
+      work.pop_back();
+      if (!work.empty()) {
+        const int parent = work.back().first;
+        low[static_cast<size_t>(parent)] =
+            std::min(low[static_cast<size_t>(parent)], low[static_cast<size_t>(done)]);
+      }
+      if (low[static_cast<size_t>(done)] == index[static_cast<size_t>(done)]) {
+        std::vector<int> members;
+        int w = -1;
+        do {
+          w = stack.back();
+          stack.pop_back();
+          on_stack[static_cast<size_t>(w)] = 0;
+          members.push_back(w);
+        } while (w != done);
+        found.push_back(std::move(members));
+      }
+    }
+  }
+  out.count = static_cast<int>(found.size());
+  out.comp.assign(n, 0);
+  out.cyclic.assign(found.size(), 0);
+  for (size_t k = 0; k < found.size(); ++k) {
+    const int c = out.count - 1 - static_cast<int>(k);  // topological number
+    for (int v : found[k]) {
+      out.comp[static_cast<size_t>(v)] = c;
+    }
+    out.cyclic[static_cast<size_t>(c)] =
+        static_cast<char>(found[k].size() > 1 || self[static_cast<size_t>(found[k][0])]);
+  }
+  return out;
+}
+
+// An X-mode graph with a loop: every node's level from its component -- a
+// component's level one above the highest it reads from, a loop all in one level,
+// which the X engines settle to a fixed point. Leaves an acyclic graph's levels
+// as they are (returns false).
+bool loop_levels_for(const CompiledSimGraph& cg, size_t net_count,
+                     std::vector<int>& node_levels) {
+  const Components c = strongly_connected(cg, net_count);
+  if (std::none_of(c.cyclic.begin(), c.cyclic.end(), [](char x) { return x != 0; })) {
+    return false;
+  }
+  std::vector<std::vector<int>> members(static_cast<size_t>(c.count));
+  for (size_t v = 0; v < c.comp.size(); ++v) {
+    members[static_cast<size_t>(c.comp[v])].push_back(static_cast<int>(v));
+  }
+  std::vector<int> level(static_cast<size_t>(c.count), 0);
+  for (int k = 0; k < c.count; ++k) {  // topological order
+    for (int u : members[static_cast<size_t>(k)]) {
+      for (int v : c.succ[static_cast<size_t>(u)]) {
+        const int cv = c.comp[static_cast<size_t>(v)];
+        if (cv != k) {
+          level[static_cast<size_t>(cv)] =
+              std::max(level[static_cast<size_t>(cv)], level[static_cast<size_t>(k)] + 1);
+        }
+      }
+    }
+  }
+  for (size_t v = 0; v < node_levels.size(); ++v) {
+    node_levels[v] = level[static_cast<size_t>(c.comp[v])];
+  }
+  return true;
+}
+
+// After the nodes are in level order: which node is on a loop, and which level
+// holds one (CompiledSimGraph::in_loop, loop_levels).
+void flag_loops(CompiledSimGraph& cg, size_t net_count) {
+  const Components c = strongly_connected(cg, net_count);
+  cg.in_loop.assign(cg.nodes.size(), 0);
+  for (size_t v = 0; v < cg.nodes.size(); ++v) {
+    cg.in_loop[v] = static_cast<uint8_t>(c.cyclic[static_cast<size_t>(c.comp[v])]);
+  }
+  cg.loop_levels.assign(cg.level_starts.empty() ? 0 : cg.level_starts.size() - 1, 0);
+  for (size_t l = 0; l < cg.loop_levels.size(); ++l) {
+    for (int i = cg.level_starts[l]; i < cg.level_starts[l + 1]; ++i) {
+      if (cg.in_loop[static_cast<size_t>(i)] != 0) {
+        cg.loop_levels[l] = 1;
+      }
+    }
+  }
+}
+
 void rebuild_level_starts(CompiledSimGraph& cg,
                           const std::vector<int>& node_levels) {
   cg.level_starts.clear();
@@ -524,6 +674,26 @@ void rebuild_fanout_csr(CompiledSimGraph& cg) {
   }
 }
 
+// A gate without state, whose inputs and output are a 0, a 1 or (X mode) an X: no flop,
+// clock gate or latch, and no part of a tristate bus.
+bool is_plain_gate(GateType type) {
+  switch (type) {
+    case GateType::DFF:
+    case GateType::ICG_POS:
+    case GateType::ICG_NEG:
+    case GateType::LATCH:
+    case GateType::TBUF_P:
+    case GateType::TBUF_N:
+    case GateType::TINV_P:
+    case GateType::TINV_N:
+    case GateType::BUS_MERGE:
+    case GateType::BUS_RES:
+      return false;
+    default:
+      return true;
+  }
+}
+
 // Whether every gate comes after the gates driving it, and each net has one driver.
 bool drivers_first(const CompiledSimGraph& cg) {
   for (size_t i = 0; i < cg.nodes.size(); ++i) {
@@ -565,7 +735,8 @@ void find_shift_parts(CompiledSimGraph& cg) {
   std::vector<uint32_t> control;
   std::vector<uint32_t> data;
   for (const SimNode& n : cg.nodes) {
-    if (n.type == GateType::ICG_POS || n.type == GateType::ICG_NEG) {
+    if (n.type == GateType::ICG_POS || n.type == GateType::ICG_NEG ||
+        n.type == GateType::LATCH) {
       control.push_back(n.out);  // its latch moves in every pass
     } else if (n.type == GateType::DFF) {
       const CompiledFFConfig& cfg = cg.ff_configs[n.ff_cfg];
@@ -650,7 +821,40 @@ CompiledSimGraph GraphCompiler::compile(const NormalizedGraph& ng) {
   for (const auto& [nid, node] : ordered) {
     (void)nid;
     if (node->type != NodeType::GATE && node->type != NodeType::CONST &&
-        node->type != NodeType::FF) {
+        node->type != NodeType::FF && node->type != NodeType::LATCH) {
+      continue;
+    }
+
+    if (node->type == NodeType::LATCH) {
+      // An X-mode graph's latch (NormalizedGraph refuses one otherwise): a
+      // stateful node in level order, as a clock gate is, its levels in
+      // latch_configs. in0 D, in1 the enable, in2 clear, in3 preset.
+      SimNode sn;
+      sn.type = GateType::LATCH;
+      sn.in0 = map_net(node->ff_config.data_net, y2c, c2y);
+      sn.in1 = map_net(node->ff_config.clock_net, y2c, c2y);
+      if (node->ff_config.clear.present) {
+        sn.in2 = map_net(node->ff_config.clear.net, y2c, c2y);
+      }
+      if (node->ff_config.preset.present) {
+        sn.in3 = map_net(node->ff_config.preset.net, y2c, c2y);
+      }
+      sn.out = map_net(node->ff_config.output_net, y2c, c2y);
+      sn.ff_cfg = static_cast<uint32_t>(cg.latch_configs.size());
+      CompiledFFConfig cfg;
+      cfg.has_enable = true;
+      cfg.enable_polarity = node->ff_config.latch_enable_level;
+      cfg.has_clear = node->ff_config.clear.present;
+      cfg.clear_polarity = node->ff_config.clear.polarity;
+      cfg.clear_value = node->ff_config.clear.value;
+      cfg.has_preset = node->ff_config.preset.present;
+      cfg.preset_polarity = node->ff_config.preset.polarity;
+      cfg.preset_value = node->ff_config.preset.value;
+      cfg.clear_preset_conflict_value = node->ff_config.clear_preset_conflict_value;
+      cg.latch_configs.push_back(cfg);
+      node_levels.push_back(node->level);
+      cg.nodes.push_back(sn);
+      sim_owner_norm_id.push_back(nid);
       continue;
     }
 
@@ -740,13 +944,20 @@ CompiledSimGraph GraphCompiler::compile(const NormalizedGraph& ng) {
   }
 
   split_fanout_branches(cg, ng, sim_owner_norm_id, y2c, c2y, node_levels);
+  // An X-mode graph may hold combinational loops (a two-valued one never does:
+  // NormalizedGraph refuses them): level it by its strongly connected components.
+  const bool cyclic = ng.x_mode && loop_levels_for(cg, c2y.size(), node_levels);
   rebuild_level_starts(cg, node_levels);
+  if (cyclic) {
+    flag_loops(cg, c2y.size());
+  }
   cg.net_count = static_cast<int>(c2y.size());
   if (cg.net_sites.size() < static_cast<size_t>(cg.net_count)) {
     cg.net_sites.resize(static_cast<size_t>(cg.net_count));
   }
   cg.yosys_to_compiled = std::move(y2c);
   cg.compiled_to_yosys = std::move(c2y);
+  cg.x_mode = ng.x_mode;
 
   for (int po : ng.POs) {
     if (cg.yosys_to_compiled.count(po) && !ng.unobserved.count(po)) {
@@ -799,12 +1010,17 @@ CompiledSimGraph GraphCompiler::compile(const NormalizedGraph& ng) {
                      return cg.compiled_to_yosys[static_cast<size_t>(a)] <
                             cg.compiled_to_yosys[static_cast<size_t>(b)];
                    });
-  cg.stateless = std::none_of(cg.nodes.begin(), cg.nodes.end(), [](const SimNode& sn) {
-    return sn.type == GateType::DFF || sn.type == GateType::ICG_POS ||
-           sn.type == GateType::ICG_NEG;
-  });
+  // An X-mode graph may hold latches and loops: never taken as stateless.
+  cg.stateless =
+      !cg.x_mode &&
+      std::none_of(cg.nodes.begin(), cg.nodes.end(), [](const SimNode& sn) {
+        return sn.type == GateType::DFF || sn.type == GateType::ICG_POS ||
+               sn.type == GateType::ICG_NEG;
+      });
   cg.ordered = drivers_first(cg);
-  if (cg.ordered && cg.stateless) {
+  if (cg.ordered && std::all_of(cg.nodes.begin(), cg.nodes.end(), [](const SimNode& sn) {
+        return is_plain_gate(sn.type);
+      })) {
     cg.gate_depth = gate_depths(cg);
   } else if (cg.ordered) {
     find_shift_parts(cg);

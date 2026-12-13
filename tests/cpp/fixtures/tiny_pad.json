@@ -1,0 +1,82 @@
+{
+  "creator": "Yosys 0.61+129 (faultflow fixture generator)",
+  "modules": {
+    "tiny_pad": {
+      "attributes": {
+        "top": "00000000000000000000000000000001"
+      },
+      "ports": {
+        "d": { "direction": "input", "bits": [2] },
+        "oe_n": { "direction": "input", "bits": [3] },
+        "c": { "direction": "input", "bits": [4] },
+        "pad": { "direction": "inout", "bits": [10] },
+        "v": { "direction": "inout", "bits": [12, 13] },
+        "p_in": { "direction": "inout", "bits": [15] },
+        "y": { "direction": "output", "bits": [11] },
+        "w": { "direction": "output", "bits": [14] },
+        "q": { "direction": "output", "bits": [16] }
+      },
+      "cells": {
+        "u1": {
+          "hide_name": 0,
+          "type": "sky130_fd_sc_hd__ebufn_1",
+          "parameters": {},
+          "attributes": {},
+          "port_directions": { "A": "input", "TE_B": "input", "Z": "output" },
+          "connections": { "A": [2], "TE_B": [3], "Z": [10] }
+        },
+        "u2": {
+          "hide_name": 0,
+          "type": "sky130_fd_sc_hd__and2_1",
+          "parameters": {},
+          "attributes": {},
+          "port_directions": { "A": "input", "B": "input", "X": "output" },
+          "connections": { "A": [10], "B": [4], "X": [11] }
+        },
+        "u3": {
+          "hide_name": 0,
+          "type": "sky130_fd_sc_hd__ebufn_1",
+          "parameters": {},
+          "attributes": {},
+          "port_directions": { "A": "input", "TE_B": "input", "Z": "output" },
+          "connections": { "A": [2], "TE_B": [3], "Z": [12] }
+        },
+        "u4": {
+          "hide_name": 0,
+          "type": "sky130_fd_sc_hd__ebufn_1",
+          "parameters": {},
+          "attributes": {},
+          "port_directions": { "A": "input", "TE_B": "input", "Z": "output" },
+          "connections": { "A": [4], "TE_B": [3], "Z": [13] }
+        },
+        "u5": {
+          "hide_name": 0,
+          "type": "sky130_fd_sc_hd__and2_1",
+          "parameters": {},
+          "attributes": {},
+          "port_directions": { "A": "input", "B": "input", "X": "output" },
+          "connections": { "A": [12], "B": [13], "X": [14] }
+        },
+        "u6": {
+          "hide_name": 0,
+          "type": "sky130_fd_sc_hd__and2_1",
+          "parameters": {},
+          "attributes": {},
+          "port_directions": { "A": "input", "B": "input", "X": "output" },
+          "connections": { "A": [15], "B": [2], "X": [16] }
+        }
+      },
+      "netnames": {
+        "d": { "hide_name": 0, "bits": [2], "attributes": {} },
+        "oe_n": { "hide_name": 0, "bits": [3], "attributes": {} },
+        "c": { "hide_name": 0, "bits": [4], "attributes": {} },
+        "pad": { "hide_name": 0, "bits": [10], "attributes": {} },
+        "v": { "hide_name": 0, "bits": [12, 13], "attributes": {} },
+        "p_in": { "hide_name": 0, "bits": [15], "attributes": {} },
+        "y": { "hide_name": 0, "bits": [11], "attributes": {} },
+        "w": { "hide_name": 0, "bits": [14], "attributes": {} },
+        "q": { "hide_name": 0, "bits": [16], "attributes": {} }
+      }
+    }
+  }
+}

@@ -65,16 +65,16 @@ bool all_shifting(const CompiledSimGraph& cg, const std::vector<uint64_t>& nv) {
 
 }  // namespace
 
-SequenceReplay::SequenceReplay(const CompiledSimGraph& cg, const TestVector& vec,
-                               std::vector<std::vector<uint32_t>> nets)
-    : cg_(cg), vec_(vec), nets_(std::move(nets)) {
+ReplayPlan::ReplayPlan(const CompiledSimGraph& cg, const TestVector& vec,
+                       std::vector<std::vector<uint32_t>> sampled_nets)
+    : nets(std::move(sampled_nets)) {
   const auto sampled =
       std::count_if(vec.cycles.begin(), vec.cycles.end(),
                     [](const TestCycle& cycle) { return cycle.sample_outputs; });
-  if (static_cast<size_t>(sampled) != nets_.size()) {
+  if (static_cast<size_t>(sampled) != nets.size()) {
     throw std::invalid_argument("SequenceReplay: one list of nets per sampled cycle");
   }
-  for (const auto& list : nets_) {
+  for (const auto& list : nets) {
     for (uint32_t net : list) {
       if (net >= static_cast<uint32_t>(cg.net_count)) {
         throw std::invalid_argument("SequenceReplay: sampled net out of range");
@@ -82,7 +82,7 @@ SequenceReplay::SequenceReplay(const CompiledSimGraph& cg, const TestVector& vec
     }
   }
   if (!cg.ordered) {
-    return;  // run() evaluates the whole design
+    return;  // the whole design is evaluated
   }
 
   std::vector<uint8_t> known(cg.nodes.size(), 0);
@@ -92,29 +92,39 @@ SequenceReplay::SequenceReplay(const CompiledSimGraph& cg, const TestVector& vec
   for (uint32_t i = 0; i < cg.nodes.size(); ++i) {
     const GateType type = cg.nodes[i].type;
     if (!known[i] && type != GateType::DFF && type != GateType::INPUT) {
-      rest_.push_back(i);
+      rest.push_back(i);
     }
   }
   for (uint32_t i : cg.shift_nodes) {
     known[i] = 1;
   }
-  for (size_t t = 0; t < nets_.size(); ++t) {
-    if (t > 0 && nets_[t] == nets_[t - 1]) {
-      extra_.push_back(extra_.back());
+  for (size_t t = 0; t < nets.size(); ++t) {
+    if (t > 0 && nets[t] == nets[t - 1]) {
+      extra.push_back(extra.back());
       continue;
     }
     std::vector<uint8_t> seen = known;
-    extra_.push_back(fanin_nodes(cg, nets_[t], seen));
+    extra.push_back(fanin_nodes(cg, nets[t], seen));
   }
   for (int node : cg.ff_nodes) {
     const SimNode& n = cg.nodes[static_cast<size_t>(node)];
     for (uint32_t in : {n.in0, n.in1, n.in2, n.in4, n.in5}) {
       if (in != UNUSED_INPUT) {
-        held_.push_back(in);
+        held.push_back(in);
       }
     }
   }
+  while (first_active < vec.cycles.size() && !vec.cycles[first_active].fault_active) {
+    ++first_active;
+  }
+}
 
+SequenceReplay::SequenceReplay(const CompiledSimGraph& cg, const TestVector& vec,
+                               std::vector<std::vector<uint32_t>> nets)
+    : cg_(cg), vec_(vec), plan_(cg, vec, std::move(nets)) {
+  if (!cg.ordered || cg.x_mode) {
+    return;  // run() evaluates the whole design
+  }
   state_.init(cg.net_count, 1, static_cast<int>(cg.ff_configs.size()));
   for (const auto& [idx, value] : vec.initial_ff_state) {
     if (idx < state_.initial_ff_state.size()) {
@@ -125,18 +135,15 @@ SequenceReplay::SequenceReplay(const CompiledSimGraph& cg, const TestVector& vec
   if (!cg.stateless) {
     state_.latches.assign(static_cast<size_t>(cg.net_count), 0ULL);
   }
-  while (first_ < vec.cycles.size() && !vec.cycles[first_].fault_active) {
-    ++first_;
-  }
-  run_cycles(state_, 0, first_, FaultBatch{}, samples_);
+  run_cycles(state_, 0, plan_.first_active, FaultBatch{}, samples_);
 }
 
 std::vector<std::vector<uint64_t>> SequenceReplay::run(const FaultBatch& batch) const {
-  if (!cg_.ordered) {
+  if (!cg_.ordered || cg_.x_mode) {
     const Samples all = BitParallelSim().simulate_batch_samples(cg_, vec_, batch);
     Samples samples(all.size());
     for (size_t t = 0; t < all.size(); ++t) {
-      for (uint32_t net : nets_[t]) {
+      for (uint32_t net : plan_.nets[t]) {
         samples[t].push_back(all[t][net]);
       }
     }
@@ -145,7 +152,7 @@ std::vector<std::vector<uint64_t>> SequenceReplay::run(const FaultBatch& batch) 
   thread_local SimState state;
   state = state_;  // keeps this thread's capacity
   Samples samples = samples_;
-  run_cycles(state, first_, vec_.cycles.size(), batch, samples);
+  run_cycles(state, plan_.first_active, vec_.cycles.size(), batch, samples);
   return samples;
 }
 
@@ -182,7 +189,7 @@ void SequenceReplay::run_cycles(SimState& state, size_t begin, size_t end,
       evaluate(cg_, cg_.control_nodes, active, state);
       if (!state.settled) {
         // The first edge latches what this pass gives: no cycle settled before it.
-        evaluate(cg_, rest_, active, state);
+        evaluate(cg_, plan_.rest, active, state);
       }
       sim.update_ff_states(state, cg_);
     }
@@ -193,19 +200,19 @@ void SequenceReplay::run_cycles(SimState& state, size_t begin, size_t end,
       seed();
       evaluate(cg_, cg_.control_nodes, active, state);
       if (next && !all_shifting(cg_, nv)) {
-        evaluate(cg_, rest_, active, state);
+        evaluate(cg_, plan_.rest, active, state);
         continue;
       }
       evaluate(cg_, cg_.shift_nodes, active, state);
       if (cycle.sample_outputs) {
-        evaluate(cg_, extra_[samples.size()], active, state);
+        evaluate(cg_, plan_.extra[samples.size()], active, state);
       }
     }
     for (int f = 0; f < active.size; ++f) {
       state.fault_present[active.faults[f].net_index] = 0;
     }
     if (cycle.sample_outputs) {
-      const std::vector<uint32_t>& nets = nets_[samples.size()];
+      const std::vector<uint32_t>& nets = plan_.nets[samples.size()];
       std::vector<uint64_t> words;
       words.reserve(nets.size());
       for (uint32_t net : nets) {
@@ -213,7 +220,7 @@ void SequenceReplay::run_cycles(SimState& state, size_t begin, size_t end,
       }
       samples.push_back(std::move(words));
     }
-    for (uint32_t net : held_) {
+    for (uint32_t net : plan_.held) {
       state.prev_values[net] = nv[net];
     }
     state.settled = true;

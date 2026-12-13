@@ -10,13 +10,16 @@ The block counts each population and what its own test detected -- ``None`` wher
 test hasn't run, which is not zero -- and, once any has run, the chip's coverage with
 them all: every fault of the scan's, JTAG's and the WSP's populations, detected by the
 test that grades it or by any other that happens to (a fault scan leaves undetected and
-JTAG detects), and redundant only if scan proved it and none detected it.
+JTAG detects), and redundant only if scan proved it and none detected it. A fault scan
+or JTAG only possibly detects (the X engine) counts at the possible credit.
 """
 
 from __future__ import annotations
 
 import sqlite3
 from typing import Any, Mapping, Sequence
+
+from faultflow.db.sqlite import DEFAULT_POSSIBLE_CREDIT
 
 
 def graded_by_block(
@@ -33,7 +36,7 @@ def graded_by_block(
 
     jtag_run = jtag_store.latest_run(conn, campaign_id)
     wsp_run = wsp_grade.latest_run(conn, campaign_id)
-    joins, by_jtag, by_wsp = [], "0", "0"
+    joins, by_jtag, maybe_jtag, by_wsp = [], "0", "0", "0"
     params: list[int] = []
     if jtag_run is not None:
         joins.append(
@@ -41,6 +44,15 @@ def graded_by_block(
         )
         by_jtag = "(j.fault_id IS NOT NULL)"
         params.append(int(jtag_run["id"]))
+        if conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+            "AND name = 'jtag_possible'"
+        ).fetchone()[0]:
+            joins.append(
+                "LEFT JOIN jtag_possible p ON p.fault_id = f.id AND p.run_id = ?"
+            )
+            maybe_jtag = "(p.fault_id IS NOT NULL)"
+            params.append(int(jtag_run["id"]))
     if wsp_run is not None:
         joins.append("LEFT JOIN wsp_detections w ON w.fault_id = f.id AND w.run_id = ?")
         by_wsp = "(w.fault_id IS NOT NULL)"
@@ -48,18 +60,18 @@ def graded_by_block(
     rows = conn.execute(
         f"""
         SELECT f.exclusion, f.status, {by_jtag} AS by_jtag, {by_wsp} AS by_wsp,
-               COUNT(*)
+               {maybe_jtag} AS maybe_jtag, COUNT(*)
         FROM faults f {' '.join(joins)}
         WHERE f.campaign_id = ? AND f.collapsed_into IS NULL
-        GROUP BY f.exclusion, f.status, by_jtag, by_wsp
+        GROUP BY f.exclusion, f.status, by_jtag, by_wsp, maybe_jtag
         """,
         (*params, campaign_id),
     ).fetchall()
 
     faults = {"none": 0, "jtag": 0, "wsp": 0, "reset": 0}
     scan_detected = jtag_detected = wsp_detected = 0
-    structural = detected = redundant = 0
-    for exclusion, status, jtag_hit, wsp_hit, count in rows:
+    structural = detected = redundant = possible = 0
+    for exclusion, status, jtag_hit, wsp_hit, jtag_maybe, count in rows:
         count = int(count)
         if exclusion in faults:
             faults[exclusion] += count
@@ -76,6 +88,8 @@ def graded_by_block(
                 detected += count
             elif status == "redundant":
                 redundant += count
+            elif status == "possible" or jtag_maybe:
+                possible += count
     for key, name in (("jtag", "excluded_jtag"), ("wsp", "excluded_wsp")):
         if faults[key] != int(summary.get(name, 0)):
             raise RuntimeError(
@@ -100,15 +114,23 @@ def graded_by_block(
     }
     if jtag_run is not None or wsp_run is not None:
         denominator = structural - redundant
-        block["combined"] = {
+        # Only possibly detected (the X engine: by scan or JTAG, by none
+        # definitely): credited at the possible credit, as in summary's coverage.
+        credit = float(summary.get("possible_credit_percent", DEFAULT_POSSIBLE_CREDIT))
+        credited = detected + possible * credit / 100.0
+        combined: dict[str, Any] = {
             "structural_eligible": structural,
             "denominator": denominator,
             "detected": detected,
             "redundant": redundant,
             "test_coverage_percent": (
-                100.0 * detected / denominator if denominator else None
+                100.0 * credited / denominator if denominator else None
             ),
         }
+        if possible:
+            combined["possible"] = possible
+            combined["possible_credit_percent"] = credit
+        block["combined"] = combined
     return block
 
 
@@ -143,4 +165,9 @@ def graded_by_lines(block: Mapping[str, Any]) -> list[str]:
             f"  all tests:   {combined['detected']} / {combined['denominator']} "
             + ("n/a" if percent is None else f"{percent:.3f}%")
         )
+        if "possible" in combined:
+            lines.append(
+                f"  possible:    {combined['possible']}  (credited "
+                f"{combined['possible_credit_percent']:g}% each)"
+            )
     return lines

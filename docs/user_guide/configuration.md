@@ -136,10 +136,11 @@ libraries) and the decompressor's and compactor's, each mapping only onto
 | Key | Allowed values | Default | Meaning |
 |---|---|---|---|
 | `model` (alias `type`) | `stuck_at`, `transition` | `stuck_at` | Fault model. `model` is preferred; `type` is a back-compat alias |
-| `launch` | `loc`, `los` | `loc` | Transition launch style for **scan** transition ATPG. `los` (launch-on-shift) is supported for the scan flow only; combinational broadside transition rejects `los` |
+| `launch` | `loc`, `los` | `loc` | Transition launch style for **scan** transition ATPG. `los` (launch-on-shift) is supported for the scan flow only; combinational broadside transition rejects `los`. LOS rests on assumptions faultflow doesn't check (see [How far to trust launch-on-shift](../getting_started/concepts.md#how-far-to-trust-launch-on-shift)); use `loc` for the number you sign off on |
 | `collapsing` | bool | `true` (see note) | Enable equivalence-only fault collapsing — never dominance, so coverage is provably unchanged (see [Collapsing rules](../collapsing_rules.md)). `transition` + `collapsing=true` is an error |
 | `include_clock_faults` | bool | `false` | Count clock-net faults in the denominator |
 | `include_reset_faults` | bool | `false` | Grade async reset/set-tree faults via implication instead of excluding them. In a scan test a pattern may then set a reset input active, in the capture only: the input stays inactive while the chains shift (`shift_pi_values` in exported patterns). Fingerprinted — toggling it forces a fresh campaign |
+| `possible_credit` | 0 to 100 | `50` | With `[simulation] engine = x`: the coverage credit, in percent of a detection, of a fault only possibly detected (see below). Changes the percentages only, never a fault's status, so it is not fingerprinted |
 
 ```{important}
 `collapsing` defaults to **true** (on) when the key is omitted entirely.
@@ -153,6 +154,7 @@ line rather than setting it turns collapsing back on.
 | Key | Allowed values | Default | Meaning |
 |---|---|---|---|
 | `unsupported_cells` | `fail`, `blackbox` | `fail` | Policy when a cell is not in the cell map (see below) |
+| `engine` | `two_valued`, `x` | `two_valued` | The simulation engine. `x` carries an unknown value as well as 0 and 1 (see below). Fingerprinted: a campaign never resumes across engines |
 | `verify` | bool | `false` | Run the optional iverilog verification gate |
 | `verify_tool` | `iverilog` | `iverilog` | Verification backend |
 | `verify_use_power_pins` | bool | `false` | Drive `VPWR=1`/`VGND=0` and pass `-DUSE_POWER_PINS` in the generated testbench, for behavioral models that need it |
@@ -172,6 +174,91 @@ never redundant. A scan run masks it like a `[blackbox]` instance whose
 `output_value` is `x`, and refuses one whose output reaches a scan flop's clock,
 scan-in, scan-enable or async set/reset. The report lists the cells
 (`policy.unknown_cells`). There is no silent-skip option.
+```
+
+```{admonition} The X engine (engine = x)
+:class: note
+The default engine is two-valued: an `x` or `z` bit of the netlist reads as 0.
+`engine = x` runs the X engine instead, which also carries an unknown value: an
+`x` or `z` bit is unknown, and every cell computes exactly what its inputs
+determine (a cell's output is known when every value of its unknown inputs
+gives the same one). A fault is **detected** where the test shows a 0 against a
+1 at an output. It is **possibly detected** (status `possible`) where the good
+output is known but the faulty one is unknown, and no test shows it
+definitely. Such a fault counts `[fault_model] possible_credit` percent of a
+detection in both coverage percentages, 50% by default (the usual vendor
+convention); the denominator is unchanged. Where the good output is unknown,
+nothing is credited.
+
+The X engine also models level-sensitive latches: transparent while enabled,
+holding otherwise, powered up unknown (a combinational run grades each vector
+from power-up, so a closed latch reads unknown). Its synthesis puts a design's
+latches on the library's latch cells; a two-valued run treats a latch as a cell
+it does not model (`unsupported_cells`).
+
+It simulates combinational loops too: each loop is settled from its nets' last
+values by two-phase ternary simulation, so a loop of gates that holds a value
+(a cross-coupled NAND latch) keeps it, and one that does not settle (a ring
+oscillator) reads unknown. A two-valued run refuses a netlist with a loop and
+names its cells. SAT encodes a loop as it is and never proves a fault redundant
+through one.
+
+And it resolves tristate buses: one enabled driver gives the bus its value, two
+that disagree or none give unknown. Its synthesis keeps a design's `1'bz`
+drivers as the library's tristate buffers (a two-valued run's synthesis reads
+`1'bz` as a don't-care, as it always did, and refuses a tristate cell; a bus
+whose drivers it joins stops at a net with two drivers, which points to the X
+engine).
+
+SAT test generation follows the same rules: it looks for a test that detects a
+fault definitely, and with none, for one that may (`POSSIBLE`); it proves a
+fault redundant only when no value of the unknowns lets any test show it.
+`engine = x` grades stuck-at and transition faults in combinational runs
+(`ff.py sim`; `--ext` stuck-at) and in scan runs (`--scan`, `intest`, `extest`,
+launch on capture or on shift, with compression and compaction). The iverilog
+gate (`verify`) stays two-valued and refuses it.
+
+A transition fault counts only when its launch is known: the good machine holds
+the fault site at the old value in the launch frame and at the new value in the
+capture frame. Where an unknown leaves either open -- a flop capturing an unknown
+value at a launch-on-capture launch edge, say -- the edge may never happen and the
+fault gets no credit, possible or definite. Given a known launch, the capture is
+graded as a stuck-at is: definite, or possible where the faulty value is unknown.
+
+In a scan run the X engine simulates what the two-valued flow masks by cone: a
+blackbox output of unknown value (`[blackbox] output_value = x`, the default) and a
+frozen non-scan flop are unknown, and the scan protocol powers every flop and
+clock-gate latch up unknown. An observation point is then unknown in a pattern only
+where an unknown value actually reaches it -- a held input, or a value the pattern
+sets, may block it -- and the exported pattern leaves exactly those bits
+don't-care. Through a compactor, a compacted bit is unknown when any chain bit it
+folds in is. What stays as in a two-valued run: the check that no unknown value
+reaches the scan path, the stuck-ats that would let one past the held inputs
+(`blackbox_unresolved`), and the classification of a fault the view can't test
+(`hold_unresolved`, `blackbox_unresolved`, redundant). A fault a test shows only for
+some value of an unknown no scan test sets -- a latch's or loop's state, a floating
+bus, an x bit -- is undetected, with the reason `unknown_unresolved` in the report;
+it is not redundant, and not `blackbox_unresolved` unless a blackbox blocks it.
+A latch or a loop the chains don't reach keeps what the load leaves in it: its
+inputs change as the chains shift, so at the capture it may hold a known value.
+The ATPG view powers it
+up unknown at the capture, which can only hide a detection; a transition pattern's
+expected unload is the capture after its launch (a latch the capture closes keeps
+its launch value), and a transition fault the view only possibly detects is
+credited only where the full scan protocol shows it (a delay fault leaves the load
+alone, so the latch or loop holds the same value in the good and the faulty chip).
+A delay fault acts from the launch edge: a loop or latch the launched flops would
+change sees the slow net's old value until the capture. A stuck-at acts in the load
+too, as on the chip, where it can change what a latch or loop holds -- an enable
+stuck closed leaves it unknown, or the value it leaves shows the fault -- so a
+stuck-at the view only possibly detects is decided by the full scan protocol
+running the fault from power-up. A stuck-at on the scan path (what a scan flop's
+clock, scan-in, scan enable, clear or preset reads, or what a non-scan flop reads)
+keeps the fault-free load the ATPG view assumes. `ff.py jtag` and
+`ff.py wsp`, which always run on the X engine, then read the netlist's `x`/`z`
+bits as unknown too, as the scan campaign whose faults they grade did. The SoC chip number
+(`ff.py project`), the wrapper's coverage by part, the autoMBIST categories and the
+JTAG and WSP combined numbers count definite detections only.
 ```
 
 ## `[atpg]`
@@ -381,7 +468,7 @@ that pulses.
 | Key | Format | Meaning |
 |---|---|---|
 | `instances` | comma list, e.g. `u_sram, u_pll` | Instances modeled as test boundaries (pseudo-PI/PO). Scan runs model them opaque instead: a scan test can neither set, know nor observe them, so their inputs are unobserved and their outputs hold `output_value` |
-| `output_value` | `x` or `0`, plus per-instance `inst:x` / `inst:0` overrides, e.g. `x, u_rom:0` | Scan runs only: what an instance's outputs hold during the scan test. `x` (the default) is unknown, like an SRAM's output, which holds whatever it last read: every scan flop capture and primary output it reaches combinationally (for launch-on-capture, also through a flop that captured it at launch) gets no detection credit and is don't-care in exported patterns. Faults seen only there count as `blackbox_unresolved`. `0` asserts the design holds the output at 0 in test mode. An unknown output that reaches a scan flop's clock, scan-in, scan-enable or async set/reset is an error |
+| `output_value` | `x` or `0`, plus per-instance `inst:x` / `inst:0` overrides, e.g. `x, u_rom:0` | Scan runs only: what an instance's outputs hold during the scan test. `x` (the default) is unknown, like an SRAM's output, which holds whatever it last read: every scan flop capture and primary output it reaches combinationally (for launch-on-capture, also through a flop that captured it at launch) gets no detection credit and is don't-care in exported patterns. Faults seen only there count as `blackbox_unresolved`. With `[simulation] engine = x` nothing is masked by cone: the X engine carries the value as unknown, so a point it reaches is unknown (no credit, don't-care) only in the patterns that let it through. `0` asserts the design holds the output at 0 in test mode. An unknown output that reaches a scan flop's clock, scan-in, scan-enable or async set/reset is an error |
 
 ## `[testmode]`
 
@@ -591,6 +678,7 @@ campaign fingerprint (a JTAG grade keys itself to its program, netlist and holds
 | `tck`, `tms`, `tdi`, `trst_n`, `tdo` | port names | the same | The TAP's ports |
 | `hold` | `input:0\|1` list, e.g. `rst_n:0, test_mode:0` | — | What to hold other inputs at, over the defaults (0, or the level that keeps a flop's reset active) |
 | `program` | path | — | A `warptap-tck-program` JSON file to play; without it, one is built from the `[autombist] manifest` with warptap |
+| `mbist_program` | path | — | The BIST run to grade with it, a `faultflow-clocked-tck-program` JSON file; without it, the one the manifest names (`mbist-insert` writes it). Needs `[simulation] engine = x`. See [Grading the BIST run](mbist.md#grading-the-bist-run) |
 | `ir_width` | integer ≥ 2 | `4` | The TAP's instruction-register width, for a built program |
 | `idcode` | 32-bit integer (bit 0 set), or `none` | `0x1A5A5003` | The TAP's IDCODE value, for a built program; `none` for a TAP without one. A manifest that records the TAP's IDCODE wins; set here against it, it's refused |
 | `margin` | integer ≥ 1 | `8` | Sentinel bits fed past each register's length in a built program |

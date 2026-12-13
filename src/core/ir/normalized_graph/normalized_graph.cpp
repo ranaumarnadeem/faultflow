@@ -196,16 +196,116 @@ std::set<int> parse_unobserved_nets(const ParsedModule& mod,
   return out;
 }
 
+// Throws CombinationalLoopError naming the cells on the loop(s) among `stuck`
+// (the nodes the levelling pass never reached): those left once every node that
+// feeds no other stuck node is peeled off -- what lies downstream of a loop goes,
+// the loop and its self-loops stay.
+[[noreturn]] void throw_combinational_loop(const NormalizedGraph& ng,
+                                           std::set<int> stuck) {
+  std::map<int, std::set<int>> succ;
+  for (int nid : stuck) {
+    const NormNode& node = ng.nodes.at(nid);
+    if (node.type == NodeType::FF) {
+      continue;
+    }
+    for (const auto& [pin, in_net] : node.input_pins) {
+      (void)pin;
+      const auto net_it = ng.nets.find(in_net);
+      if (net_it != ng.nets.end() && stuck.count(net_it->second.driver) != 0) {
+        succ[net_it->second.driver].insert(nid);
+      }
+    }
+  }
+  for (bool peeled = true; peeled;) {
+    peeled = false;
+    for (auto it = stuck.begin(); it != stuck.end();) {
+      const auto s = succ.find(*it);
+      bool feeds = false;
+      if (s != succ.end()) {
+        for (int v : s->second) {
+          feeds = feeds || stuck.count(v) != 0;
+        }
+      }
+      if (feeds) {
+        ++it;
+      } else {
+        it = stuck.erase(it);
+        peeled = true;
+      }
+    }
+  }
+  std::set<std::string> cells;
+  for (int nid : stuck) {
+    cells.insert(ng.nodes.at(nid).instance);
+  }
+  std::string names;
+  int shown = 0;
+  for (const std::string& cell : cells) {
+    if (shown == 12) {
+      names += ", ... (" + std::to_string(cells.size()) + " cells)";
+      break;
+    }
+    names += (shown++ == 0 ? "" : ", ") + cell;
+  }
+  throw CombinationalLoopError(
+      "combinational loop through cells " + names +
+      ": the two-valued engine cannot simulate it; simulate it with the X engine "
+      "([simulation] engine = x)");
+}
+
+// Why a two-valued graph refuses a cell only the X engine models (a latch, a
+// tristate driver -- a library cell or the Yosys primitive synthesis left), or ""
+// for any other cell.
+std::string x_only_reason(const std::string& type, NodeType node_type, bool known) {
+  const auto starts = [&](const char* prefix) { return type.rfind(prefix, 0) == 0; };
+  const char* how =
+      ": the two-valued engine does not model it; simulate it with the X engine "
+      "([simulation] engine = x)";
+  if ((known && node_type == NodeType::LATCH) || starts("$_DLATCH") || starts("$_SR_")) {
+    return std::string("a latch") + how;
+  }
+  if ((known && node_type == NodeType::TBUF) || starts("$_TBUF_")) {
+    return std::string("a tristate driver") + how;
+  }
+  return "";
+}
+
+// A net with two drivers: a short, or what two-valued synthesis makes of a
+// tristate bus (it reads 1'bz as a don't-care and joins the bus's drivers).
+std::string two_drivers(const NormalizedGraph& ng, int net, const std::string& first,
+                        const std::string& second) {
+  const auto it = ng.nets.find(net);
+  const std::string name = it == ng.nets.end() || it->second.names.empty()
+                               ? ""
+                               : " (" + it->second.names.front() + ")";
+  return "Multiple drivers on net " + std::to_string(net) + name + ": " + first +
+         " and " + second +
+         ". A tristate bus? Two-valued synthesis joins its drivers; the X engine "
+         "([simulation] engine = x) keeps them as tristate buffers";
+}
+
+std::string driver_name(const NormalizedGraph& ng, int node) {
+  const auto it = ng.nodes.find(node);
+  return it == ng.nodes.end() || it->second.instance.empty()
+             ? std::string("another driver")
+             : "cell " + it->second.instance;
+}
+
 }  // namespace
 
 NormalizedGraph NormalizedGraph::from_parsed(
     const ParsedGraph& parsed, const CellMap& cell_map,
     const std::string& policy,
-    const std::set<std::string>& blackbox_instances) {
+    const std::set<std::string>& blackbox_instances, bool x_mode, bool tester_inouts) {
   NormalizedGraph ng;
+  ng.x_mode = x_mode;
   const ParsedModule& mod = parsed.top_module();
   std::map<int, int> parent;
   int next_node_id = 1;
+  // X mode: the private nets of tristate drivers and bus merges (is_internal),
+  // below every sentinel id; and each bus's drivers' nets.
+  int next_internal_net = -1000;
+  std::map<int, std::vector<int>> bus_drivers;
 
   // Phase 9: validate every named blackbox instance exists (never silently
   // ignore a blackbox directive — Policy 1 spirit).
@@ -327,10 +427,16 @@ NormalizedGraph NormalizedGraph::from_parsed(
         ng.unknown_cells.insert(inst);
         continue;
       }
+      const std::string why = x_mode ? "" : x_only_reason(cell.type, NodeType::GATE, false);
+      if (!why.empty()) {
+        throw UnsupportedCellError(cell.type, why);
+      }
       throw UnsupportedCellError(cell.type);
     }
 
-    if (entry->unsupported) {
+    // A latch needs unknown values (it powers up holding X): a two-valued graph
+    // treats it as a cell it does not model, as before the X engine.
+    if (entry->unsupported || (entry->node_type == NodeType::LATCH && !x_mode)) {
       if (policy == "blackbox") {
         ng.unknown_cells.insert(inst);
         if (!entry->outputs.empty()) {
@@ -358,11 +464,47 @@ NormalizedGraph NormalizedGraph::from_parsed(
         }
         continue;
       }
+      if (!entry->unsupported && !x_mode) {
+        throw UnsupportedCellError(cell.type, x_only_reason(cell.type, entry->node_type, true));
+      }
       throw UnsupportedCellError(cell.type);
     }
 
-    if (entry->node_type == NodeType::LATCH || entry->node_type == NodeType::TBUF) {
+    // The X engine models a latch from an entry with its pins (an ff block) and a
+    // tristate buffer from one with a tbuf block; a two-valued graph has no Z.
+    if ((entry->node_type == NodeType::LATCH && !entry->ff.present) ||
+        (entry->node_type == NodeType::TBUF && (!x_mode || !entry->tbuf.present))) {
+      if (entry->node_type == NodeType::TBUF && !x_mode) {
+        throw UnsupportedCellError(cell.type, x_only_reason(cell.type, entry->node_type, true));
+      }
       throw UnsupportedCellError(cell.type);
+    }
+
+    if (entry->node_type == NodeType::TBUF) {
+      // A driver of a tristate bus: onto a private net of its own (Z while
+      // disabled), the bus resolved from all its drivers after every cell.
+      const auto out_it = cell.conns.find(entry->tbuf.output);
+      if (out_it == cell.conns.end() || out_it->second.empty()) {
+        continue;  // drives nothing
+      }
+      const int own = next_internal_net--;
+      ensure_net(own);
+      ng.nets[own].is_internal = true;
+      NormNode node;
+      node.id = next_node_id++;
+      node.instance = inst;
+      node.type = NodeType::GATE;
+      const bool high = entry->tbuf.level == Polarity::ACTIVE_HIGH;
+      node.gate_type = entry->tbuf.invert ? (high ? GateType::TINV_P : GateType::TINV_N)
+                                          : (high ? GateType::TBUF_P : GateType::TBUF_N);
+      node.input_pins["A"] = first_conn_or_throw(cell, entry->tbuf.data, cell.type);
+      node.input_pins["E"] = first_conn_or_throw(cell, entry->tbuf.enable, cell.type);
+      node.input_order = {"A", "E"};
+      node.output_pins["Z"] = own;
+      ng.nets[own].driver = node.id;
+      bus_drivers[out_it->second.front()].push_back(own);
+      ng.nodes[node.id] = std::move(node);
+      continue;
     }
 
     if (entry->node_type == NodeType::ICG) {
@@ -436,7 +578,9 @@ NormalizedGraph NormalizedGraph::from_parsed(
         const int out_net = it->second.front();
         tie.output_pins[logical] = out_net;
         if (ng.nets[out_net].driver >= 0) {
-          throw ParseError("Multiple drivers on net " + std::to_string(out_net));
+          throw ParseError(two_drivers(ng, out_net,
+                                       driver_name(ng, ng.nets[out_net].driver),
+                                       "cell " + inst));
         }
         ng.nets[out_net].driver = tie.id;
         ng.nodes[tie.id] = std::move(tie);
@@ -448,8 +592,23 @@ NormalizedGraph NormalizedGraph::from_parsed(
     node.id = next_node_id++;
     node.instance = inst;
     node.type = entry->node_type;
-    node.gate_type =
-        entry->node_type == NodeType::FF ? GateType::DFF : entry->gate_type;
+    node.gate_type = entry->node_type == NodeType::FF      ? GateType::DFF
+                     : entry->node_type == NodeType::LATCH ? GateType::LATCH
+                                                           : entry->gate_type;
+    const bool stateful = entry->node_type == NodeType::FF ||
+                          entry->node_type == NodeType::LATCH;
+    if (cell.attrs.count(kUnknownTieAttr) != 0) {
+      if (entry->node_type != NodeType::CONST) {
+        throw ParseError("cell " + inst + " (type '" + cell.type + "') is marked " +
+                         kUnknownTieAttr + " but is no tie cell");
+      }
+      if (!x_mode) {
+        throw ParseError("tie cell " + inst + " is marked " + kUnknownTieAttr +
+                         ": an unknown value needs the X engine ([simulation] "
+                         "engine = x)");
+      }
+      node.gate_type = GateType::CONSTX;
+    }
 
     if (entry->node_type == NodeType::GATE) {
       node.input_order = entry->inputs;
@@ -473,8 +632,9 @@ NormalizedGraph NormalizedGraph::from_parsed(
     int qn_net = -1;
     for (const auto& [logical, lib_pin] : entry->outputs) {
       auto it = cell.conns.find(lib_pin);
-      if (entry->node_type == NodeType::FF && logical == "QN") {
-        // A flop's inverted output: driven by an inverter reading Q, below.
+      if (stateful && logical == "QN") {
+        // A flop's (or latch's) inverted output: driven by an inverter reading
+        // Q, below.
         if (it != cell.conns.end() && !it->second.empty()) {
           qn_net = it->second.front();
         }
@@ -484,16 +644,20 @@ NormalizedGraph NormalizedGraph::from_parsed(
         const int out_net = it->second.front();
         node.output_pins[logical] = out_net;
         if (ng.nets[out_net].driver >= 0) {
-          throw ParseError("Multiple drivers on net " + std::to_string(out_net));
+          throw ParseError(two_drivers(ng, out_net,
+                                       driver_name(ng, ng.nets[out_net].driver),
+                                       "cell " + inst));
         }
         ng.nets[out_net].driver = node.id;
       }
     }
 
-    if (entry->node_type == NodeType::FF) {
+    if (stateful) {
       node.ff_config = build_ff_config(*entry, cell);
+      node.ff_config.latch_enable_level = entry->ff.level;
       // A constant on a pin (a tied-off reset) clocks and resets nothing, and
-      // whatever else reads it keeps its faults.
+      // whatever else reads it keeps its faults. A latch's enable is its clock,
+      // as a flop's is.
       if (node.ff_config.clock_net >= 0) {
         tag_clock_net(ng, node.ff_config.clock_net);
         clock_pins.insert(node.ff_config.clock_net);
@@ -507,7 +671,7 @@ NormalizedGraph NormalizedGraph::from_parsed(
       node.level = 0;
     }
 
-    const int q_net = node.type == NodeType::FF ? node.ff_config.output_net : -1;
+    const int q_net = stateful ? node.ff_config.output_net : -1;
     const std::string node_instance = node.instance;
     ng.nodes[node.id] = std::move(node);
     if (qn_net >= 0) {
@@ -530,6 +694,126 @@ NormalizedGraph NormalizedGraph::from_parsed(
     }
   }
 
+  // X mode with tester drivers (tester_inout.hpp): an inout port bit a tristate buffer
+  // drives gets one more driver on its bus, the tester's -- a tristate buffer of its
+  // own, its value and enable two primary inputs (nets above every id the netlist
+  // uses, without fault sites).
+  if (x_mode && tester_inouts) {
+    int next_tester_net = 0;
+    const auto above = [&](int id) { next_tester_net = std::max(next_tester_net, id + 1); };
+    for (const auto& [pname, port] : mod.ports) {
+      std::for_each(port.bits.begin(), port.bits.end(), above);
+    }
+    for (const auto& [iname, cell] : mod.cells) {
+      for (const auto& [pin, bits] : cell.conns) {
+        std::for_each(bits.begin(), bits.end(), above);
+      }
+    }
+    for (const auto& [nname, net] : mod.netnames) {
+      std::for_each(net.bits.begin(), net.bits.end(), above);
+    }
+    for (const auto& [pname, port] : mod.ports) {
+      if (port.direction != "inout") {
+        continue;
+      }
+      for (size_t i = 0; i < port.bits.size(); ++i) {
+        const int pad = port.bits[i];
+        if (pad < 0 || bus_drivers.count(pad) == 0) {
+          continue;
+        }
+        const std::string label =
+            port.bits.size() == 1 ? pname : pname + "[" + std::to_string(i) + "]";
+        const int value = next_tester_net++;
+        const int enable = next_tester_net++;
+        for (const int net : {value, enable}) {
+          ensure_net(net);
+          ng.nets[net].is_pi = true;
+          ng.nets[net].is_internal = true;
+          ng.PIs.insert(net);
+        }
+        const int own = next_internal_net--;
+        ensure_net(own);
+        ng.nets[own].is_internal = true;
+        NormNode node;
+        node.id = next_node_id++;
+        node.instance = "$tester$" + label;
+        node.type = NodeType::GATE;
+        node.gate_type = GateType::TBUF_P;
+        node.input_pins["A"] = value;
+        node.input_pins["E"] = enable;
+        node.input_order = {"A", "E"};
+        node.output_pins["Z"] = own;
+        ng.nets[own].driver = node.id;
+        bus_drivers[pad].push_back(own);
+        ng.nodes[node.id] = std::move(node);
+        ng.tester_inouts.push_back({label, pad, value, enable});
+      }
+    }
+  }
+
+  // X mode: each tristate bus resolved from its drivers' private nets -- six at
+  // most per resolver, a wider bus merged six at a time first (a merge keeps Z;
+  // only the resolver reads a floating bus as X).
+  const auto bus_node = [&](GateType type, const std::vector<int>& inputs, int out,
+                            const std::string& instance) {
+    NormNode node;
+    node.id = next_node_id++;
+    node.instance = instance;
+    node.type = NodeType::GATE;
+    node.gate_type = type;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      const std::string pin = "D" + std::to_string(i);
+      node.input_pins[pin] = inputs[i];
+      node.input_order.push_back(pin);
+    }
+    node.output_pins["Y"] = out;
+    ng.nets[out].driver = node.id;
+    ng.nodes[node.id] = std::move(node);
+  };
+  for (const auto& [bus, drivers] : bus_drivers) {
+    ensure_net(bus);
+    if (ng.nets[bus].driver >= 0) {
+      throw ParseError("net " + std::to_string(bus) +
+                       " is driven by a tristate buffer and by another cell");
+    }
+    const std::string name = ng.nets[bus].names.empty() ? "net" + std::to_string(bus)
+                                                        : ng.nets[bus].names.front();
+    std::vector<int> nets = drivers;
+    for (int merge = 0; nets.size() > 6; ++merge) {
+      // Six drivers into one merged net: five fewer inputs each time.
+      const int own = next_internal_net--;
+      ensure_net(own);
+      ng.nets[own].is_internal = true;
+      bus_node(GateType::BUS_MERGE, std::vector<int>(nets.begin(), nets.begin() + 6), own,
+               "$bus$" + name + "$" + std::to_string(merge));
+      nets.erase(nets.begin(), nets.begin() + 6);
+      nets.push_back(own);
+    }
+    bus_node(GateType::BUS_RES, nets, bus, "$bus$" + name);
+  }
+  // X mode: an inout port bit a tristate bus (or any cell) drives is observed;
+  // one nothing in the netlist drives is an input.
+  if (x_mode) {
+    for (const auto& [pname, port] : mod.ports) {
+      if (port.direction != "inout") {
+        continue;
+      }
+      for (int bit : port.bits) {
+        if (bit < 0) {
+          continue;
+        }
+        ensure_net(bit);
+        if (ng.nets[bit].driver >= 0) {
+          ng.nets[bit].is_po = true;
+          ng.POs.insert(bit);
+        } else {
+          ng.nets[bit].is_pi = true;
+          ng.PIs.insert(bit);
+        }
+      }
+    }
+  }
+
   // PI source pseudo-nodes (INPUT)
   for (int pi : ng.PIs) {
     NormNode pi_node;
@@ -538,7 +822,8 @@ NormalizedGraph NormalizedGraph::from_parsed(
     pi_node.gate_type = GateType::INPUT;
     pi_node.output_pins["Y"] = pi;
     if (ng.nets[pi].driver >= 0) {
-      throw ParseError("PI net already has driver");
+      throw ParseError(two_drivers(ng, pi, "an input port",
+                                   driver_name(ng, ng.nets[pi].driver)));
     }
     ng.nets[pi].driver = pi_node.id;
     ng.nodes[pi_node.id] = std::move(pi_node);
@@ -574,6 +859,12 @@ NormalizedGraph NormalizedGraph::from_parsed(
   }
   if (ng.nets.count(CONST1_NET_ID)) {
     add_const(CONST1_NET_ID, GateType::CONST1);
+  }
+  if (ng.nets.count(XZ_NET_ID)) {
+    if (!x_mode) {
+      throw ParseError("an x/z bit (XZ_NET_ID) in a two-valued graph");
+    }
+    add_const(XZ_NET_ID, GateType::CONSTX);
   }
 
   // Apply aliases
@@ -667,6 +958,34 @@ NormalizedGraph NormalizedGraph::from_parsed(
   }
   for (auto& [nid, node] : ng.nodes) {
     node.level = level[nid];
+  }
+
+  // A node never dequeued sits on (or after) a combinational loop; a node that
+  // reads its own output is one. The two-valued engine evaluates each node once
+  // in level order, so it would compute such a loop from stale values: refuse
+  // it. An X-mode graph is levelled by its loops in GraphCompiler.
+  if (!x_mode) {
+    std::set<int> stuck;
+    for (const auto& [nid, deg] : indeg) {
+      if (deg > 0) {
+        stuck.insert(nid);
+      }
+    }
+    for (const auto& [nid, node] : ng.nodes) {
+      if (node.type == NodeType::FF) {
+        continue;
+      }
+      for (const auto& [pin, in_net] : node.input_pins) {
+        (void)pin;
+        const auto net_it = ng.nets.find(in_net);
+        if (net_it != ng.nets.end() && net_it->second.driver == nid) {
+          stuck.insert(nid);
+        }
+      }
+    }
+    if (!stuck.empty()) {
+      throw_combinational_loop(ng, stuck);
+    }
   }
 
   return ng;

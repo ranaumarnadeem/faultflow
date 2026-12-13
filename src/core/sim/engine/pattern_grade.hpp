@@ -11,6 +11,9 @@ namespace faultflow {
 
 constexpr uint32_t kNotDetected = UINT32_MAX;
 
+// The least a thread is started for: below this a thread costs more than it saves.
+constexpr size_t kFaultsPerThread = 2048;
+
 // For each fault, the index of the first vector of `capture` that detects it, or
 // kNotDetected. With `launch` (empty, or one vector per capture) the faults are
 // transition faults, each launch/capture pair a two-frame test.

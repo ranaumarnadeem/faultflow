@@ -58,36 +58,43 @@ Implemented today:
   inserted crossings.
 - **JTAG network-integrity grading** (`jtag`): a TCK program played through the TAP of
   the scanned netlist and graded at TDO, after an X-isolation proof, with scan and JTAG
-  coverage combined.
+  coverage combined. On the X engine it also grades the BIST run `mbist-insert` writes,
+  the memories' outputs unknown.
 - **A cell-level IEEE 1500 wrapper** (`wrap`): boundary cells of real sky130 cells, set by
   mode pins or an IEEE 1500 wrapper serial port (WIR, WBY, test setup programs); INTEST,
   EXTEST, the SoC project flow and retargeting as scan tests that replay on the cells;
   the WSP's own faults graded by its integrity program (`wsp`).
+- **A second simulation engine with unknown values** (`[simulation] engine = x`,
+  opt-in; the two-valued engine stays as it is, every result it gives unchanged). Two
+  words per net carry 0, 1 and X, checked lane by lane against a scalar reference that
+  enumerates the existing truth tables; with no unknown in a run it gives exactly the
+  two-valued engine's results. An `x` or `z` bit of the netlist is unknown, a fault
+  shown only through an unknown is possibly detected (its own status, credited
+  `[fault_model] possible_credit`, 50% by default), and the engine models
+  level-sensitive latches, combinational loops (settled from their last values by
+  two-phase ternary simulation, so a loop of gates that holds a value keeps it) and
+  tristate buffers and buses (one enabled driver gives its value, a conflict or none
+  X). SAT test generation solves on the same semantics (a dual-rail CNF) and proves a
+  fault redundant only when no value of the unknowns lets any test show it. It grades
+  combinational and scan campaigns, stuck-at and transition (`ff.py sim`, `--ext`,
+  `--scan`, INTEST, EXTEST, launch on capture or on shift, with compression and
+  compaction); a transition counts only where its launch is known in both frames. In
+  a scan run a blackbox output of unknown
+  value and a frozen non-scan flop are unknown in place of the cone masking, and the
+  scan protocol powers every flop up unknown, so an observation point is unknown only
+  in the patterns that let an unknown reach it. JTAG and WSP network-integrity grading
+  run on it with every flop powered up unknown; a WSP fault counts when every power-up
+  state changes some care bit, not necessarily the same one (multiple observation
+  times, decided by SAT). With `engine = x`, `ff.py jtag` grades a boundary-scan
+  register on a chip with unknown outputs the same way, and credits what stays possible
+  at the possible credit; an inout pad the chip drives through a tri-state driver gets
+  a control and a bidirectional boundary cell, and the tester drives it through a driver
+  of its own where the register has released it. Its synthesis maps a design's latches
+  and `1'bz` drivers onto the library's own cells. It doesn't yet model launch-on-shift
+  transition faults in a design with several capture sets, which it refuses.
 
 ## Planned
 
-- **Unknown values: X, Z and latches.** A second simulation engine that carries 0, 1, X and
-  Z, chosen per run. The two-valued engine stays as it is, so every result it gives today is
-  unchanged. Every cell input reads Z as X, as Verilog gate primitives do. In order:
-  1. A scalar reference simulator with X, every gate type checked against the existing
-     truth tables.
-  2. The bit-parallel engine with X (two words per net), checked lane by lane against the
-     reference. With no X in a run, it must give exactly the two-valued engine's results.
-  3. Unknown power-up state of flops, and a fault's detections split into definite (a 0
-     against a 1 at an output) and possible (a known value against X). A possible
-     detection has its own status and a coverage credit you can set, 50% by default; it
-     is reported as its own count, and the coverage denominator doesn't change. Neither
-     kind is credited where the fault-free machine itself is X.
-  4. Level-sensitive latches: transparent while enabled, holding otherwise, starting at X.
-  5. Combinational loops. A loop that holds state, such as a set/reset pair of gates,
-     keeps its value from one pass to the next (two-phase ternary simulation, after Seger
-     and Brzozowski) instead of being read as X every pass. The two-valued engine then
-     refuses a netlist with a loop, naming the loop's cells.
-  6. Tristate buffers and buses driving Z: one enabled driver gives its value, none gives
-     Z, a conflict gives X.
-
-  SAT test generation stays two-valued: an unknown source is masked, and every pattern is
-  graded by the simulator, which decides definite against possible.
 - **Visualization** (`ff.py viz`): scan chains, the cone around a fault, and where
   undetected faults cluster, as one self-contained HTML file built from a run's outputs,
   with no change to the simulator. Static views come first: scan chains coloured by
@@ -99,8 +106,6 @@ Implemented today:
 Hierarchical compression, IJTAG static control and boundary scan are in; these parts are
 not, and are put off until asked for:
 
-- **Inout pads in a boundary register.** An inout port is refused: name it in `exclude`.
-  A pad needs tri-state logic, which only the unknown-value engine above models.
 - **Setting a generated wrapper's controls through the TAP.** A control that lives in a
   generated wrapper, such as the compression bypass, is a pin. Tester programs, STIL and
   the chip replay don't drive the bypass either.
@@ -111,10 +116,24 @@ not, and are put off until asked for:
 - **A `[scan] test_setup` program of your own in a project**: refused, since the blocks
   and the SoC would each need their own.
 
+## Deferred
+
+Decided against for now, so that the limits are written down:
+
+- **Scan on inout pads.** `ff.py jtag` drives a released inout pad as a tester does; the
+  scan flow (simulation, ATPG, pattern export, STIL, the replays) does not, so logic
+  behind a pad the chip's own driver has released reads X and is only possibly detected.
+  It adds no over-credit. It matters only to chips with bidirectional buses. The work is
+  a tester driver on each pad in the scan protocol, the ATPG view and the pattern
+  formats. See [Inout pads](user_guide/mbist.md#inout-pads).
+
 ## Scope boundaries
 
-Until the engine above lands, the simulator is two-valued: a latch or tristate cell is a
-hard error, and an `x` or `z` bit in a netlist is tied to 0. These were once listed as
+The default engine stays two-valued: a latch is a cell it does not model, a netlist
+with a combinational loop is refused, a tristate cell is a hard error, and an `x` or
+`z` bit in a netlist is tied to 0. The X engine (`[simulation] engine = x`) models all
+of them, in combinational and scan runs, stuck-at and transition. These were
+once listed as
 permanent exclusions. That decision was reversed on 2026-11-10: latches need an unknown
 state, and the earlier reason (that Verilator took years to get X-state right) does not hold,
 since Verilator is a two-state simulator by design.

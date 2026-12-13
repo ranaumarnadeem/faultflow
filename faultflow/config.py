@@ -341,11 +341,22 @@ class FaultModelConfig:
     collapsing: bool = True
     include_clock_faults: bool = False
     include_reset_faults: bool = False
+    # The coverage credit of a fault the X engine ([simulation] engine = x) only
+    # possibly detected -- the good output known, the faulty one unknown -- in
+    # percent of a detection. 50 is the usual vendor convention.
+    possible_credit: float = 50.0
+
+
+ENGINES = ("two_valued", "x")
 
 
 @dataclass(frozen=True)
 class SimulationConfig:
     unsupported_cells: str = "fail"
+    # two_valued: the 0/1 engine. x: the X engine (0/1/X): an x or z bit of the
+    # netlist is unknown, a fault seen only through an unknown is possibly
+    # detected ([fault_model] possible_credit).
+    engine: str = "two_valued"
     verify: bool = False
     verify_tool: str = "iverilog"
     # Sky130 behavioral models are `ifdef USE_POWER_PINS`-gated: the default (this
@@ -361,6 +372,13 @@ class SimulationConfig:
     # merge and the single SQLite writer stay on the calling thread, so coverage
     # is bit-identical for any value. See resolve_sim_threads().
     sim_threads: int = 0
+
+    @property
+    def graph_policy(self) -> str:
+        """The policy string the core builds a netlist's graph by: the
+        unsupported-cell policy, plus "+x" for the X engine's graph
+        (src/core/ir/graph_policy.hpp)."""
+        return self.unsupported_cells + ("+x" if self.engine == "x" else "")
 
 
 def resolve_sim_threads(sim_threads: int) -> int:
@@ -596,9 +614,10 @@ class JtagConfig:
     built from the [autombist] manifest with warptap; the TAP's IR width and IDCODE
     (``None``: no IDCODE register; ``idcode_given``: set in the file, where a
     manifest that records the TAP's IDCODE otherwise wins); the program's sentinel
-    ``margin``; and whether to test every unimplemented opcode. Report-only: not
-    fingerprinted -- a JTAG grade keys itself to its program, ports, holds and
-    netlist."""
+    ``margin``; and whether to test every unimplemented opcode. ``mbist_program``:
+    the BIST run to grade with it (the X engine only), else the one the manifest
+    names. Report-only: not fingerprinted -- a JTAG grade keys itself to its
+    program, ports, holds and netlist."""
 
     tck: str = "tck"
     tms: str = "tms"
@@ -607,6 +626,7 @@ class JtagConfig:
     tdo: str = "tdo"
     hold: tuple[tuple[str, int], ...] = ()
     program: Path | None = None
+    mbist_program: Path | None = None
     ir_width: int = 4
     idcode: int | None = 0x1A5A5003
     idcode_given: bool = False
@@ -1050,6 +1070,7 @@ def _parse_jtag(parser: ConfigParser) -> JtagConfig:
     config = JtagConfig(
         hold=hold,
         program=_optional_path(parser, "jtag", "program"),
+        mbist_program=_optional_path(parser, "jtag", "mbist_program"),
         ir_width=_int(parser, "jtag", "ir_width", defaults.ir_width),
         idcode=idcode,
         idcode_given=bool(idcode_raw),
@@ -1264,9 +1285,9 @@ CONFIG_KEYS: dict[str, frozenset[str]] = {
         "design": "top netlist cell_lib liberty verilog_models yosys_ver output_root "
         "pdk std_cell_library pdk_root corner extra_libraries dont_use",
         "fault_model": "model type launch collapsing include_clock_faults "
-        "include_reset_faults",
-        "simulation": "unsupported_cells verify verify_tool verify_use_power_pins "
-        "verilog_models sim_threads",
+        "include_reset_faults possible_credit",
+        "simulation": "engine unsupported_cells verify verify_tool "
+        "verify_use_power_pins verilog_models sim_threads",
         "atpg": "tool mode output random_vectors random_stop_coverage random_only "
         "sat_conflict_limit max_rounds sat_timeout_seconds sat_timeout_schedule "
         "sat_conflict_schedule sat_ceiling_seconds compaction fault_drop_sat "
@@ -1286,8 +1307,8 @@ CONFIG_KEYS: dict[str, frozenset[str]] = {
         "wrap": "enabled clock intest_pin extest_pin exclude control "
         "extest_instruction",
         "autombist": "manifest",
-        "jtag": "tck tms tdi trst_n tdo hold program ir_width idcode margin "
-        "exhaustive_opcodes",
+        "jtag": "tck tms tdi trst_n tdo hold program mbist_program ir_width idcode "
+        "margin exhaustive_opcodes",
         "wsp": "program margin exhaustive_opcodes",
     }.items()
 }
@@ -1426,6 +1447,16 @@ def _parse_config(parser: ConfigParser, cfg_path: Path, top: str) -> FaultflowCo
     if verify_tool != "iverilog":
         raise ConfigError("verify_tool must be 'iverilog'")
 
+    engine = parser.get("simulation", "engine", fallback="two_valued").strip()
+    if engine not in ENGINES:
+        raise ConfigError("simulation.engine must be 'two_valued' or 'x'")
+    try:
+        possible_credit = _float(parser, "fault_model", "possible_credit", 50.0)
+    except ValueError:
+        raise ConfigError("fault_model.possible_credit must be a number (a percent)")
+    if not 0.0 <= possible_credit <= 100.0:
+        raise ConfigError("fault_model.possible_credit must be a percent, 0 to 100")
+
     try:
         sim_threads = parser.getint("simulation", "sim_threads", fallback=0)
     except ValueError:
@@ -1522,9 +1553,11 @@ def _parse_config(parser: ConfigParser, cfg_path: Path, top: str) -> FaultflowCo
             include_reset_faults=_bool(
                 parser, "fault_model", "include_reset_faults", False
             ),
+            possible_credit=possible_credit,
         ),
         simulation=SimulationConfig(
             unsupported_cells=unsupported,
+            engine=engine,
             verify=_bool(parser, "simulation", "verify", False),
             verify_tool=verify_tool,
             verify_use_power_pins=_bool(

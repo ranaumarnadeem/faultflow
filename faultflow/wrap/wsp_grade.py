@@ -12,12 +12,17 @@ WRCK, three: WRCK low, high and low again with the same inputs, the falling edge
 the WIR's update stage takes. Every input but the WSP's and the wrapped data inputs
 is 0.
 
-The golden gate comes first: the netlist's fault-free outputs are the model's at
-every care bit, from all-0 and all-1 flop states alike. Outputs that care at the
-same cycles are simulated together, sampled at those cycles alone. A fault is
-credited when a compared output differs from the fault-free one at a care bit from
-both initial states; one that does from one of them only is left uncredited
-(``init_dependent``). The credit
+Everything runs on the X engine with every flop and clock-gate latch powered up
+unknown (X), so a result holds whatever they power up to. The golden gate comes
+first: the netlist's fault-free outputs are known and the model's at every care bit.
+Outputs that care at the same cycles are simulated together, sampled at those cycles
+alone. A fault is credited when a compared output definitely differs from the
+fault-free one at a care bit (a 0 against a 1). One that only possibly does there
+(the good output known, the faulty one X) is decided over multiple observation
+times (:func:`multiple_observation`): credited when every power-up state shows a
+difference at some care bit, perhaps a different one for each -- a tester comparing
+every care bit fails the chip whatever it powered up to -- and left uncredited
+(``init_dependent``) when some power-up state escapes every care bit. The credit
 lands in side tables beside the scan campaign (``wsp_runs``, ``wsp_detections``),
 and the coverage report gains a ``wsp`` block (:func:`report_block`) -- with the
 scan's credit, the combined coverage.
@@ -56,7 +61,10 @@ class WspGradeError(RuntimeError):
 class WspGrade:
     graded: int
     detected: dict[int, tuple[str, int]]  # fault id -> (test, program cycle)
-    init_dependent: tuple[int, ...]  # detected from one initial flop state only
+    # Only possibly detected, and some power-up state escapes every care bit (or
+    # deciding that ran out of budget: `undecided`).
+    init_dependent: tuple[int, ...]
+    undecided: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -69,6 +77,7 @@ class WspOutcome:
     seconds: float
     up_to_date: bool
     combined_coverage: float | None
+    undecided: int = 0  # of init_dependent, left so by the solver's budget
 
     def message(self, top: str) -> str:
         combined = (
@@ -80,7 +89,8 @@ class WspOutcome:
             f"wsp top={top} program={self.source} cycles={self.cycles} "
             f"graded={self.graded} "
             f"detected={self.detected} init_dependent={self.init_dependent} "
-            f"combined_coverage={combined}"
+            + (f"undecided={self.undecided} " if self.undecided else "")
+            + f"combined_coverage={combined}"
             + (
                 " up_to_date=true"
                 if self.up_to_date
@@ -169,10 +179,11 @@ class _Bench:
     unsupported: str
     blackbox: list[str]
 
-    def run(
-        self, faults: list[tuple[int, int]], initial: bool, threads: int = 1
-    ) -> dict[str, Any]:
-        result: dict[str, Any] = self.core.simulate_sequence_faults(
+    def run(self, faults: list[tuple[int, int]], threads: int = 1) -> dict[str, Any]:
+        """The X engine's grade, every flop and clock-gate latch powered up X: the
+        good outputs at each sample (0, 1 or None), and per fault its first definite
+        and first possible detection (-1: none)."""
+        result: dict[str, Any] = self.core.simulate_sequence_faults_x(
             self.netlist,
             self.cell_map,
             self.inputs,
@@ -180,11 +191,10 @@ class _Bench:
             self.sample,
             self.observe,
             faults,
-            self.unsupported,
-            self.blackbox,
-            threads,
-            False,
-            initial,
+            initial_unknown=True,
+            unsupported_policy=self.unsupported,
+            blackbox_instances=self.blackbox,
+            sim_threads=threads,
         )
         return result
 
@@ -235,20 +245,66 @@ def golden_gate(
     expected: Mapping[str, Sequence[int | None]],
 ) -> None:
     """Refuse a netlist whose fault-free outputs aren't the model's at a care bit,
-    from either initial flop state."""
+    or depend on the flops' power-up state there (are X)."""
     for bench in benches:
-        for initial in (False, True):
-            golden = bench.run([], initial)["golden"]
-            for sample, number in enumerate(bench.at):
-                for column, name in enumerate(bench.observe):
-                    want, got = expected[name][number], int(golden[sample][column])
-                    if got != want:
-                        raise WspGradeError(
-                            f"the netlist's {name} disagrees with the WSP's model in "
-                            f"test {steps[number].test} at program cycle {number}: "
-                            f"the model gives {want}, the netlist {got} (flops "
-                            f"starting at {int(initial)})"
-                        )
+        golden = bench.run([])["golden"]
+        for sample, number in enumerate(bench.at):
+            for column, name in enumerate(bench.observe):
+                want, got = expected[name][number], golden[sample][column]
+                if got is None:
+                    raise WspGradeError(
+                        f"the netlist's {name} in test {steps[number].test} at "
+                        f"program cycle {number} depends on the flops' initial state"
+                    )
+                if int(got) != want:
+                    raise WspGradeError(
+                        f"the netlist's {name} disagrees with the WSP's model in "
+                        f"test {steps[number].test} at program cycle {number}: "
+                        f"the model gives {want}, the netlist {int(got)}"
+                    )
+
+
+def multiple_observation(
+    benches: Sequence[_Bench], faults: list[tuple[int, int]], threads: int = 1
+) -> list[tuple[str, int | None]]:
+    """Per fault -- (compiled net index, stuck value) -- ("detected", the program
+    cycle by which it has changed a care bit from every power-up state, perhaps a
+    different bit for each), ("escapes", None) where some power-up state escapes
+    every care bit, or ("undecided", None) where deciding ran out of budget.
+    Multiple observation times, decided exactly by the core's
+    simulate_sequence_faults_mot_x (SAT). One run over every bench's outputs, each
+    compared at its own care bits: the benches share their input rows."""
+    first = benches[0]
+    if any(bench.rows != first.rows for bench in benches):
+        raise WspGradeError("the WSP benches disagree on the program's input rows")
+    count = len(first.rows)
+    sample = [any(bench.sample[c] for bench in benches) for c in range(count)]
+    sampled = [c for c in range(count) if sample[c]]
+    number_of: dict[int, int] = {}
+    for bench in benches:
+        number_of.update(zip((c for c in range(count) if bench.sample[c]), bench.at))
+    observe = [name for bench in benches for name in bench.observe]
+    compare = [
+        [bench.sample[c] for bench in benches for _ in bench.observe] for c in sampled
+    ]
+    result: dict[str, Any] = first.core.simulate_sequence_faults_mot_x(
+        first.netlist,
+        first.cell_map,
+        first.inputs,
+        first.rows,
+        sample,
+        observe,
+        compare,
+        faults,
+        initial_unknown=True,
+        unsupported_policy=first.unsupported,
+        blackbox_instances=first.blackbox,
+        sim_threads=threads,
+    )
+    return [
+        (str(outcome), number_of[sampled[by]] if outcome == "detected" else None)
+        for outcome, by in zip(result["outcome"], result["detected_by"])
+    ]
 
 
 def grade_faults(
@@ -259,28 +315,41 @@ def grade_faults(
 ) -> WspGrade:
     """Grade `faults` -- (fault id, compiled net index, stuck value) -- after the
     golden gate: each one's first program cycle at which a compared output
-    differs at a care bit, from both initial flop states."""
+    definitely differs at a care bit, whatever the flops power up to. One that only
+    possibly differs somewhere is decided by :func:`multiple_observation`: detected
+    at the program cycle by which every power-up state has shown a difference, else
+    ``init_dependent``."""
     specs = [(index, stuck) for _, index, stuck in faults]
-    first: list[list[int | None]] = []
-    for initial in (False, True):
-        cycles: list[int | None] = [None] * len(faults)
-        for bench in benches:
-            found = bench.run(specs, initial, threads)["first_sample"]
-            for k, sample in enumerate(found):
-                if sample >= 0:
-                    number = bench.at[sample]
-                    if cycles[k] is None or number < int(cycles[k] or 0):
-                        cycles[k] = number
-        first.append(cycles)
+    definite: list[int | None] = [None] * len(faults)
+    possible = [False] * len(faults)
+    for bench in benches:
+        run = bench.run(specs, threads)
+        for k, (first, maybe) in enumerate(
+            zip(run["first_definite"], run["first_possible"])
+        ):
+            if first >= 0:
+                number = bench.at[first]
+                known = definite[k]
+                if known is None or number < known:
+                    definite[k] = number
+            possible[k] = possible[k] or maybe >= 0
+    open_ = [k for k in range(len(faults)) if definite[k] is None and possible[k]]
+    undecided: list[int] = []
+    if open_:
+        decided = multiple_observation(benches, [specs[k] for k in open_], threads)
+        for k, (outcome, number) in zip(open_, decided):
+            if number is not None:
+                definite[k] = number
+            elif outcome == "undecided":
+                undecided.append(faults[k][0])
     detected: dict[int, tuple[str, int]] = {}
     dependent: list[int] = []
-    for (fault_id, _, _), zero, one in zip(faults, *first):
-        if zero is not None and one is not None:
-            number = max(zero, one)
+    for (fault_id, _, _), number, maybe in zip(faults, definite, possible):
+        if number is not None:
             detected[fault_id] = (steps[number].test, number)
-        elif zero is not None or one is not None:
+        elif maybe:
             dependent.append(fault_id)
-    return WspGrade(len(faults), detected, tuple(dependent))
+    return WspGrade(len(faults), detected, tuple(dependent), tuple(undecided))
 
 
 _SCHEMA = """
@@ -362,7 +431,11 @@ def report_block(
 ) -> dict[str, Any] | None:
     """The coverage report's ``wsp`` block for the campaign's latest WSP grade, or
     None without one: what the program detected, and the scan's and its credit
-    together over the scan's faults and those it left to the WSP."""
+    together over the scan's faults and those it left to the WSP (a fault the scan
+    only possibly detects, and the WSP doesn't detect, counts at the scan's possible
+    credit, ``summary``'s)."""
+    from faultflow.db.sqlite import DEFAULT_POSSIBLE_CREDIT
+
     run = latest_run(conn, campaign_id)
     if run is None:
         return None
@@ -375,6 +448,8 @@ def report_block(
           SUM(CASE WHEN {eligible} AND (f.status = 'detected'
                     OR w.fault_id IS NOT NULL) THEN 1 ELSE 0 END),
           SUM(CASE WHEN {eligible} AND f.status = 'redundant'
+                    AND w.fault_id IS NULL THEN 1 ELSE 0 END),
+          SUM(CASE WHEN {eligible} AND f.status = 'possible'
                     AND w.fault_id IS NULL THEN 1 ELSE 0 END)
         FROM faults f
         LEFT JOIN wsp_detections w ON w.fault_id = f.id AND w.run_id = ?
@@ -382,7 +457,9 @@ def report_block(
         """,
         (run_id, campaign_id),
     ).fetchone()
-    wsp_detected, detected, redundant = (int(v or 0) for v in row)
+    wsp_detected, detected, redundant, possible = (int(v or 0) for v in row)
+    credit = float(summary.get("possible_credit_percent", DEFAULT_POSSIBLE_CREDIT))
+    credited = detected + possible * credit / 100.0
     by_test = {
         str(r[0]): int(r[1])
         for r in conn.execute(
@@ -395,6 +472,18 @@ def report_block(
         summary.get("excluded_wsp", 0)
     )
     denominator = structural - redundant
+    combined: dict[str, Any] = {
+        "structural_eligible": structural,
+        "denominator": denominator,
+        "detected": detected,
+        "redundant": redundant,
+        "test_coverage_percent": (
+            100.0 * credited / denominator if denominator else None
+        ),
+    }
+    if possible:
+        combined["possible"] = possible
+        combined["possible_credit_percent"] = credit
     return {
         "program_digest": str(run["program_digest"]),
         "cycles": int(run["cycles"]),
@@ -403,15 +492,7 @@ def report_block(
         "detected": wsp_detected,
         "init_dependent": int(run["init_dependent"]),
         "detected_by_test": {t: by_test.get(t, 0) for t in tests},
-        "combined": {
-            "structural_eligible": structural,
-            "denominator": denominator,
-            "detected": detected,
-            "redundant": redundant,
-            "test_coverage_percent": (
-                100.0 * detected / denominator if denominator else None
-            ),
-        },
+        "combined": combined,
     }
 
 
@@ -419,7 +500,7 @@ def wsp_lines(block: Mapping[str, Any]) -> list[str]:
     """The coverage report's text for its ``wsp`` block."""
     combined = block["combined"]
     percent = combined["test_coverage_percent"]
-    return [
+    lines = [
         f"wsp (integrity program, {block['cycles']} cycles, "
         f"{len(block['tests'])} tests):",
         f"  graded:              {block['graded']}",
@@ -428,6 +509,12 @@ def wsp_lines(block: Mapping[str, Any]) -> list[str]:
         f"  combined coverage:   {combined['detected']} / {combined['denominator']} "
         + ("n/a" if percent is None else f"{percent:.3f}%"),
     ]
+    if "possible" in combined:
+        lines.append(
+            f"  combined possible:   {combined['possible']}  (credited "
+            f"{combined['possible_credit_percent']:g}% each)"
+        )
+    return lines
 
 
 def _campaign(conn: sqlite3.Connection, campaign_type: str) -> int:
@@ -569,25 +656,36 @@ def run_wsp(
         inputs,
         ports,
         expected,
-        unsupported=cfg.simulation.unsupported_cells,
+        unsupported=cfg.simulation.graph_policy,
         blackbox=blackbox,
         inverted=inverted,
     )
     start = time.perf_counter()
     golden_gate(benched, steps, expected)
     netlist_digest = hashlib.sha256(netlist.read_bytes()).hexdigest()
+    # "x": the flops power up X; "multiple_observation": possible detections are
+    # decided over every care bit. A grade from before either has another key and
+    # is graded again.
     key = hashlib.sha256(
         json.dumps(
-            [program_digest(steps), netlist_digest, sorted(blackbox)], sort_keys=True
+            [
+                program_digest(steps),
+                netlist_digest,
+                sorted(blackbox),
+                "x",
+                "multiple_observation",
+            ],
+            sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()
     campaign_type = "scan_extest" if cfg.test_mode == "extest" else "scan"
+    credit = cfg.fault_model.possible_credit
     with connect(cfg.db_path) as conn:
         conn.row_factory = sqlite3.Row
         campaign_id = _campaign(conn, campaign_type)
         previous = latest_run(conn, campaign_id)
         if previous is not None and previous["run_key"] == key and not force:
-            totals = summary(conn, campaign_id=campaign_id)
+            totals = summary(conn, campaign_id=campaign_id, possible_credit=credit)
             block = report_block(conn, campaign_id, totals)
             assert block is not None
             return WspOutcome(
@@ -603,7 +701,7 @@ def run_wsp(
         rows_by_key = {
             str(row["site_key"]): int(row["compiled_net_index"])
             for row in core.list_site_keys(
-                str(netlist), cell_map, cfg.simulation.unsupported_cells, blackbox
+                str(netlist), cell_map, cfg.simulation.graph_policy, blackbox
             )
         }
         faults: list[tuple[int, int, int]] = []
@@ -626,7 +724,8 @@ def run_wsp(
     with connect(cfg.db_path) as conn:
         conn.row_factory = sqlite3.Row
         record_run(conn, campaign_id, key, steps, grade)
-        block = report_block(conn, campaign_id, summary(conn, campaign_id=campaign_id))
+        totals = summary(conn, campaign_id=campaign_id, possible_credit=credit)
+        block = report_block(conn, campaign_id, totals)
     assert block is not None
     report = cfg.intermediate_dir / "wsp_report.json"
     report.write_text(json.dumps(block, indent=2) + "\n", encoding="utf-8")
@@ -639,4 +738,5 @@ def run_wsp(
         seconds=time.perf_counter() - start,
         up_to_date=False,
         combined_coverage=block["combined"]["test_coverage_percent"],
+        undecided=len(grade.undecided),
     )

@@ -317,8 +317,10 @@ def test_one_run_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     ofs.write_text(ofs_text(tmp_path / "acc.v"), encoding="utf-8")
     command = ["sim", "--scan", "--top", "acc", "-c", str(ofs)]
     options = ["--set", "atpg.workers=3", "--set", "fault_model.collapsing=false"]
-    assert main([*command, *options, "--model", "transition", "--launch", "los"]) == 0
+    flags = ["--model", "transition", "--launch", "los", "--engine", "x"]
+    assert main([*command, *options, *flags]) == 0
     cfg = seen[0]
+    assert cfg.simulation.engine == "x"
     assert (cfg.atpg.workers, cfg.fault_model.model) == (3, "transition")
     assert cfg.fault_model.launch == "los"
 

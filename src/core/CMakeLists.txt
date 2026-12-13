@@ -24,6 +24,13 @@ add_library(
   sim/engine/sequence_grade.cpp
   sim/engine/sequence_replay.cpp
   sim/state/test_vector.cpp
+  sim/xsim/logic.cpp
+  sim/xsim/pattern_grade_x.cpp
+  sim/xsim/golden_ref_sim_x.cpp
+  sim/xsim/dual.cpp
+  sim/xsim/bit_parallel_sim_x.cpp
+  sim/xsim/sequence_grade_x.cpp
+  sim/xsim/sequence_mot_x.cpp
 )
 
 target_include_directories(faultflow_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

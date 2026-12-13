@@ -180,12 +180,12 @@ TRANSIENT_NAMES = {
 YOSYS_TEMPLATE = """{read_libraries}read_verilog -sv {verilog}
 hierarchy -check -top {top}
 proc
-flatten
+{x_tribuf}flatten
 opt_expr
 opt_clean
 synth -top {top}
 dfflibmap -liberty {liberty}{dont_use}
-abc -liberty {liberty}{dont_use}
+{x_map}abc -liberty {liberty}{dont_use}
 delete t:$scopeinfo
 delete =A:faultflow_liberty_cell
 clean
@@ -666,6 +666,14 @@ class Runner:
             # not resume into this one; a design under "fail" keeps its
             # config_hash.
             payload["unknown_cells"] = "x"
+        if self.cfg.simulation.engine != "two_valued":
+            # The X engine grades other faults detected (and some only
+            # possibly), reads x/z bits as unknown and builds another graph, so
+            # a two-valued campaign must not resume into an X one or back.
+            # Keyed only off the default, so a two-valued design keeps its
+            # config_hash. The possible credit is not keyed: it changes no
+            # fault's status, only how a report counts it.
+            payload["engine"] = self.cfg.simulation.engine
         return payload
 
     def _rendered_yosys_script(self, source: Path | None = None) -> str:
@@ -680,8 +688,36 @@ class Runner:
             liberty=self.cfg.liberty or "",
             # Cells the library's map doesn't model (faultflow.pdk.resolve).
             dont_use="".join(f" -dont_use {cell}" for cell in self.cfg.dont_use),
+            # The X engine's tristates and latches as library cells (both empty
+            # two-valued: the script is the one it always was).
+            x_tribuf="tribuf\n" if self.cfg.simulation.engine == "x" else "",
+            x_map=self._x_map_lines(),
             json=self.cfg.intermediate_dir / f"{self.cfg.top}.json",
             gate_verilog=self.cfg.intermediate_dir / f"{self.cfg.top}_gate.v",
+        )
+
+    def _x_map_path(self) -> Path:
+        return self.cfg.generated_scripts_dir / "x_latch_map.v"
+
+    def _x_latch_cells(self) -> dict[str, Any]:
+        if self.cfg.simulation.engine != "x" or not self.cfg.cell_lib.exists():
+            return {}
+        from faultflow.pdk.x_synth import latch_cells
+
+        return latch_cells(_load_json_object(self.cfg.cell_lib))
+
+    def _x_tristate_cell(self) -> Any:
+        if self.cfg.simulation.engine != "x" or not self.cfg.cell_lib.exists():
+            return None
+        from faultflow.pdk.x_synth import tristate_cell
+
+        return tristate_cell(_load_json_object(self.cfg.cell_lib))
+
+    def _x_map_lines(self) -> str:
+        from faultflow.pdk.x_synth import x_map_lines
+
+        return x_map_lines(
+            self._x_latch_cells(), self._x_map_path(), self._x_tristate_cell()
         )
 
     def _existing_verilog_source(self) -> Path | None:
@@ -708,11 +744,15 @@ class Runner:
                     return match.group(1).strip()
         return self.cfg.yosys_ver
 
-    def _fingerprint(self, netlist: Path | None = None) -> dict[str, object]:
-        netlist_path = netlist if netlist is not None else self.cfg.netlist
-        config_hash = _hash_text(
+    def config_hash(self) -> str:
+        """The config's part of a campaign's fingerprint (campaigns.config_hash)."""
+        return _hash_text(
             json.dumps(self._config_fingerprint_payload(), sort_keys=True)
         )
+
+    def _fingerprint(self, netlist: Path | None = None) -> dict[str, object]:
+        netlist_path = netlist if netlist is not None else self.cfg.netlist
+        config_hash = self.config_hash()
         return {
             "top": self.cfg.top,
             "netlist_hash": _hash_file(netlist_path),
@@ -728,6 +768,7 @@ class Runner:
             "fault_model": self.cfg.fault_model.model,
             "blackbox_instances": list(self.cfg.blackbox_instances),
             "test_mode": self.cfg.test_mode,
+            "engine": self.cfg.simulation.engine,
         }
 
     def _stored_fingerprint(
@@ -820,6 +861,14 @@ class Runner:
         source = self._find_verilog_source()
         json_path = self.cfg.intermediate_dir / f"{self.cfg.top}.json"
         script = self.cfg.generated_scripts_dir / "yosys_synth.tcl"
+        latch_cells = self._x_latch_cells()
+        tristate = self._x_tristate_cell()
+        if latch_cells or tristate is not None:
+            from faultflow.pdk.x_synth import latch_techmap
+
+            self._x_map_path().write_text(
+                latch_techmap(latch_cells, tristate), encoding="utf-8"
+            )
         script.write_text(self._rendered_yosys_script(source), encoding="utf-8")
         proc = subprocess.run(
             ["yosys", "-s", str(script)],
@@ -1677,7 +1726,7 @@ class Runner:
             str(output),
             transition=transition,
             sat_timeout_seconds=self.cfg.atpg.sat_timeout_seconds,
-            unsupported_policy=self.cfg.simulation.unsupported_cells,
+            unsupported_policy=self.cfg.simulation.graph_policy,
             blackbox_instances=list(self.cfg.blackbox_instances),
             cone_restrict=self.cfg.atpg.cone_restrict,
         )
@@ -1794,7 +1843,8 @@ class Runner:
         if core is None:
             raise RunnerError("C++ extension _faultflow_core is required")
         cell_map = str(resolve_scan_cell_map(self.cfg))
-        unsupported = self.cfg.simulation.unsupported_cells
+        # The graph the campaign grades (the X engine's: a latch, a tristate bus).
+        unsupported = self.cfg.simulation.graph_policy
 
         def site_keys(netlist: Path, blackboxes: list[str]) -> list[str]:
             rows = core.list_site_keys(str(netlist), cell_map, unsupported, blackboxes)
@@ -1835,7 +1885,7 @@ class Runner:
         core = _load_core()
         if core is None:
             raise RunnerError("C++ extension _faultflow_core is required")
-        unsupported = self.cfg.simulation.unsupported_cells
+        unsupported = self.cfg.simulation.graph_policy
         wrapper = manifest["wrapper"]
         rows = [
             dict(row)
@@ -2088,6 +2138,21 @@ class Runner:
                 high[clk] = True
             sequences.append([dict(high), low, high] if lead_high else [low, high])
         cell_map = cell_map_path if cell_map_path is not None else self.cfg.cell_lib
+        if self.cfg.simulation.engine == "x":
+            # The X engine's graph (a latch, a loop, a tristate bus), every flop and
+            # latch powered up 0 as the two-valued check does: with no unknown in
+            # the netlist the same outputs; an X output compares as X.
+            return list(
+                core.fault_free_sequence_outputs_x(
+                    str(netlist),
+                    str(cell_map),
+                    sequences,
+                    input_order,
+                    output_order,
+                    self.cfg.simulation.graph_policy,
+                    list(self.cfg.blackbox_instances),
+                )
+            )
         return list(
             core.fault_free_sequence_outputs(
                 str(netlist),
@@ -2805,22 +2870,27 @@ class Runner:
                 "C++ extension _faultflow_core is required. "
                 "Run: cmake --build build -- -j2"
             )
-        return dict(
-            core.simulate_to_db(
-                str(netlist),
-                str(self.cfg.cell_lib),
-                str(self.cfg.db_path),
-                campaign_id,
-                vectors.vectors,
-                vectors.input_order,
-                vector_source,
-                self.cfg.fault_model.include_clock_faults,
-                self.cfg.fault_model.include_reset_faults,
-                self.cfg.fault_model.collapsing,
-                self.cfg.simulation.unsupported_cells,
-                list(self.cfg.blackbox_instances),
-            )
+        args = (
+            str(netlist),
+            str(self.cfg.cell_lib),
+            str(self.cfg.db_path),
+            campaign_id,
+            vectors.vectors,
+            vectors.input_order,
+            vector_source,
+            self.cfg.fault_model.include_clock_faults,
+            self.cfg.fault_model.include_reset_faults,
+            self.cfg.fault_model.collapsing,
+            self.cfg.simulation.graph_policy,
+            list(self.cfg.blackbox_instances),
         )
+        if self.cfg.simulation.engine == "x":
+            return dict(
+                core.simulate_to_db_x(
+                    *args, self.cfg.fault_model.possible_credit / 100.0
+                )
+            )
+        return dict(core.simulate_to_db(*args))
 
     def _core(self) -> Any:
         core = _load_core()
@@ -3150,6 +3220,9 @@ class Runner:
                 f"{mode.upper()} is a scan test of the IEEE 1500 wrapper: run it "
                 f"with --scan (ff.py {mode})"
             )
+        x_engine = self.cfg.simulation.engine == "x"
+        # A scan campaign on the X engine (stuck-at or transition) simulates its
+        # unknown values in place of the cone masking (scan.x_mask).
         if scan:
             return self._sim_scan(
                 purge=purge,
@@ -3185,6 +3258,13 @@ class Runner:
                     "in the shell)."
                 )
         verify_enabled = self.cfg.simulation.verify if verify is None else verify
+        if verify_enabled and x_engine:
+            # The iverilog gate needs every sampled output known; the X engine's
+            # golden outputs may be X.
+            raise RunnerError(
+                "simulation.verify (the iverilog gate) needs known outputs; it does "
+                "not run with simulation.engine = x"
+            )
         # iverilog cannot drive/observe blackbox pseudo-ports, and the blackbox
         # instance has no behavioral model to simulate. Skip the gate rather than
         # mis-verify; the internal GoldenRef/bit-parallel oracle remains the
@@ -3295,7 +3375,8 @@ class Runner:
                         campaign_id=campaign_id,
                         run_id=run_id,
                         vectors=vectors,
-                        unsupported=self.cfg.simulation.unsupported_cells,
+                        unsupported=self.cfg.simulation.graph_policy,
+                        possible_credit=self.cfg.fault_model.possible_credit,
                         blackbox_instances=self.cfg.blackbox_instances,
                     )
                 else:
@@ -3312,7 +3393,8 @@ class Runner:
                             campaign_id=campaign_id,
                             run_id=run_id,
                             vectors=vectors,
-                            unsupported=self.cfg.simulation.unsupported_cells,
+                            unsupported=self.cfg.simulation.graph_policy,
+                            possible_credit=self.cfg.fault_model.possible_credit,
                             pack_orders=self.cfg.atpg.pack_orders,
                             blackbox_instances=self.cfg.blackbox_instances,
                         )
@@ -3324,7 +3406,8 @@ class Runner:
                             campaign_id=campaign_id,
                             run_id=run_id,
                             vectors=vectors,
-                            unsupported=self.cfg.simulation.unsupported_cells,
+                            unsupported=self.cfg.simulation.graph_policy,
+                            possible_credit=self.cfg.fault_model.possible_credit,
                             blackbox_instances=self.cfg.blackbox_instances,
                         )
                 vector_source = vectors.source
@@ -3423,7 +3506,7 @@ class Runner:
         )
         x_flops = nonscan.x_sources if nonscan is not None else ()
         if not cfg.blackbox_x_instances and not x_flops:
-            return XMask(launch_mode=launch_mode)
+            return XMask(launch_mode=launch_mode, x_engine=cfg.simulation.engine == "x")
         core = _load_core()
         if core is None:
             raise RunnerError("C++ extension _faultflow_core is required")
@@ -3817,13 +3900,23 @@ class Runner:
                     campaign_id=campaign_id,
                     run_id=run_id,
                     vectors=vectors,
-                    unsupported=self.cfg.simulation.unsupported_cells,
+                    # The X engine: its X-mode graphs, possible faults kept.
+                    unsupported=self.cfg.simulation.graph_policy,
                     launch_mode=self.cfg.fault_model.launch,
                 )
                 raw_vectors_scan = int(raw_vectors_f)
             else:
                 from faultflow.runner.compaction import compact_run
+                from faultflow.scan.detection_pipeline import (
+                    campaign_compactor_visibility,
+                    campaign_load_regrade,
+                )
 
+                # On the X engine its view's X sources, and its possible faults
+                # kept possibly detected; a fault acting in the load (a latch or
+                # loop design's) kept as the protocol credited it. With an XOR
+                # compactor, a vector keeps only what a tester sees through it,
+                # as the campaign credited.
                 vectors, run_id, raw_vectors_scan = compact_run(
                     json_path=str(netlist),
                     cell_map_path=scan_cell_map,
@@ -3831,7 +3924,30 @@ class Runner:
                     campaign_id=campaign_id,
                     run_id=run_id,
                     vectors=vectors,
-                    unsupported=self.cfg.simulation.unsupported_cells,
+                    unsupported=self.cfg.simulation.graph_policy,
+                    possible_credit=self.cfg.fault_model.possible_credit,
+                    visible=campaign_compactor_visibility(
+                        _load_core(),
+                        scan_ctx=scan_pipeline_ctx,
+                        reduced_json_path=str(netlist),
+                        reduced_cell_map=scan_cell_map,
+                        generic_cell_map=scan_cell_map,
+                        unsupported=self.cfg.simulation.graph_policy,
+                        input_order=vectors.input_order,
+                        db_path=str(self.cfg.db_path),
+                        campaign_id=campaign_id,
+                    ),
+                    protocol=campaign_load_regrade(
+                        _load_core(),
+                        scan_ctx=scan_pipeline_ctx,
+                        reduced_json_path=str(netlist),
+                        reduced_cell_map=scan_cell_map,
+                        generic_cell_map=scan_cell_map,
+                        unsupported=self.cfg.simulation.graph_policy,
+                        input_order=vectors.input_order,
+                        db_path=str(self.cfg.db_path),
+                        campaign_id=campaign_id,
+                    ),
                 )
         else:
             raw_vectors_scan = vectors.count
@@ -3883,7 +3999,11 @@ class Runner:
             campaign_id = latest_campaign_id(conn, self._campaign_type(scan))
             if campaign_id is None:
                 return f"top={self.cfg.top} scan_mode={str(scan).lower()} coverage=n/a"
-            data = summary(conn, campaign_id=campaign_id)
+            data = summary(
+                conn,
+                campaign_id=campaign_id,
+                possible_credit=self.cfg.fault_model.possible_credit,
+            )
             cov = data["coverage_percent"]
             cov_text = "n/a" if cov is None else f"{cov:.3f}%"
             run = conn.execute(
@@ -3933,7 +4053,14 @@ class Runner:
                 f"top={self.cfg.top} scan_mode={str(scan).lower()} coverage={cov_text} "
                 f"detected={data['detected']} denominator={data['denominator']} "
                 f"undetected={data['undetected']} redundant={data.get('redundant', 0)} "
-                f"protocol_unresolved={data.get('protocol_unresolved', 0)} "
+                + (
+                    # The X engine's possibly detected faults (none two-valued).
+                    f"possible={data['possible']} "
+                    f"possible_credit={data['possible_credit_percent']:g}% "
+                    if data.get("possible")
+                    else ""
+                )
+                + f"protocol_unresolved={data.get('protocol_unresolved', 0)} "
                 f"compression_unresolved={data.get('compression_unresolved', 0)} "
                 f"blackbox_unresolved={data.get('blackbox_unresolved', 0)} "
                 f"collapsed={data['collapsed']} "

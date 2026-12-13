@@ -284,6 +284,55 @@ def flowed(
     return out, load_config(ofs, TOP)
 
 
+def _unregistered(tmp: Path) -> None:
+    """The memory's read data reaches core's output through logic alone."""
+    path = tmp / "rtl" / "core.v"
+    text = path.read_text(encoding="utf-8")
+    register = (
+        "    always @(posedge clk or negedge rst_n)\n"
+        "        if (!rst_n) rdata_q <= 8'h00;\n"
+        "        else        rdata_q <= dout;\n"
+    )
+    declared = "output reg  [7:0] rdata_q"
+    assert register in text and declared in text
+    text = text.replace(register, "    assign rdata_q = dout & {8{rst_n}};\n")
+    path.write_text(text.replace(declared, "output wire [7:0] rdata_q"), "utf-8")
+
+
+def test_on_the_x_engine_jtag_grades_a_memory_output_on_a_pin(
+    tmp_path: Path,
+) -> None:
+    """Two-valued, a memory output reaching a pin through logic is refused. On the
+    X engine it is unknown there: SAMPLE's bits of it are compared nowhere, and the
+    register is graded."""
+    from faultflow.cli import main
+    from faultflow.runner.runner import _load_core
+
+    if _load_core() is None:
+        pytest.skip("needs the C++ core")
+    skip_unless_boundary_warptap()
+    spec = chip_copy(tmp_path, rtl_edit=_unregistered, insertion=INSERTION)
+    base = tmp_path / "chip.ofs"
+    base.write_text(
+        f"[design]\ncell_lib = {CELL_MAP}\nliberty = {LIBERTY}\n\n[scan]\nchains = 4\n"
+        "\n[simulation]\nengine = x\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    insert_command(spec, TOP, out, base)
+    ofs = out / f"{TOP}_mbist.ofs"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(out)
+        for step in (["init"], ["scan"], ["scan-check"], ["sim", "--scan"], ["jtag"]):
+            assert main([*step, "--top", TOP, "-c", str(ofs)]) == 0, step
+        cfg = load_config(ofs, TOP)
+        report = json.loads(cfg.coverage_json_path.read_text(encoding="utf-8"))
+    assert report["jtag"]["detected"] > 0
+    assert report["combined"]["detected"] > report["summary"]["detected"]
+    # The memory's read data is unknown, not 0: some faults only possibly show.
+    assert report["jtag"]["possible"] > 0
+
+
 def test_every_credited_fault_reproduces_in_the_full_protocol(
     flowed: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:

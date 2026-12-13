@@ -8,6 +8,7 @@
 #include "common/types.hpp"
 #include "ir/normalized_graph/cell_map.hpp"
 #include "ir/parsed_graph/parsed_graph.hpp"
+#include "ir/tester_inout.hpp"
 
 namespace faultflow {
 
@@ -27,6 +28,10 @@ struct NormNet {
   // Phase 9: blackbox output net modeled as a controllable pseudo-PI (driven by
   // an INPUT source node). Distinct from a real PI — not a module port.
   bool is_pseudo_input = false;
+  // An X-mode graph's net of its own, no netlist wire: a tristate driver's
+  // output into its bus resolver (it may be Z). It has no fault sites -- the
+  // bus it drives has them.
+  bool is_internal = false;
 };
 
 struct NormNode {
@@ -53,6 +58,10 @@ inline constexpr char kUnobservedNetsAttr[] = "faultflow_unobserved_nets";
 // "root" or "chain" -- the gate evaluates to its enable (GateType ICG_EN /
 // ICG_EN_CHAIN), which its flops' captures hold on, not to a clock.
 inline constexpr char kIcgEnableAttr[] = "faultflow_icg_enable";
+// A tie cell's attribute in a scan ATPG view (faultflow.scan.x_mask): its output is
+// unknown -- a blackbox output's, or a frozen non-scan flop's -- and an X-mode
+// graph reads it as such (GateType CONSTX). A two-valued graph refuses it.
+inline constexpr char kUnknownTieAttr[] = "faultflow_unknown";
 
 struct NormalizedGraph {
   std::map<int, NormNode> nodes;
@@ -78,11 +87,18 @@ struct NormalizedGraph {
   // set of instance names blackboxed by name (boundary test interface).
   std::set<int> pseudo_inputs;
   std::set<std::string> blackbox_instances;
+  // Built for the X engine (graph_policy.hpp): x/z bits (XZ_NET_ID, from a
+  // keep_x parse) are a CONSTX node.
+  bool x_mode = false;
+  // X mode with tester drivers ("+io"): each inout bit a tristate buffer drives and
+  // the tester's value and enable inputs onto it (tester_inout.hpp).
+  std::vector<TesterInout> tester_inouts;
 
   static NormalizedGraph from_parsed(
       const ParsedGraph& parsed, const CellMap& cell_map,
       const std::string& unsupported_policy = "fail",
-      const std::set<std::string>& blackbox_instances = {});
+      const std::set<std::string>& blackbox_instances = {}, bool x_mode = false,
+      bool tester_inouts = false);
 };
 
 }  // namespace faultflow

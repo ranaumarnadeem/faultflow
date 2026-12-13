@@ -21,9 +21,17 @@
 #include "sim/engine/pattern_grade.hpp"
 #include "sim/golden_ref/golden_ref_sim.hpp"
 #include "sim/state/test_vector.hpp"
+#include "sim/xsim/pattern_grade_x.hpp"
+#include "sim/xsim/golden_ref_sim_x.hpp"
 
 namespace faultflow::atpg {
 namespace {
+
+// Still a grading and ATPG target: undetected, or only possibly detected (the X
+// engine's), which a later vector may still detect definitely.
+bool is_active_status(FaultStatus status) {
+  return status == FaultStatus::UNDETECTED || status == FaultStatus::POSSIBLE;
+}
 
 SimulationInstrumentation g_simulation_instrumentation;
 
@@ -187,7 +195,7 @@ ActiveFaults load_active_faults(
     }
     const db::FaultRecord& rec = it->second;
     if (rec.exclusion != FaultExclusion::NONE || rec.collapsed_into != UINT32_MAX ||
-        rec.status != FaultStatus::UNDETECTED ||
+        !is_active_status(rec.status) ||
         (skip_protocol_unresolved && rec.protocol_unresolved)) {
       continue;
     }
@@ -253,6 +261,42 @@ std::vector<ProgressiveDetection> grade_and_record(
   return detections;
 }
 
+// grade_and_record on the X engine. A definite detection drops a fault; a possible one
+// keeps it a target (a later vector may detect it definitely) and is recorded once, unless
+// the fault was possibly detected before.
+std::vector<XProgressiveDetection> grade_and_record_x(
+    const std::string& db_path, int64_t campaign_id, int64_t run_id,
+    int64_t vector_start_index, const CompiledSimGraph& cg, const ActiveFaults& active,
+    const std::vector<TestVector>& capture, const std::vector<TestVector>& launch,
+    int sim_threads) {
+  const XFirstDetections first =
+      first_detections_x(cg, active.faults, capture, launch, {}, sim_threads);
+  std::vector<std::vector<int64_t>> detected(capture.size());
+  std::vector<std::vector<int64_t>> possible(capture.size());
+  for (size_t i = 0; i < active.ids.size(); ++i) {
+    if (first.definite[i] != kNotDetected) {
+      detected[first.definite[i]].push_back(active.ids[i]);
+    }
+    if (first.possible[i] != kNotDetected &&
+        active.faults[i].status == FaultStatus::UNDETECTED) {
+      possible[first.possible[i]].push_back(active.ids[i]);
+    }
+  }
+  std::vector<XProgressiveDetection> out;
+  for (size_t v = 0; v < capture.size(); ++v) {
+    const int64_t vector_index = vector_start_index + static_cast<int64_t>(v);
+    for (int64_t id : detected[v]) {
+      out.push_back({id, vector_index, false});
+    }
+    for (int64_t id : possible[v]) {
+      out.push_back({id, vector_index, true});
+    }
+    db::mark_faults_detected(db_path, campaign_id, run_id, vector_index, detected[v]);
+    db::mark_faults_possible(db_path, possible[v]);
+  }
+  return out;
+}
+
 TestVector vector_from_map(const ParsedGraph& parsed,
                            const std::map<std::string, bool>& values,
                            const std::vector<std::string>& input_order) {
@@ -291,6 +335,8 @@ std::string solve_result_name(SatSolveResult result) {
       return "TIMEOUT";
     case SatSolveResult::UNKNOWN:
       return "UNKNOWN";
+    case SatSolveResult::POSSIBLE:
+      return "POSSIBLE";
   }
   return "UNKNOWN";
 }
@@ -398,7 +444,7 @@ SolveFaultResult solve_fault_for_db(
       load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
   const db::FaultRecord rec = db::load_fault(db_path, fault_id);
   if (rec.exclusion != FaultExclusion::NONE || rec.collapsed_into != UINT32_MAX ||
-      rec.status != FaultStatus::UNDETECTED) {
+      !is_active_status(rec.status)) {
     throw std::runtime_error("fault is not active for SAT ATPG");
   }
   const auto pis = ordered_pis(ctx.parsed, ctx.cg);
@@ -418,13 +464,17 @@ SolveFaultResult solve_fault_for_db(
   std::map<std::string, bool> vector;
   options.cone_restrict = cone_restrict;
   options.incremental = incremental;
+  // An X-mode graph: the X engine's semantics (solve_stuck_at_fault_x, which
+  // falls back to the two-valued solver where the fault's cone holds no
+  // unknown).
   const SatSolveResult result =
-      options.incremental
+      ctx.cg.x_mode ? solve_stuck_at_fault_x(ctx.cg, pis, fault, options, vector)
+      : options.incremental
           ? solve_stuck_at_fault_incremental(ctx.cg, pis, fault, options, vector)
           : solve_stuck_at_fault(ctx.cg, pis, fault, options, vector);
 
   out.result = solve_result_name(result);
-  if (result == SatSolveResult::SAT) {
+  if (result == SatSolveResult::SAT || result == SatSolveResult::POSSIBLE) {
     out.vector = std::move(vector);
   }
   return out;
@@ -452,6 +502,28 @@ bool verify_fault_vector(
                             golden.simulate_with_fault(ctx.cg, vec, fault));
 }
 
+int verify_fault_vector_x(const std::string& json_path, const std::string& cell_map_path,
+                          const std::string& db_path, int64_t fault_id,
+                          const std::map<std::string, bool>& vector,
+                          const std::string& unsupported_policy,
+                          const std::vector<std::string>& blackbox_instances) {
+  const CachedGraph& ctx =
+      load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
+  const db::FaultRecord rec = db::load_fault(db_path, fault_id);
+  const CompactFault fault = fault_from_record(rec);
+  TestVector vec;
+  for (const auto& [name, value] : vector) {
+    vec.inputs[ctx.parsed.net_id_by_name(name)] = value;
+  }
+  const GoldenRefSimX ref;
+  XRunOptions options;
+  options.initial_state = Logic::X;
+  const XDetection d =
+      classify_detection(ctx.cg, ref.simulate_sequence(ctx.cg, vec, nullptr, options),
+                         ref.simulate_sequence(ctx.cg, vec, &fault, options));
+  return d == XDetection::DEFINITE ? 2 : (d == XDetection::POSSIBLE ? 1 : 0);
+}
+
 std::vector<ProgressiveDetection> simulate_incremental(
     const std::string& json_path, const std::string& cell_map_path,
     const std::string& db_path, int64_t campaign_id, int64_t run_id,
@@ -474,6 +546,29 @@ std::vector<ProgressiveDetection> simulate_incremental(
   return grade_and_record(db_path, campaign_id, run_id, vector_start_index, ctx.cg,
                           load_active_faults(db_path, fault_ids, false), vectors, {},
                           sim_threads);
+}
+
+std::vector<XProgressiveDetection> simulate_incremental_x(
+    const std::string& json_path, const std::string& cell_map_path,
+    const std::string& db_path, int64_t campaign_id, int64_t run_id,
+    const std::vector<std::map<std::string, bool>>& new_vectors,
+    const std::vector<std::string>& input_order,
+    const std::vector<int64_t>& fault_ids, int64_t vector_start_index,
+    const std::string& unsupported_policy,
+    const std::vector<std::string>& blackbox_instances, int sim_threads) {
+  if (new_vectors.empty() || fault_ids.empty()) {
+    return {};
+  }
+  const CachedGraph& ctx =
+      load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
+  std::vector<TestVector> vectors;
+  vectors.reserve(new_vectors.size());
+  for (const auto& raw : new_vectors) {
+    vectors.push_back(vector_from_map(ctx.parsed, raw, input_order));
+  }
+  return grade_and_record_x(db_path, campaign_id, run_id, vector_start_index, ctx.cg,
+                            load_active_faults(db_path, fault_ids, false), vectors,
+                            {}, sim_threads);
 }
 
 std::vector<int64_t> simulate_tentative_detections(
@@ -558,7 +653,7 @@ SolveTransitionResult solve_transition_fault_for_db(
       load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
   const db::FaultRecord rec = db::load_fault(db_path, fault_id);
   if (rec.exclusion != FaultExclusion::NONE || rec.collapsed_into != UINT32_MAX ||
-      rec.status != FaultStatus::UNDETECTED) {
+      !is_active_status(rec.status)) {
     throw std::runtime_error("fault is not active for transition SAT ATPG");
   }
   const auto pis = ordered_pis(ctx.parsed, ctx.cg);
@@ -576,12 +671,16 @@ SolveTransitionResult solve_transition_fault_for_db(
 
   std::map<std::string, bool> launch;
   std::map<std::string, bool> capture;
+  // An X-mode graph: the dual-rail two-frame CNF; POSSIBLE comes with a pair
+  // that shows the fault for some value of the unknowns (the X engine grades it).
   const SatSolveResult result =
-      solve_transition_fault(ctx.cg, pis, fault, options, launch, capture);
+      ctx.cg.x_mode
+          ? solve_transition_fault_x(ctx.cg, pis, fault, options, launch, capture)
+          : solve_transition_fault(ctx.cg, pis, fault, options, launch, capture);
 
   SolveTransitionResult out;
   out.result = solve_result_name(result);
-  if (result == SatSolveResult::SAT) {
+  if (result == SatSolveResult::SAT || result == SatSolveResult::POSSIBLE) {
     out.launch = std::move(launch);
     out.capture = std::move(capture);
   }
@@ -600,7 +699,7 @@ SolveTransitionResult solve_scan_transition_fault_for_db(
       load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
   const db::FaultRecord rec = db::load_fault(db_path, fault_id);
   if (rec.exclusion != FaultExclusion::NONE || rec.collapsed_into != UINT32_MAX ||
-      rec.status != FaultStatus::UNDETECTED) {
+      !is_active_status(rec.status)) {
     throw std::runtime_error("fault is not active for transition SAT ATPG");
   }
   const auto pis = ordered_pis(ctx.parsed, ctx.cg);
@@ -624,11 +723,15 @@ SolveTransitionResult solve_scan_transition_fault_for_db(
 
   std::map<std::string, bool> launch;
   std::map<std::string, bool> capture;
-  const SatSolveResult result = solve_scan_transition_fault(
-      ctx.cg, pis, view.couples, view.held_pis, fault, options, launch, capture);
+  const SatSolveResult result =
+      ctx.cg.x_mode
+          ? solve_scan_transition_fault_x(ctx.cg, pis, view.couples, view.held_pis, fault,
+                                          options, launch, capture)
+          : solve_scan_transition_fault(ctx.cg, pis, view.couples, view.held_pis, fault,
+                                        options, launch, capture);
 
   out.result = solve_result_name(result);
-  if (result == SatSolveResult::SAT) {
+  if (result == SatSolveResult::SAT || result == SatSolveResult::POSSIBLE) {
     out.launch = std::move(launch);
     out.capture = std::move(capture);
   }
@@ -650,7 +753,7 @@ SolveTransitionResult solve_scan_los_transition_fault_for_db(
       load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
   const db::FaultRecord rec = db::load_fault(db_path, fault_id);
   if (rec.exclusion != FaultExclusion::NONE || rec.collapsed_into != UINT32_MAX ||
-      rec.status != FaultStatus::UNDETECTED) {
+      !is_active_status(rec.status)) {
     throw std::runtime_error("fault is not active for transition SAT ATPG");
   }
   const auto pis = ordered_pis(ctx.parsed, ctx.cg);
@@ -709,12 +812,22 @@ SolveTransitionResult solve_scan_los_transition_fault_for_db(
 
   std::map<std::string, bool> launch;
   std::map<std::string, bool> capture;
-  const SatSolveResult result = solve_scan_los_transition_fault(
-      ctx.cg, pis, couples, head_ppi, held, fault, options, launch, capture,
-      selects);
+  // Capture sets (a flop that shifts only while its set is selected) aren't
+  // modelled in the dual-rail solver: refuse rather than shift every flop.
+  if (ctx.cg.x_mode && !selects.empty()) {
+    throw std::runtime_error(
+        "the X engine doesn't model launch-on-shift with several capture sets "
+        "yet; use launch = loc, or the two-valued engine");
+  }
+  const SatSolveResult result =
+      ctx.cg.x_mode
+          ? solve_scan_los_transition_fault_x(ctx.cg, pis, couples, head_ppi, held, fault,
+                                              options, launch, capture)
+          : solve_scan_los_transition_fault(ctx.cg, pis, couples, head_ppi, held, fault,
+                                            options, launch, capture, selects);
 
   out.result = solve_result_name(result);
-  if (result == SatSolveResult::SAT) {
+  if (result == SatSolveResult::SAT || result == SatSolveResult::POSSIBLE) {
     out.launch = std::move(launch);
     out.capture = std::move(capture);
   }
@@ -745,6 +858,41 @@ bool verify_transition_fault_vector(
                                           fault);
 }
 
+int verify_transition_fault_vector_x(
+    const std::string& json_path, const std::string& cell_map_path,
+    const std::string& db_path, int64_t fault_id,
+    const std::map<std::string, bool>& launch,
+    const std::map<std::string, bool>& capture,
+    const std::string& unsupported_policy,
+    const std::vector<std::string>& blackbox_instances,
+    const std::vector<std::string>& capture_unknown) {
+  const CachedGraph& ctx =
+      load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
+  const db::FaultRecord rec = db::load_fault(db_path, fault_id);
+  CompactFault fault = fault_from_record(rec);
+  fault.model = FaultModel::TRANSITION;
+  const auto to_vec = [&](const std::map<std::string, bool>& values) {
+    TestVector tv;
+    for (const auto& [name, value] : values) {
+      tv.inputs[ctx.parsed.net_id_by_name(name)] = value;
+    }
+    return tv;
+  };
+  const GoldenRefSimX ref;
+  XRunOptions options;
+  options.initial_state = Logic::X;
+  if (!capture_unknown.empty()) {
+    std::set<int> unknown;
+    for (const std::string& name : capture_unknown) {
+      unknown.insert(ctx.parsed.net_id_by_name(name));
+    }
+    options.unknown_inputs = {{}, std::move(unknown)};
+  }
+  const XDetection d = ref.simulate_transition_fault(ctx.cg, to_vec(launch),
+                                                     to_vec(capture), fault, options);
+  return d == XDetection::DEFINITE ? 2 : (d == XDetection::POSSIBLE ? 1 : 0);
+}
+
 std::vector<ProgressiveDetection> simulate_transition_incremental(
     const std::string& json_path, const std::string& cell_map_path,
     const std::string& db_path, int64_t campaign_id, int64_t run_id,
@@ -767,6 +915,30 @@ std::vector<ProgressiveDetection> simulate_transition_incremental(
   return grade_and_record(db_path, campaign_id, run_id, vector_start_index, ctx.cg,
                           load_active_faults(db_path, fault_ids, false), captures,
                           launches, sim_threads);
+}
+
+std::vector<XProgressiveDetection> simulate_transition_incremental_x(
+    const std::string& json_path, const std::string& cell_map_path,
+    const std::string& db_path, int64_t campaign_id, int64_t run_id,
+    const std::vector<VectorPair>& new_pairs,
+    const std::vector<std::string>& input_order,
+    const std::vector<int64_t>& fault_ids, int64_t vector_start_index,
+    const std::string& unsupported_policy,
+    const std::vector<std::string>& blackbox_instances, int sim_threads) {
+  if (new_pairs.empty() || fault_ids.empty()) {
+    return {};
+  }
+  const CachedGraph& ctx =
+      load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
+  std::vector<TestVector> launches;
+  std::vector<TestVector> captures;
+  for (const auto& [launch, capture] : new_pairs) {
+    launches.push_back(vector_from_map(ctx.parsed, launch, input_order));
+    captures.push_back(vector_from_map(ctx.parsed, capture, input_order));
+  }
+  return grade_and_record_x(db_path, campaign_id, run_id, vector_start_index, ctx.cg,
+                            load_active_faults(db_path, fault_ids, false), captures,
+                            launches, sim_threads);
 }
 
 std::vector<int64_t> simulate_transition_tentative_detections(

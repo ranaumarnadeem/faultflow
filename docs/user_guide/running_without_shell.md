@@ -60,6 +60,7 @@ command.
 | `--serial-ref` | Run isolated serial reference diagnostics; does not update production coverage. Cannot be combined with `--ext` |
 | `-t PCT` | Target coverage percent at which to stop ATPG (default: `[report] threshold`); must be in `(0, 100]` |
 | `--model {stuck-at,transition}` | Override `[fault_model] model` for this run. `transition` with `collapsing = true` is rejected |
+| `--engine {two_valued,x}` | Override `[simulation] engine` for this run ([the X engine](configuration.md)) |
 | `--launch {loc,los}` | Override `[fault_model] launch` for this run: a scan transition test launches on capture or on shift |
 | `--export-patterns PATH` | Export scan ATPG patterns as JSON to `PATH` (requires `--scan`); input for `write-patterns --patterns` |
 
@@ -525,7 +526,10 @@ Print scan-insertion status.
 python3 ff.py scan-check --top <top> -c config.ofs [options]
 ```
 
-Validate the inserted scan chains (structural and normal-mode checks). Each scan flop's
+Validate the inserted scan chains (structural and normal-mode checks). With `[simulation]
+engine = x` the normal-mode comparison of the scanned design with the original runs on
+the X engine, every flop and latch powered up 0 as in a two-valued check, so a design
+with latches, combinational loops or tristate buses can be checked. Each scan flop's
 scan input must be the flop before's output, or its chain's scan input, and its scan
 enable the scan enable: directly, or through gates the scan test's held inputs
 (`[scan] hold`) and the non-scan flops it ties keep passing the signal on -- a chain-head
@@ -560,6 +564,10 @@ the scan coverage (the `jtag` and `combined` blocks, see [Outputs](outputs.md)).
 completed `sim --scan`; stuck-at only. With `[compression]` or `[compaction]`, their
 `channel_port` can't be a TAP pin's name (the defaults, `tdi` and `tdo`, are).
 
+On a chip `mbist-insert` built, `[simulation] engine = x` also grades the BIST run, after
+this program, on the faults it didn't detect
+([Grading the BIST run](mbist.md#grading-the-bist-run)).
+
 The program is a `warptap-tck-program` JSON file (`--program` or `[jtag] program`), or,
 for a design built from an autoMBIST manifest with `test_access`, it's built from that
 network with warptap's `build_integrity_program`, reaching the network the way the
@@ -571,7 +579,10 @@ the run and writes nothing. The proof: every TAP flop is reset by `trst_n` at 0;
 other flop sits still at a known reset value, or its output can't reach TDO; blackbox
 outputs can't either. A reset is followed through buffers, inverters and any AND/OR-type
 gate an input holds at its controlling value (`trst_n & clr_n` at `trst_n` = 0), and up
-a chain of flops (a reset synchronizer resetting a collar).
+a chain of flops (a reset synchronizer resetting a collar). The grade then simulates with
+every flop powered up unknown (X), so it checks the proof too: the netlist's TDO must be
+known at every shift, and a fault that leaves TDO unknown where the good TDO is known
+refuses the run.
 
 The inputs the program doesn't drive are held, at 0 or at the level that keeps a flop's
 reset active (`[jtag] hold` overrides) -- except the chip reset of a manifest whose
@@ -641,10 +652,16 @@ record (the codes its decode was built with). The PDL is written beside the ICL,
 
 Before the netlist is touched the program is replayed on faultflow's own model of the WSP,
 independent of warptap's, and refused if the two disagree at any care bit. Then the
-netlist's own outputs must be the program's at every care bit, from all-0 and all-1 flop
-states alike; otherwise the run is refused and writes nothing. A
-fault is credited when it changes a care bit from both initial states; one only one of
-them shows is counted `init_dependent` and not credited. The result is written to
+netlist's own outputs must be the program's at every care bit, simulated with every flop
+powered up unknown (X), so whatever the flops power up to; otherwise the run is refused
+and writes nothing. A fault is credited when, whatever the flops power up to, it changes
+a care bit (a 0 against a 1): the same bit for every power-up state, or different bits for
+different states, since a tester comparing every care bit fails the chip either way
+(multiple observation times, decided exactly by a SAT solver over the program). A fault
+that some power-up state lets through every care bit unchanged is counted
+`init_dependent` and not credited; so is one the solver gives up on (a minute each),
+which the run reports as `undecided`.
+The result is written to
 `wsp_report.json` in the intermediate directory, kept beside the scan campaign, and
 reported as the coverage report's `wsp` block: what the program detected, and with the
 scan's credit, the combined coverage over the scan's faults and the WSP's.
@@ -806,9 +823,10 @@ python3 ff.py cell-map --liberty LIB.lib -o MAP.json [--report REPORT.json]
 Write the cell map of a standard-cell library from its Liberty, for any PDK: each
 combinational cell's `function` matched to one of the engine's gate types by exhaustive
 truth table (the C++ core's own gate evaluation is the oracle), each flop read from its
-`ff` group and, for a scan flop, its `test_cell`. Every other cell is listed, with why,
-rather than guessed: latches (not yet modelled),
-tristates, tie and physical cells, and functions no gate type has. FaultFlow's own
+`ff` group and, for a scan flop, its `test_cell`, each latch from its `latch` group
+(modelled by the X engine only, `[simulation] engine = x`). Every other cell is listed,
+with why, rather than guessed: tristates, tie and physical cells, and functions no gate
+type has. FaultFlow's own
 internal cells (the scan flop it stitches, its observe buffers) are carried into the
 map. Drive strengths share a `<name>_*` pattern unless it would match another cell. Point
 `[design] cell_lib` at the map. `--report` writes the listed cells as JSON.

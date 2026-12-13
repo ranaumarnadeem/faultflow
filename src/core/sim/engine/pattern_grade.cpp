@@ -11,9 +11,6 @@
 namespace faultflow {
 namespace {
 
-// The least a thread is started for: below this a thread costs more than it saves.
-constexpr size_t kFaultsPerThread = 2048;
-
 uint64_t eval_node(const SimNode& n, const std::vector<uint64_t>& in) {
   if (n.type == GateType::CONST0) {
     return 0ULL;
@@ -209,18 +206,6 @@ uint64_t detecting(const GoodMachine& good, const CompactFault& fault, Scratch& 
   return flips == 0ULL ? 0ULL : flips & flip_seen(good, net, s);
 }
 
-// A range of `active` (indices into `faults`) per thread; each thread works on its own.
-template <typename Fn>
-void in_ranges(size_t count, size_t unit, size_t least, int sim_threads, Fn&& fn) {
-  const size_t threads = std::max<size_t>(
-      1, std::min(static_cast<size_t>(effective_sim_threads(sim_threads)), count / least));
-  const size_t units = (count + unit - 1) / unit;
-  parallel_ranges(static_cast<int>(threads), static_cast<int>(threads), [&](int t) {
-    const size_t i = static_cast<size_t>(t);
-    fn(units * i / threads * unit, std::min(count, units * (i + 1) / threads * unit));
-  });
-}
-
 }  // namespace
 
 std::vector<uint32_t> first_detections(const CompiledSimGraph& cg,
@@ -231,7 +216,7 @@ std::vector<uint32_t> first_detections(const CompiledSimGraph& cg,
   if (!launch.empty() && launch.size() != capture.size()) {
     throw std::invalid_argument("first_detections: one launch vector per capture vector");
   }
-  const bool cone = !cg.gate_depth.empty() &&
+  const bool cone = !cg.gate_depth.empty() && !cg.x_mode &&
                     std::none_of(capture.begin(), capture.end(),
                                  [](const TestVector& v) { return v.is_sequential(); });
   std::vector<uint32_t> first(faults.size(), kNotDetected);
@@ -245,7 +230,7 @@ std::vector<uint32_t> first_detections(const CompiledSimGraph& cg,
     if (cone) {
       const GoodMachine good(cg, &capture[v], launch_at,
                              std::min<size_t>(64, capture.size() - v));
-      in_ranges(active.size(), 1, kFaultsPerThread, sim_threads,
+      parallel_slices(active.size(), 1, kFaultsPerThread, sim_threads,
                 [&](size_t begin, size_t end) {
                   thread_local Scratch scratch;
                   Scratch& s = scratch;
@@ -259,7 +244,7 @@ std::vector<uint32_t> first_detections(const CompiledSimGraph& cg,
                   }
                 });
     } else {
-      in_ranges(active.size(), kBatchSize, kBatchSize, sim_threads,
+      parallel_slices(active.size(), kBatchSize, kBatchSize, sim_threads,
                 [&](size_t begin, size_t end) {
                   const BitParallelSim sim;
                   for (size_t b = begin; b < end; b += kBatchSize) {

@@ -9,6 +9,7 @@
 #include "ir/parsed_graph/parsed_graph.hpp"
 #include "sim/engine/pattern_grade.hpp"
 #include "sim/state/test_vector.hpp"
+#include "sim/xsim/pattern_grade_x.hpp"
 
 namespace faultflow::atpg {
 namespace {
@@ -30,17 +31,22 @@ TestVector build_vector(const ParsedGraph& parsed,
   return vec;
 }
 
-// The ids of the targets one vector (or launch/capture pair) detects, in their order.
-std::vector<int64_t> detected_targets(const CompiledSimGraph& cg,
-                                      const std::vector<FaultTarget>& targets,
-                                      const TestVector& capture,
-                                      const std::vector<TestVector>& launch) {
+std::vector<CompactFault> faults_of(const std::vector<FaultTarget>& targets) {
   std::vector<CompactFault> faults(targets.size());
   for (size_t i = 0; i < targets.size(); ++i) {
     faults[i].net_index = targets[i].net_index;
     faults[i].type = targets[i].type;
   }
-  const std::vector<uint32_t> first = first_detections(cg, faults, {capture}, launch, 1);
+  return faults;
+}
+
+// The ids of the targets one vector (or launch/capture pair) detects, in their order.
+std::vector<int64_t> detected_targets(const CompiledSimGraph& cg,
+                                      const std::vector<FaultTarget>& targets,
+                                      const TestVector& capture,
+                                      const std::vector<TestVector>& launch) {
+  const std::vector<uint32_t> first =
+      first_detections(cg, faults_of(targets), {capture}, launch, 1);
   std::vector<int64_t> detected;
   for (size_t i = 0; i < targets.size(); ++i) {
     if (first[i] != kNotDetected) {
@@ -48,6 +54,25 @@ std::vector<int64_t> detected_targets(const CompiledSimGraph& cg,
     }
   }
   return detected;
+}
+
+// detected_targets on the X engine, the inputs `unknown` X in the (capture) vector.
+XDetections detected_targets_x(const CompiledSimGraph& cg,
+                               const std::vector<FaultTarget>& targets,
+                               const TestVector& capture,
+                               const std::vector<TestVector>& launch,
+                               const std::set<int>& unknown) {
+  const XFirstDetections first =
+      first_detections_x(cg, faults_of(targets), {capture}, launch, unknown, 1);
+  XDetections out;
+  for (size_t i = 0; i < targets.size(); ++i) {
+    if (first.definite[i] != kNotDetected) {
+      out.definite.push_back(targets[i].fault_id);
+    } else if (first.possible[i] != kNotDetected) {
+      out.possible.push_back(targets[i].fault_id);
+    }
+  }
+  return out;
 }
 
 std::vector<FaultTarget> targets_from_records(
@@ -92,6 +117,22 @@ std::vector<int64_t> detect_with_vector(
                           {});
 }
 
+XDetections detect_with_vector_x(const std::string& json_path,
+                                 const std::string& cell_map_path,
+                                 const std::map<std::string, bool>& vector,
+                                 const std::vector<std::string>& input_order,
+                                 const std::vector<FaultTarget>& targets,
+                                 const std::string& unsupported_policy,
+                                 const std::vector<std::string>& blackbox_instances) {
+  if (targets.empty()) {
+    return {};
+  }
+  const CachedGraph& ctx =
+      load_cached_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
+  return detected_targets_x(ctx.cg, targets, build_vector(ctx.parsed, vector, input_order),
+                            {}, {});
+}
+
 std::vector<int64_t> detect_with_pair(
     const std::string& json_path, const std::string& cell_map_path,
     const std::map<std::string, bool>& launch,
@@ -108,6 +149,28 @@ std::vector<int64_t> detect_with_pair(
                         blackbox_instances);
   return detected_targets(ctx.cg, targets, build_vector(ctx.parsed, capture, input_order),
                           {build_vector(ctx.parsed, launch, input_order)});
+}
+
+XDetections detect_with_pair_x(const std::string& json_path,
+                               const std::string& cell_map_path,
+                               const std::map<std::string, bool>& launch,
+                               const std::map<std::string, bool>& capture,
+                               const std::vector<std::string>& input_order,
+                               const std::vector<FaultTarget>& targets,
+                               const std::string& unsupported_policy,
+                               const std::vector<std::string>& blackbox_instances,
+                               const std::vector<std::string>& capture_unknown) {
+  if (targets.empty()) {
+    return {};
+  }
+  const CachedGraph& ctx =
+      load_cached_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
+  std::set<int> unknown;
+  for (const std::string& name : capture_unknown) {
+    unknown.insert(ctx.parsed.net_id_by_name(name));
+  }
+  return detected_targets_x(ctx.cg, targets, build_vector(ctx.parsed, capture, input_order),
+                            {build_vector(ctx.parsed, launch, input_order)}, unknown);
 }
 
 std::vector<int64_t> detect_with_vector_unfiltered(
