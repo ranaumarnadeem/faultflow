@@ -176,6 +176,9 @@
                 # test_flow_service.py, test_serial_simulation.py, and
                 # others read it directly.
                 ./config.ofs.example
+                # test_command_parity.py checks this page's shell <-> CLI
+                # table names every CLI command.
+                ./docs/user_guide/running_without_shell.md
               ];
             };
 
