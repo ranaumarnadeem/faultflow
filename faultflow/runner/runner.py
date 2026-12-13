@@ -3909,11 +3909,14 @@ class Runner:
                 from faultflow.runner.compaction import compact_run
                 from faultflow.scan.detection_pipeline import (
                     campaign_compactor_visibility,
+                    campaign_load_regrade,
                 )
 
                 # On the X engine its view's X sources, and its possible faults
-                # kept possibly detected. With an XOR compactor, a vector keeps
-                # only what a tester sees through it, as the campaign credited.
+                # kept possibly detected; a fault acting in the load (a latch or
+                # loop design's) kept as the protocol credited it. With an XOR
+                # compactor, a vector keeps only what a tester sees through it,
+                # as the campaign credited.
                 vectors, run_id, raw_vectors_scan = compact_run(
                     json_path=str(netlist),
                     cell_map_path=scan_cell_map,
@@ -3924,6 +3927,17 @@ class Runner:
                     unsupported=self.cfg.simulation.graph_policy,
                     possible_credit=self.cfg.fault_model.possible_credit,
                     visible=campaign_compactor_visibility(
+                        _load_core(),
+                        scan_ctx=scan_pipeline_ctx,
+                        reduced_json_path=str(netlist),
+                        reduced_cell_map=scan_cell_map,
+                        generic_cell_map=scan_cell_map,
+                        unsupported=self.cfg.simulation.graph_policy,
+                        input_order=vectors.input_order,
+                        db_path=str(self.cfg.db_path),
+                        campaign_id=campaign_id,
+                    ),
+                    protocol=campaign_load_regrade(
                         _load_core(),
                         scan_ctx=scan_pipeline_ctx,
                         reduced_json_path=str(netlist),

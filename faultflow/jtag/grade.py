@@ -332,6 +332,42 @@ def _multiple_observation(
     ]
 
 
+def _unknown_source(
+    core: Any,
+    netlist: str | Path,
+    cell_map: str | Path,
+    program: TckProgram,
+    setup: JtagSetup,
+    unsupported: str,
+    blackbox: Sequence[str],
+    unknown_nets: Sequence[int],
+    at: tuple[int, int],
+    strobe: str | None = None,
+    outputs: Sequence[str] = (),
+) -> str:
+    """What makes the fault-free value at ``at`` (sample, column) of a golden run
+    unknown: an unknown blackbox's output if it is known without them, else the
+    flops' initial state."""
+    if unknown_nets:
+        golden = _simulate(
+            core,
+            netlist,
+            cell_map,
+            program,
+            setup,
+            [],
+            unsupported,
+            blackbox,
+            1,
+            False,
+            strobe,
+            outputs,
+        )["golden"]
+        if golden[at[0]][at[1]] is not None:
+            return "an unknown blackbox output"
+    return "the flops' initial state"
+
+
 def golden_gate(
     core: Any,
     netlist: str | Path,
@@ -345,10 +381,10 @@ def golden_gate(
     unknown_nets: Sequence[int] = (),
 ) -> list[int | None]:
     """The netlist's fault-free TDO at each shift (None: unknown, with ``unknowns``).
-    Raises :class:`JtagGradeError` if it depends on the initial flop state (is unknown
-    with the flops powered up X; with ``unknowns``, at a care bit the program doesn't
-    mark as a memory's) or disagrees with the program on a care bit, or if a checked
-    output pin does."""
+    Raises :class:`JtagGradeError` if it is unknown -- with the flops powered up X
+    and ``unknown_nets`` unknown; with ``unknowns``, at a care bit the program doesn't
+    mark as a memory's -- naming which of the two makes it so, or disagrees with the
+    program on a care bit, or if a checked output pin does."""
     expected = {p.name: p.value for p in program.pins}
     for care, names, bits in pin_groups(program, setup):
         golden = _simulate(
@@ -373,7 +409,20 @@ def golden_gate(
                 where = f"pin {name} at TCK period {period} (test "
                 where += f"{program.test_of(period)})"
                 if seen is None:
-                    raise JtagGradeError(f"{where} depends on the flops' initial state")
+                    source = _unknown_source(
+                        core,
+                        netlist,
+                        cell_map,
+                        program,
+                        setup,
+                        unsupported,
+                        blackbox,
+                        unknown_nets,
+                        (sample, column),
+                        care,
+                        bits,
+                    )
+                    raise JtagGradeError(f"{where} depends on {source}")
                 if int(seen) != int(expected[name][period]):
                     raise JtagGradeError(
                         f"the netlist's {where} is {int(seen)}; the TCK program "
@@ -401,9 +450,20 @@ def golden_gate(
             if unknowns and (program.care[period] != "1" or from_memory):
                 tdo.append(None)
                 continue
+            source = _unknown_source(
+                core,
+                netlist,
+                cell_map,
+                program,
+                setup,
+                unsupported,
+                blackbox,
+                unknown_nets,
+                (sample, 0),
+            )
             raise JtagGradeError(
                 f"TDO at TCK period {period} (test {program.test_of(period)}) "
-                "depends on the flops' initial state"
+                f"depends on {source}"
             )
         tdo.append(int(row[0]))
     for sample, period in enumerate(periods):

@@ -119,7 +119,8 @@ def test_an_x_transition_campaign_credits_only_known_launches(
         100.0 * (s["detected"] + 0.5 * s["possible"]) / s["denominator"]
     )
     assert s["detected"] + s["possible"] + s["undetected"] == s["denominator"]
-    assert ("c", "sa0") in {
+    # Labelled as the undetected list is: slow to rise.
+    assert ("c", "str") in {
         (f["net_name"], f["fault_type"]) for f in report["possible_faults"]
     }
     # The credit changes the percentages only.

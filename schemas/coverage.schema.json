@@ -199,7 +199,7 @@
           "id": { "type": "integer", "minimum": 1 },
           "net_id": { "type": "integer" },
           "net_name": { "type": "string" },
-          "fault_type": { "enum": ["sa0", "sa1"] },
+          "fault_type": { "enum": ["sa0", "sa1", "str", "stf"] },
           "fault_site_key": { "type": "string" }
         }
       }

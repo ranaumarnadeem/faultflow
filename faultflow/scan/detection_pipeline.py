@@ -50,6 +50,7 @@ from faultflow.runner.progressive_atpg import (
     schedule_key,
     tier_for,
 )
+from faultflow.runner.compaction import ProtocolRegrade
 from faultflow.runner.runner import RunnerError
 from faultflow.scan.atpg_view import (
     PPI_PREFIX,
@@ -1663,6 +1664,47 @@ def _seen_through_compactor(
     )
 
 
+def _vector_scan_pattern(
+    core: Any,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    vector: dict[str, bool],
+    input_order: list[str],
+    unsupported: str,
+) -> tuple[ScanPattern, frozenset[str]]:
+    """A reduced stuck-at vector's scan pattern, as the forward pass builds it
+    (decompressed with a decompressor), and the functional outputs it leaves
+    unknown (the X engine's; none on the two-valued one)."""
+    unknown_outputs: frozenset[str] = frozenset()
+    if _x_engine(scan_ctx):
+        materialized, unknown_outputs = _materialize_reduced_outputs_x(
+            core,
+            reduced_json_path,
+            reduced_cell_map,
+            vector,
+            input_order,
+            scan_ctx.functional_output_order,
+            scan_ctx.pseudo_port_map,
+            unsupported,
+        )
+    else:
+        materialized = _materialize_reduced_outputs(
+            core,
+            reduced_json_path,
+            reduced_cell_map,
+            vector,
+            input_order,
+            scan_ctx.functional_output_order,
+            scan_ctx.pseudo_port_map,
+            unsupported,
+        )
+    pattern = _serialize(scan_ctx, materialized, unknown_outputs)
+    if scan_ctx.decompressor is not None:
+        pattern = _decompressed(scan_ctx, vector, pattern, {})
+    return pattern, unknown_outputs
+
+
 def compactor_visibility(
     core: Any,
     *,
@@ -1691,37 +1733,19 @@ def compactor_visibility(
         unsupported,
         scan_ctx.cfg.blackbox_instances,
     )
-    x_engine = _x_engine(scan_ctx)
 
     def visible(vector: dict[str, bool], kept: set[int]) -> set[int]:
         if not kept:
             return set()
-        unknown_outputs: frozenset[str] = frozenset()
-        if x_engine:
-            materialized, unknown_outputs = _materialize_reduced_outputs_x(
-                core,
-                reduced_json_path,
-                reduced_cell_map,
-                vector,
-                input_order,
-                scan_ctx.functional_output_order,
-                scan_ctx.pseudo_port_map,
-                unsupported,
-            )
-        else:
-            materialized = _materialize_reduced_outputs(
-                core,
-                reduced_json_path,
-                reduced_cell_map,
-                vector,
-                input_order,
-                scan_ctx.functional_output_order,
-                scan_ctx.pseudo_port_map,
-                unsupported,
-            )
-        pattern = _serialize(scan_ctx, materialized, unknown_outputs)
-        if scan_ctx.decompressor is not None:
-            pattern = _decompressed(scan_ctx, vector, pattern, {})
+        pattern, unknown_outputs = _vector_scan_pattern(
+            core,
+            scan_ctx,
+            reduced_json_path,
+            reduced_cell_map,
+            vector,
+            input_order,
+            unsupported,
+        )
         passed, possible, _ = _seen_through_compactor(
             core,
             scan_ctx,
@@ -1764,6 +1788,129 @@ def campaign_compactor_visibility(
             for row in _detected_fault_rows(conn, campaign_id, status=status)
         ]
     return compactor_visibility(
+        core,
+        scan_ctx=scan_ctx,
+        reduced_json_path=reduced_json_path,
+        reduced_cell_map=reduced_cell_map,
+        generic_cell_map=generic_cell_map,
+        unsupported=unsupported,
+        input_order=input_order,
+        targets=targets,
+    )
+
+
+def load_regrade(
+    core: Any,
+    *,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    generic_cell_map: str,
+    unsupported: str,
+    input_order: list[str],
+    targets: Sequence[_FaultRow],
+) -> ProtocolRegrade | None:
+    """Scan stuck-at compaction's protocol regrade (runner.compaction.compact_run's
+    ``protocol``), on the X engine: of the ``targets``, those the X scan protocol
+    runs in the load (_load_active_ids), and their outcome there under a vector.
+    The forward pass sends a possible detection of one on the reduced view to the
+    protocol, which finds it definite, possible or none (the view powers each
+    latch and loop up unknown at the capture; the load leaves a value there), so
+    compaction decides it the same way. The vector's pattern is built as the
+    forward pass builds it; with a decompressor its channel words are solved
+    from the vector, as compactor_visibility's are. None on the two-valued
+    engine, or with no such target (no latch or loop)."""
+    if not _x_engine(scan_ctx) or not targets:
+        return None
+    rows = list(targets)
+    site_index = build_site_key_index(
+        core,
+        scan_ctx.generic_json,
+        generic_cell_map,
+        unsupported,
+        scan_ctx.cfg.blackbox_instances,
+    )
+    decided = frozenset(
+        _load_active_ids(
+            core,
+            scan_ctx,
+            generic_cell_map,
+            unsupported,
+            rows,
+            site_index,
+            [row.fault_id for row in rows],
+        )
+    )
+    if not decided:
+        return None
+    row_by_id = {row.fault_id: row for row in rows}
+
+    def grade(
+        vector: dict[str, bool], fault_ids: set[int]
+    ) -> tuple[set[int], set[int]]:
+        ids = sorted(fault_ids & decided)
+        if not ids:
+            return set(), set()
+        pattern, unknown_outputs = _vector_scan_pattern(
+            core,
+            scan_ctx,
+            reduced_json_path,
+            reduced_cell_map,
+            vector,
+            input_order,
+            unsupported,
+        )
+        specs = [
+            (
+                site_index[row_by_id[fault_id].fault_site_key],
+                fault_type_to_sa_code(row_by_id[fault_id].fault_type),
+            )
+            for fault_id in ids
+        ]
+        lanes = _protocol_faults_x(
+            core,
+            scan_ctx,
+            pattern,
+            generic_cell_map,
+            unsupported,
+            specs,
+            unknown_outputs,
+        )
+        outcomes = {
+            fault_id: str(lane["outcome"]) for fault_id, lane in zip(ids, lanes)
+        }
+        return (
+            {fault_id for fault_id, o in outcomes.items() if o == "definite"},
+            {fault_id for fault_id, o in outcomes.items() if o == "possible"},
+        )
+
+    return ProtocolRegrade(decided, grade)
+
+
+def campaign_load_regrade(
+    core: Any,
+    *,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    generic_cell_map: str,
+    unsupported: str,
+    input_order: list[str],
+    db_path: str,
+    campaign_id: int,
+) -> ProtocolRegrade | None:
+    """load_regrade over the campaign's credited faults: its detected and possibly
+    detected ones. None on the two-valued engine."""
+    if not _x_engine(scan_ctx):
+        return None
+    with connect(db_path) as conn:
+        init_schema(conn)
+        targets = [
+            replace(row, status=status)
+            for status in ("detected", "possible")
+            for row in _detected_fault_rows(conn, campaign_id, status=status)
+        ]
+    return load_regrade(
         core,
         scan_ctx=scan_ctx,
         reduced_json_path=reduced_json_path,

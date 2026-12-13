@@ -23,16 +23,21 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
 from pathlib import Path
+from typing import Any
 
 import pytest
 from x_scan_replay import (
     Design,
+    best_outcomes,
     campaign,
+    compacted,
     config,
     faults,
     best_with_fault_throughout,
     not_reproduced,
+    protocol,
     redundant_detected,
 )
 
@@ -174,6 +179,122 @@ def test_scan_credit_is_the_protocols(
     assert faults(cfg, ("detected",))
     _credit_holds(cfg, design, patterns, model, launch, intest=False)
     assert redundant_detected(cfg, design, model, launch) == []
+
+
+@pytest.mark.integration
+def test_compaction_keeps_the_patterns_the_protocol_credits_through_the_load(
+    tmp_path: Path, flow_tools: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compaction regrades each pattern to keep the ones still needed. The view
+    only possibly detects a fault acting in the load (it powers the loop up
+    unknown at the capture), and the forward pass lets the protocol decide it:
+    hold stuck at 1 is a definite detection through the value the load leaves.
+    Regraded on the view alone, such a credit keeps no pattern. Here compaction
+    is left only those credits to keep -- the detected load-active faults the
+    view detects definitely under no pattern, a scan flop's Q stem aside (its
+    credit is the unload's, from the captured value) -- so a pattern stays only
+    for them; the kept patterns must still show each of them on the protocol."""
+    import faultflow.runner.compaction as compaction
+    from faultflow.config import load_config
+    from faultflow.runner.runner import _load_core
+    from faultflow.scan.cell_map import resolve_scan_cell_map
+    from faultflow.scan.site_resolution import build_site_key_index
+
+    monkeypatch.chdir(tmp_path)
+    original_targets = compaction._compaction_targets
+    original_compact = compaction.compact_run
+    chosen: set[int] = set()
+
+    def protocol_only(**kwargs: Any) -> Any:
+        core = _load_core()
+        assert core is not None
+        unsupported = str(kwargs["unsupported"])
+        with compaction.connect(kwargs["db_path"]) as conn:
+            targets, possible = original_targets(
+                conn, int(kwargs["campaign_id"]), unsupported
+            )
+            keys = dict(
+                conn.execute("SELECT id, fault_site_key FROM faults").fetchall()
+            )
+        vectors = kwargs["vectors"]
+        seen: set[int] = set()
+        for vector in vectors.vectors:
+            found = core.compaction_detections_preloaded_x(
+                str(kwargs["json_path"]),
+                str(kwargs["cell_map_path"]),
+                vector,
+                vectors.input_order,
+                compaction._triples(set(targets), targets),
+                unsupported,
+                [],
+            )
+            seen.update(found["definite"])
+        cfg = load_config(tmp_path / "config.ofs", LP.top)
+        manifest = json.loads(cfg.scan_manifest_path.read_text(encoding="utf-8"))
+        generic = str(manifest["generic_json"])
+        cell_map = str(resolve_scan_cell_map(cfg))
+        index = build_site_key_index(core, generic, cell_map, unsupported, [])
+        q_stems = {
+            f"net:{record['q_net']}:stem"
+            for chain in manifest["chains"]
+            for record in chain["cell_records"]
+        }
+        ids = [
+            i
+            for i in sorted(set(targets) - seen - possible)
+            if keys[i] in index and keys[i] not in q_stems
+        ]
+        flags = core.scan_load_active_x(
+            generic,
+            cell_map,
+            nets=[index[keys[i]] for i in ids],
+            unsupported_policy=unsupported,
+            blackbox_instances=[],
+        )
+        chosen.update(i for i, on in zip(ids, flags) if on)
+        monkeypatch.setattr(
+            compaction,
+            "_compaction_targets",
+            lambda *_: ({i: targets[i] for i in chosen}, set()),
+        )
+        return original_compact(**kwargs)
+
+    monkeypatch.setattr(compaction, "compact_run", protocol_only)
+    cfg, patterns = campaign(tmp_path, LP, "stuck_at", "loc")
+    credited = [
+        (key, kind, status)
+        for key, kind, status in faults(cfg, ("detected",))
+        if (key, kind) in _sites(cfg, chosen)
+    ]
+    # hold stuck at 1, c's branch into the loop stuck at 0: detected, and only
+    # through the load.
+    assert len(credited) >= 2, credited
+    best = best_outcomes(
+        protocol(cfg, LP.top, False),
+        credited,
+        compacted(cfg, patterns),
+        "stuck_at",
+        "loc",
+    )
+    lost = [
+        (key, kind, status, outcome)
+        for (key, kind, status), outcome in zip(credited, best)
+        if (status == "detected" and outcome != "definite")
+        or (status == "possible" and outcome == "none")
+    ]
+    assert lost == []
+
+
+def _sites(cfg: Any, fault_ids: set[int]) -> set[tuple[str, str]]:
+    """The (site key, fault type) of each of ``fault_ids``."""
+    conn = sqlite3.connect(cfg.db_path)
+    try:
+        rows = conn.execute(
+            "SELECT id, fault_site_key, fault_type FROM faults"
+        ).fetchall()
+    finally:
+        conn.close()
+    return {(str(key), str(kind)) for i, key, kind in rows if i in fault_ids}
 
 
 @pytest.mark.integration

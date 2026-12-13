@@ -689,14 +689,14 @@ def write_reports(
     if fault_model == "transition":
         # STR/STF reuse the SA0/SA1 fault rows; relabel for the transition report.
         _str_stf = {"sa0": "str", "sa1": "stf"}
-        for fault in undetected:
+        for fault in [*undetected, *possible]:
             ft = str(fault["fault_type"]).lower()
             fault["fault_type"] = _str_stf.get(ft, ft)
     if scan_context is not None:
         # Relabel reduced-view pseudo-ports (__ppi_/__ppo_) back to FF.Q / FF.D.
         for node in per_node:
             node["net_name"] = _translate_scan_net_name(str(node["net_name"]))
-        for fault in undetected:
+        for fault in [*undetected, *possible]:
             fault["net_name"] = _translate_scan_net_name(str(fault["net_name"]))
     else:
         # Combinational only: refine never-resolved faults into

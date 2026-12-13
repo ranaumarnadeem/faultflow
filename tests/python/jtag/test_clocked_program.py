@@ -27,6 +27,7 @@ from faultflow.jtag.grade import (
 from faultflow.jtag.program import (
     ClockRun,
     JtagProgramError,
+    PinColumn,
     TapParams,
     TckProgram,
 )
@@ -287,10 +288,58 @@ def test_a_memory_dependent_check_may_be_unknown(tmp_path, require_cpp_core):
             unknown_nets=[MEM_Q],
         )
 
-    with pytest.raises(JtagGradeError, match="initial state|unknown"):
+    # Every flop is reset: the unknown is the memory's, and the refusal says so.
+    with pytest.raises(JtagGradeError, match="an unknown blackbox output") as refused:
         golden(_program())
+    assert "initial state" not in str(refused.value)
     marked = dataclasses.replace(_program(), memory="000001")
     assert golden(marked) == [None]
+
+
+def test_a_checked_pin_the_memory_drives_is_refused_naming_it(
+    tmp_path, require_cpp_core
+):
+    """A checked output pin the memory's output reaches is unknown where the
+    program checks it: the refusal names the unknown blackbox output, not the
+    flops' power-up (every flop is reset)."""
+    netlist = _netlist(tmp_path, memory=True)
+    design = json.loads(netlist.read_text(encoding="utf-8"))
+    module = design["modules"][TOP]
+    module["ports"]["mq"] = {"direction": "output", "bits": [22]}
+    module["netnames"]["mq"] = {"bits": [22]}
+    module["cells"]["mqb"] = _cell("buf_1", A=MEM_Q, X=22)
+    netlist.write_text(json.dumps(design), encoding="utf-8")
+    core = _load_core()
+    setup = analyze(
+        core,
+        netlist,
+        CELL_MAP,
+        TOP,
+        ports=JtagPorts(),
+        holds={},
+        unsupported="blackbox",
+        blackbox_instances=["mem"],
+        chip_reset=ChipReset("rst_n", 0),
+        observe=[("mq", "mq")],
+        allow_unknown=True,
+    )
+    program = dataclasses.replace(
+        _program(),
+        memory="000001",
+        pins=(PinColumn("mq", None, "output", "000000", care="000001"),),
+    )
+    with pytest.raises(JtagGradeError, match="pin mq .*an unknown blackbox output"):
+        golden_gate(
+            core,
+            netlist,
+            CELL_MAP,
+            program,
+            setup,
+            unsupported="blackbox",
+            blackbox=["mem"],
+            unknowns=True,
+            unknown_nets=[MEM_Q],
+        )
 
 
 def test_the_gate_level_replay_runs_the_clock(tmp_path, require_cpp_core):

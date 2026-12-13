@@ -49,6 +49,16 @@ class _FaultTarget(NamedTuple):
     type_code: int
 
 
+class ProtocolRegrade(NamedTuple):
+    """The X engine's scan stuck-at compaction: the targets whose possible
+    detection on the reduced view the full scan protocol decides, as the forward
+    pass let it (scan.detection_pipeline.load_regrade), and that decision for a
+    vector: ``grade(vector, fault_ids)`` -> (definitely, possibly detected)."""
+
+    fault_ids: frozenset[int]
+    grade: Callable[[dict[str, bool], set[int]], tuple[set[int], set[int]]]
+
+
 def _detected_fault_targets(
     conn: sqlite3.Connection,
     campaign_id: int,
@@ -118,10 +128,12 @@ def _detector(
     possible_ids: set[int],
     unsupported: str,
     blackbox_instances: Sequence[str],
+    protocol: ProtocolRegrade | None = None,
 ) -> Callable[[dict[str, bool], set[int]], set[int]]:
     """detect(vector, targets): the targets the vector keeps. Two-valued: the
     ones it detects. The X engine: a detected target only by a definite
-    detection, a possible one by either kind."""
+    detection, a possible one by either kind -- and a possible detection on the
+    view of one of ``protocol``'s targets is what the protocol finds instead."""
     blackbox = list(blackbox_instances)
 
     if unsupported.endswith("+x"):
@@ -136,7 +148,14 @@ def _detector(
                 unsupported,
                 blackbox,
             )
-            return set(found["definite"]) | (set(found["possible"]) & possible_ids)
+            definite = set(found["definite"])
+            possible = set(found["possible"]) - definite
+            decided = set() if protocol is None else possible & protocol.fault_ids
+            if protocol is not None and decided:
+                shown, maybe = protocol.grade(vector, decided)
+                definite |= shown & decided
+                possible = (possible - decided) | ((maybe - shown) & decided)
+            return definite | (possible & possible_ids)
 
         return detect_x
 
@@ -211,6 +230,7 @@ def compact_run(
     blackbox_instances: Sequence[str] = (),
     possible_credit: float = DEFAULT_POSSIBLE_CREDIT,
     visible: Callable[[dict[str, bool], set[int]], set[int]] | None = None,
+    protocol: ProtocolRegrade | None = None,
 ) -> tuple[VectorSet, int, int]:
     """Reverse-order fault-simulation static compaction.
 
@@ -222,6 +242,8 @@ def compact_run(
     ``visible(vector, kept)``: of the targets a vector keeps, those it keeps as the
     campaign credited them -- a scan design's through its XOR compactor
     (detection_pipeline.compactor_visibility); None: every one.
+    ``protocol``: the X engine's scan targets the forward pass let the full
+    protocol decide (detection_pipeline.load_regrade), decided the same way here.
     """
     raw_count = vectors.count
     input_order = vectors.input_order
@@ -251,6 +273,7 @@ def compact_run(
         possible_ids=possible_ids,
         unsupported=unsupported,
         blackbox_instances=blackbox_instances,
+        protocol=protocol,
     )
 
     kept_indices: list[int] = []
