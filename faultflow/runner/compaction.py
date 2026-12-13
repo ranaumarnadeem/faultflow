@@ -59,6 +59,20 @@ class ProtocolRegrade(NamedTuple):
     grade: Callable[[dict[str, bool], set[int]], tuple[set[int], set[int]]]
 
 
+class QStemCredit(NamedTuple):
+    """Scan stuck-at compaction's scan-flop Q-stem targets, and the credit the
+    forward pass gives one the reduced view doesn't show, for a vector:
+    ``capture`` by the flop's captured value -- a stuck Q corrupts its own unload
+    bit -- or the full protocol where that value is unknown, and ``protocol`` by
+    the full scan protocol, as the forward pass graded its SAT target. Each is
+    ``(vector, fault_ids)`` -> (definitely, possibly detected)
+    (scan.detection_pipeline.q_stem_credit)."""
+
+    fault_ids: frozenset[int]
+    capture: Callable[[dict[str, bool], set[int]], tuple[set[int], set[int]]]
+    protocol: Callable[[dict[str, bool], set[int]], tuple[set[int], set[int]]]
+
+
 def _detected_fault_targets(
     conn: sqlite3.Connection,
     campaign_id: int,
@@ -175,6 +189,43 @@ def _detector(
     return detect
 
 
+def _keep_q_stem_credits(
+    vectors: Sequence[dict[str, bool]],
+    kept: list[int],
+    left: set[int],
+    possible_ids: set[int],
+    q_stems: QStemCredit,
+    visible: Callable[[dict[str, bool], set[int]], set[int]] | None,
+) -> tuple[list[int], set[int]]:
+    """The reverse pass keeps a vector for what the reduced view shows. ``left``:
+    the scan flops' Q-stems no vector's view shows, which the forward pass
+    credited beyond the view. Each is kept as it credited it -- by the flop's
+    captured value, else by the full protocol: by a kept vector if one credits
+    it, else by adding the latest other vector that does. A detected target
+    needs a definite credit, a possible one either; with a compactor, one a
+    tester sees (``visible``). Returns (the kept vectors' indices, sorted; the
+    targets no vector credits). With nothing left, the kept vectors are as they
+    were."""
+    keep = set(kept)
+    left = set(left)
+    for grade in (q_stems.capture, q_stems.protocol):
+        order = [
+            *sorted(keep, reverse=True),
+            *(i for i in range(len(vectors) - 1, -1, -1) if i not in keep),
+        ]
+        for idx in order:
+            if not left:
+                break
+            definite, maybe = grade(vectors[idx], left)
+            found = (definite | (maybe & possible_ids)) & left
+            if found and visible is not None:
+                found = visible(vectors[idx], found) & left
+            if found:
+                left -= found
+                keep.add(idx)
+    return sorted(keep), left
+
+
 def _triples(
     fault_ids: set[int] | list[int], targets_by_id: dict[int, _FaultTarget]
 ) -> list[tuple[int, int, int]]:
@@ -231,6 +282,7 @@ def compact_run(
     possible_credit: float = DEFAULT_POSSIBLE_CREDIT,
     visible: Callable[[dict[str, bool], set[int]], set[int]] | None = None,
     protocol: ProtocolRegrade | None = None,
+    q_stems: QStemCredit | None = None,
 ) -> tuple[VectorSet, int, int]:
     """Reverse-order fault-simulation static compaction.
 
@@ -244,6 +296,9 @@ def compact_run(
     (detection_pipeline.compactor_visibility); None: every one.
     ``protocol``: the X engine's scan targets the forward pass let the full
     protocol decide (detection_pipeline.load_regrade), decided the same way here.
+    ``q_stems``: a scan design's flop Q-stems; one the view shows under no vector
+    is kept as the forward pass credited it, by the unload
+    (detection_pipeline.q_stem_credit, _keep_q_stem_credits).
     """
     raw_count = vectors.count
     input_order = vectors.input_order
@@ -290,6 +345,27 @@ def compact_run(
             kept_indices.append(idx)
             remaining.difference_update(newly)
     kept_indices.sort()
+    if q_stems is not None and remaining & q_stems.fault_ids:
+        viewed = len(kept_indices)
+        kept_indices, uncredited = _keep_q_stem_credits(
+            vectors.vectors,
+            kept_indices,
+            remaining & q_stems.fault_ids,
+            possible_ids,
+            q_stems,
+            visible,
+        )
+        if len(kept_indices) > viewed:
+            log.info(
+                "compact  +%d vectors for scan flops' Q-stem credits the view "
+                "doesn't show",
+                len(kept_indices) - viewed,
+            )
+        if uncredited:
+            log.warning(
+                "compact  %d scan flops' Q-stem credits are reproduced by no vector",
+                len(uncredited),
+            )
     kept_vectors = [vectors.vectors[i] for i in kept_indices]
 
     source = f"compacted_{vectors.source}"

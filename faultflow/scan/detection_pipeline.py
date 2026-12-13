@@ -50,7 +50,7 @@ from faultflow.runner.progressive_atpg import (
     schedule_key,
     tier_for,
 )
-from faultflow.runner.compaction import ProtocolRegrade
+from faultflow.runner.compaction import ProtocolRegrade, QStemCredit
 from faultflow.runner.runner import RunnerError
 from faultflow.scan.atpg_view import (
     PPI_PREFIX,
@@ -1676,9 +1676,35 @@ def _vector_scan_pattern(
     """A reduced stuck-at vector's scan pattern, as the forward pass builds it
     (decompressed with a decompressor), and the functional outputs it leaves
     unknown (the X engine's; none on the two-valued one)."""
-    unknown_outputs: frozenset[str] = frozenset()
+    materialized, unknown_outputs = _vector_outputs(
+        core,
+        scan_ctx,
+        reduced_json_path,
+        reduced_cell_map,
+        vector,
+        input_order,
+        unsupported,
+    )
+    return (
+        _vector_pattern(scan_ctx, vector, materialized, unknown_outputs),
+        unknown_outputs,
+    )
+
+
+def _vector_outputs(
+    core: Any,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    vector: dict[str, bool],
+    input_order: list[str],
+    unsupported: str,
+) -> tuple[dict[str, bool], frozenset[str]]:
+    """A reduced stuck-at vector's fault-free outputs on the view, each flop's
+    captured value among them, as the forward pass materializes them, and the
+    ones it leaves unknown (the X engine's; none on the two-valued one)."""
     if _x_engine(scan_ctx):
-        materialized, unknown_outputs = _materialize_reduced_outputs_x(
+        return _materialize_reduced_outputs_x(
             core,
             reduced_json_path,
             reduced_cell_map,
@@ -1688,21 +1714,31 @@ def _vector_scan_pattern(
             scan_ctx.pseudo_port_map,
             unsupported,
         )
-    else:
-        materialized = _materialize_reduced_outputs(
-            core,
-            reduced_json_path,
-            reduced_cell_map,
-            vector,
-            input_order,
-            scan_ctx.functional_output_order,
-            scan_ctx.pseudo_port_map,
-            unsupported,
-        )
+    materialized = _materialize_reduced_outputs(
+        core,
+        reduced_json_path,
+        reduced_cell_map,
+        vector,
+        input_order,
+        scan_ctx.functional_output_order,
+        scan_ctx.pseudo_port_map,
+        unsupported,
+    )
+    return materialized, frozenset()
+
+
+def _vector_pattern(
+    scan_ctx: ScanPipelineContext,
+    vector: dict[str, bool],
+    materialized: dict[str, bool],
+    unknown_outputs: frozenset[str],
+) -> ScanPattern:
+    """The scan pattern of a reduced stuck-at vector with these outputs
+    (_vector_outputs), as the forward pass builds it."""
     pattern = _serialize(scan_ctx, materialized, unknown_outputs)
     if scan_ctx.decompressor is not None:
         pattern = _decompressed(scan_ctx, vector, pattern, {})
-    return pattern, unknown_outputs
+    return pattern
 
 
 def compactor_visibility(
@@ -1911,6 +1947,176 @@ def campaign_load_regrade(
             for row in _detected_fault_rows(conn, campaign_id, status=status)
         ]
     return load_regrade(
+        core,
+        scan_ctx=scan_ctx,
+        reduced_json_path=reduced_json_path,
+        reduced_cell_map=reduced_cell_map,
+        generic_cell_map=generic_cell_map,
+        unsupported=unsupported,
+        input_order=input_order,
+        targets=targets,
+    )
+
+
+def q_stem_credit(
+    core: Any,
+    *,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    generic_cell_map: str,
+    unsupported: str,
+    input_order: list[str],
+    targets: Sequence[_FaultRow],
+) -> QStemCredit | None:
+    """Scan stuck-at compaction's Q-stem credit (runner.compaction.compact_run's
+    ``q_stems``): of the ``targets``, the scan flops' Q-stems, credited for a
+    vector as the forward pass credits one the reduced view doesn't show
+    (_process_scan_candidate). A stuck Q corrupts its own unload bit: stuck at 0
+    is detected when the flop captures 1, stuck at 1 when it captures 0; where
+    that value is unknown (a blackbox output's, or the X engine's), the full
+    protocol decides. And the full protocol alone, as the forward pass graded
+    its SAT target. The vector's pattern is built as compactor_visibility's is.
+    None without a Q-stem target."""
+    rows = {
+        row.fault_id: row
+        for row in targets
+        if row.fault_site_key in scan_ctx.q_stem_site_keys
+    }
+    if not rows:
+        return None
+    x_engine = _x_engine(scan_ctx)
+    site_index: dict[str, int] = {}
+
+    def outputs(vector: dict[str, bool]) -> tuple[dict[str, bool], frozenset[str]]:
+        return _vector_outputs(
+            core,
+            scan_ctx,
+            reduced_json_path,
+            reduced_cell_map,
+            vector,
+            input_order,
+            unsupported,
+        )
+
+    def on_protocol(
+        vector: dict[str, bool],
+        materialized: dict[str, bool],
+        unknown_outputs: frozenset[str],
+        ids: list[int],
+    ) -> tuple[set[int], set[int]]:
+        pattern = _vector_pattern(scan_ctx, vector, materialized, unknown_outputs)
+        if not site_index:
+            site_index.update(
+                build_site_key_index(
+                    core,
+                    scan_ctx.generic_json,
+                    generic_cell_map,
+                    unsupported,
+                    scan_ctx.cfg.blackbox_instances,
+                )
+            )
+        specs = [
+            (
+                site_index[rows[fault_id].fault_site_key],
+                fault_type_to_sa_code(rows[fault_id].fault_type),
+            )
+            for fault_id in ids
+        ]
+        if x_engine:
+            lanes = _protocol_faults_x(
+                core,
+                scan_ctx,
+                pattern,
+                generic_cell_map,
+                unsupported,
+                specs,
+                unknown_outputs,
+            )
+            outcomes = [str(lane["outcome"]) for lane in lanes]
+            return (
+                {f for f, o in zip(ids, outcomes) if o == "definite"},
+                {f for f, o in zip(ids, outcomes) if o == "possible"},
+            )
+        result = dict(
+            core.simulate_scan_protocol_faults(
+                str(scan_ctx.generic_json),
+                generic_cell_map,
+                faults=specs,
+                unsupported_policy=unsupported,
+                loc_two_capture=False,
+                los_two_capture=False,
+                los_launch_scan_in={},
+                **_protocol_fault_sim_kwargs(scan_ctx, pattern),
+            )
+        )
+        passed = {
+            int(dict(lane)["fault_index"])
+            for batch in result.get("batches", [])
+            for lane in batch.get("lanes", [])
+            if str(dict(lane).get("outcome")) == "pass"
+        }
+        return {f for i, f in enumerate(ids) if i in passed}, set()
+
+    def capture(
+        vector: dict[str, bool], fault_ids: set[int]
+    ) -> tuple[set[int], set[int]]:
+        ids = sorted(fault_ids & rows.keys())
+        if not ids:
+            return set(), set()
+        materialized, unknown_outputs = outputs(vector)
+        definite: set[int] = set()
+        unknown: list[int] = []
+        for fault_id in ids:
+            row = rows[fault_id]
+            ppo_port = scan_ctx.q_stem_to_ppo.get(row.fault_site_key)
+            if ppo_port is None:
+                continue
+            if ppo_port in scan_ctx.x_mask.ppo_ports or ppo_port in unknown_outputs:
+                unknown.append(fault_id)
+            elif bool(materialized.get(ppo_port, False)) == (
+                fault_type_to_sa_code(row.fault_type) == 0
+            ):
+                definite.add(fault_id)
+        if not unknown:
+            return definite, set()
+        shown, maybe = on_protocol(vector, materialized, unknown_outputs, unknown)
+        return definite | shown, maybe
+
+    def protocol(
+        vector: dict[str, bool], fault_ids: set[int]
+    ) -> tuple[set[int], set[int]]:
+        ids = sorted(fault_ids & rows.keys())
+        if not ids:
+            return set(), set()
+        materialized, unknown_outputs = outputs(vector)
+        return on_protocol(vector, materialized, unknown_outputs, ids)
+
+    return QStemCredit(frozenset(rows), capture, protocol)
+
+
+def campaign_q_stem_credit(
+    core: Any,
+    *,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    generic_cell_map: str,
+    unsupported: str,
+    input_order: list[str],
+    db_path: str,
+    campaign_id: int,
+) -> QStemCredit | None:
+    """q_stem_credit over the campaign's credited faults: its detected and (the X
+    engine's) possibly detected ones."""
+    with connect(db_path) as conn:
+        init_schema(conn)
+        targets = [
+            replace(row, status=status)
+            for status in ("detected", "possible")
+            for row in _detected_fault_rows(conn, campaign_id, status=status)
+        ]
+    return q_stem_credit(
         core,
         scan_ctx=scan_ctx,
         reduced_json_path=reduced_json_path,
