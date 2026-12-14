@@ -142,8 +142,9 @@ def test_compaction_keeps_a_pattern_for_each_q_stem_credit_the_view_misses(
     cfg = load_config(ofs, TOP)
     sites = _sites(cfg, chosen)
     assert {kind for _, kind in sites} == {"sa0", "sa1"}, sites
-    kept = _compacted_export(cfg, patterns, tmp_path / "kept.json")
-    assert [s for s in credit_not_reproduced(cfg, kept) if s in sites] == []
+    # The export is the compacted run's patterns.
+    assert len(json.loads(patterns.read_text(encoding="utf-8"))) == _kept_count(cfg)
+    assert [s for s in credit_not_reproduced(cfg, patterns) if s in sites] == []
 
 
 def _q_stems(work: Path) -> set[str]:
@@ -168,39 +169,19 @@ def _sites(cfg: Any, fault_ids: set[int]) -> set[tuple[str, str]]:
     return {(str(key), str(kind)) for i, key, kind in rows if i in fault_ids}
 
 
-def _compacted_export(cfg: Any, patterns: Path, out: Path) -> Path:
-    """The exported patterns the compacted run kept, written to ``out``. The export
-    holds every pattern the forward pass accepted, in the raw run's order."""
+def _kept_count(cfg: Any) -> int:
+    """How many vectors the scan campaign's compacted run kept."""
     conn = sqlite3.connect(cfg.db_path)
     try:
-        (campaign_id,) = conn.execute(
-            "SELECT MAX(id) FROM campaigns WHERE campaign_type = 'scan'"
-        ).fetchone()
-        runs = conn.execute(
-            "SELECT id, vector_source FROM runs WHERE campaign_id = ? ORDER BY id",
-            (campaign_id,),
+        rows = conn.execute(
+            "SELECT vector_count FROM runs WHERE vector_source LIKE 'compacted_%' "
+            "AND campaign_id = (SELECT MAX(id) FROM campaigns "
+            "WHERE campaign_type = 'scan') ORDER BY id"
         ).fetchall()
-        by_run = {
-            int(run): [
-                str(p)
-                for (p,) in conn.execute(
-                    "SELECT pattern FROM vectors WHERE run_id = ? "
-                    "ORDER BY vector_index",
-                    (run,),
-                )
-            ]
-            for run, _ in runs
-        }
     finally:
         conn.close()
-    kept_run = [i for i, source in runs if str(source).startswith("compacted_")]
-    raw_run = [i for i, source in runs if not str(source).startswith("compacted_")]
-    assert kept_run and raw_run, runs
-    raw, kept = by_run[int(raw_run[-1])], by_run[int(kept_run[-1])]
-    every = json.loads(patterns.read_text(encoding="utf-8"))
-    assert len(every) == len(raw)
-    out.write_text(json.dumps([every[raw.index(p)] for p in kept]), encoding="utf-8")
-    return out
+    assert rows
+    return int(rows[-1][0])
 
 
 # The repair pass, on stubbed credits, over four vectors.

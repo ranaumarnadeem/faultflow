@@ -212,38 +212,25 @@ def exported(patterns_path: Path) -> list[Any]:
 
 
 def compacted(cfg: Any, patterns_path: Path) -> list[Any]:
-    """The exported patterns the scan campaign's compacted run kept. The export
-    holds every pattern the forward pass accepted, in its raw run's order;
-    compaction keeps a subset of them as a run of its own."""
+    """The exported patterns of a scan campaign with compaction on: the ones its
+    compacted run kept (the export holds just those, in its order)."""
     conn = sqlite3.connect(cfg.db_path)
     try:
         (campaign_id,) = conn.execute(
             "SELECT MAX(id) FROM campaigns WHERE campaign_type = 'scan'"
         ).fetchone()
         runs = conn.execute(
-            "SELECT id, vector_source FROM runs WHERE campaign_id = ? ORDER BY id",
+            "SELECT id, vector_source, vector_count FROM runs WHERE campaign_id = ? "
+            "ORDER BY id",
             (campaign_id,),
         ).fetchall()
-        kept_run = [i for i, source in runs if str(source).startswith("compacted_")]
-        raw_run = [i for i, source in runs if not str(source).startswith("compacted_")]
-        assert kept_run and raw_run, runs
-
-        def patterns(run_id: int) -> list[str]:
-            return [
-                str(p)
-                for (p,) in conn.execute(
-                    "SELECT pattern FROM vectors WHERE run_id = ? "
-                    "ORDER BY vector_index",
-                    (run_id,),
-                )
-            ]
-
-        raw, kept = patterns(raw_run[-1]), patterns(kept_run[-1])
     finally:
         conn.close()
-    every = exported(patterns_path) if raw else []
-    assert len(every) == len(raw)
-    return [every[raw.index(pattern)] for pattern in kept]
+    kept = [int(n) for _, source, n in runs if str(source).startswith("compacted_")]
+    assert kept, runs
+    every = exported(patterns_path) if kept[-1] else []
+    assert len(every) == kept[-1]
+    return every
 
 
 def not_reproduced(

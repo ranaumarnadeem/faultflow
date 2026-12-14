@@ -2258,6 +2258,37 @@ def _derive_los_capture(
     return capture
 
 
+def _applied_vector(
+    scan_ctx: ScanPipelineContext, vector: dict[str, bool], input_order: list[str]
+) -> dict[str, bool]:
+    """The vector a scan candidate applies, as it is graded, stored and exported:
+    what an accepted candidate adds to the run's vectors, so compaction grades
+    the same one (_process_scan_candidate)."""
+    # Hold async set/reset PIs at their inactive level for the whole scan test.
+    # The reduced view now MODELS the async control at capture (atpg_view inserts
+    # `control_active ? control_value : D` before each async FF's PPO), so the hold
+    # is no longer required for golden-gate consistency. We keep it as the default
+    # (conventional scan: control-tree faults excluded, never activated), and drop
+    # it only when the user opts into grading reset/set faults — then the SAT is
+    # free to activate the control and the modeled mux makes the control-line fault
+    # observable at a PPO (implication-based detection). No-op for designs without
+    # scannable async-reset/set FFs.
+    if scan_ctx.reset_pi_holds and not scan_ctx.cfg.fault_model.include_reset_faults:
+        vector = {
+            **vector,
+            **{k: v for k, v in scan_ctx.reset_pi_holds.items() if k in vector},
+        }
+    # X->0 fill don't-care PIs once, at the candidate's entry. Scan ATPG leaves PIs
+    # that the target fault neither controls nor observes unassigned (e.g. a core's
+    # wide irq bus), but every downstream consumer -- the reduced golden gate, the
+    # candidate verify, the tentative grade, dynamic compaction, and the serialized
+    # stored pattern -- requires a fully specified vector. Pinning unassigned reduced
+    # PIs to 0 here (rather than per-consumer) is the applied test's actual value and
+    # keeps all consumers consistent. Without it, the strict C++ converters abort the
+    # whole campaign with "missing PI in vector" on any real core.
+    return {pi: bool(vector.get(pi, False)) for pi in input_order}
+
+
 def _process_scan_candidate(
     core: Any,
     conn: sqlite3.Connection,
@@ -2313,29 +2344,7 @@ def _process_scan_candidate(
     chose; the decompressor's channel words are taken from them when they make the
     vector's load (_decompressed).
     """
-    # Hold async set/reset PIs at their inactive level for the whole scan test.
-    # The reduced view now MODELS the async control at capture (atpg_view inserts
-    # `control_active ? control_value : D` before each async FF's PPO), so the hold
-    # is no longer required for golden-gate consistency. We keep it as the default
-    # (conventional scan: control-tree faults excluded, never activated), and drop
-    # it only when the user opts into grading reset/set faults — then the SAT is
-    # free to activate the control and the modeled mux makes the control-line fault
-    # observable at a PPO (implication-based detection). No-op for designs without
-    # scannable async-reset/set FFs.
-    if scan_ctx.reset_pi_holds and not scan_ctx.cfg.fault_model.include_reset_faults:
-        vector = {
-            **vector,
-            **{k: v for k, v in scan_ctx.reset_pi_holds.items() if k in vector},
-        }
-    # X->0 fill don't-care PIs once, at the candidate's entry. Scan ATPG leaves PIs
-    # that the target fault neither controls nor observes unassigned (e.g. a core's
-    # wide irq bus), but every downstream consumer -- the reduced golden gate, the
-    # candidate verify, the tentative grade, dynamic compaction, and the serialized
-    # stored pattern -- requires a fully specified vector. Pinning unassigned reduced
-    # PIs to 0 here (rather than per-consumer) is the applied test's actual value and
-    # keeps all consumers consistent. Without it, the strict C++ converters abort the
-    # whole campaign with "missing PI in vector" on any real core.
-    vector = {pi: bool(vector.get(pi, False)) for pi in input_order}
+    vector = _applied_vector(scan_ctx, vector, input_order)
     is_los = transition and launch_mode == "los"
     is_loc = transition and launch_mode == "loc"
     head_bits = los_head_scan_in or {}
@@ -3741,7 +3750,7 @@ def run_progressive_scan_atpg(
                 )
             fault_sim_seconds += time.perf_counter() - sim_started
             if accepted:
-                vectors.append(vector)
+                vectors.append(_applied_vector(scan_ctx, vector, input_order))
                 stats.accepted_vectors += 1
                 if accepted_pattern is not None:
                     accepted_patterns.append(accepted_pattern)
@@ -3983,7 +3992,7 @@ def run_progressive_scan_atpg(
                     settle_possible(row, tier, _sat_outcomes)
                 if accepted:
                     seen_patterns.add(key)
-                    vectors.append(candidate)
+                    vectors.append(_applied_vector(scan_ctx, candidate, input_order))
                     stats.accepted_vectors += 1
                     round_tracker.sat_outcomes.append(result)
                     if accepted_pattern is not None:
@@ -4464,12 +4473,14 @@ def compact_run_scan_transition(
     vectors: VectorSet,
     unsupported: str,
     launch_mode: str,
+    kept_out: list[int] | None = None,
 ) -> tuple[VectorSet, int, float]:
     """Reverse-order PROTOCOL-based static compaction of scan transition vectors.
 
     Each kept launch (V1) is re-graded against the remaining-undetected detected
     set via the two-capture scan-protocol sim, so coverage is preserved exactly.
-    Returns (compacted_vectors, new_run_id, raw_count)."""
+    Returns (compacted_vectors, new_run_id, raw_count). ``kept_out``: filled with
+    the indices of the kept vectors in the run, in order."""
     from faultflow.runner.compaction import _decode, _insert_compacted_run, _pattern
 
     input_order = vectors.input_order
@@ -4554,6 +4565,8 @@ def compact_run_scan_transition(
             kept_indices.append(idx)
             remaining.difference_update(newly)
     kept_indices.sort()
+    if kept_out is not None:
+        kept_out[:] = kept_indices
 
     source = f"compacted_{vectors.source}"
     capture_patterns = [_pattern(captures[i], input_order) for i in kept_indices]

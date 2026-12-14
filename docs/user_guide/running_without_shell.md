@@ -62,7 +62,7 @@ command.
 | `--model {stuck-at,transition}` | Override `[fault_model] model` for this run. `transition` with `collapsing = true` is rejected |
 | `--engine {two_valued,x}` | Override `[simulation] engine` for this run ([the X engine](configuration.md)) |
 | `--launch {loc,los}` | Override `[fault_model] launch` for this run: a scan transition test launches on capture or on shift |
-| `--export-patterns PATH` | Export scan ATPG patterns as JSON to `PATH` (requires `--scan`); input for `write-patterns --patterns` |
+| `--export-patterns PATH` | Export scan ATPG patterns as JSON to `PATH` (requires `--scan`); input for `write-patterns --patterns`. With `[atpg] compaction` (`reverse` by default) only the patterns compaction kept, in their order; with `compaction = none`, every pattern ATPG accepted |
 
 The `--ext` sidecar (`.bench`) is a BENCH-format netlist of the same circuit; faultflow
 reads it only to recover the primary-input ordering that the `.test` vector columns map

@@ -283,6 +283,7 @@ def compact_run(
     visible: Callable[[dict[str, bool], set[int]], set[int]] | None = None,
     protocol: ProtocolRegrade | None = None,
     q_stems: QStemCredit | None = None,
+    kept_out: list[int] | None = None,
 ) -> tuple[VectorSet, int, int]:
     """Reverse-order fault-simulation static compaction.
 
@@ -299,6 +300,8 @@ def compact_run(
     ``q_stems``: a scan design's flop Q-stems; one the view shows under no vector
     is kept as the forward pass credited it, by the unload
     (detection_pipeline.q_stem_credit, _keep_q_stem_credits).
+    ``kept_out``: filled with the indices in ``vectors`` of the kept vectors, in
+    order (a scan run's exported patterns are cut to them).
     """
     raw_count = vectors.count
     input_order = vectors.input_order
@@ -367,6 +370,8 @@ def compact_run(
                 len(uncredited),
             )
     kept_vectors = [vectors.vectors[i] for i in kept_indices]
+    if kept_out is not None:
+        kept_out[:] = kept_indices
 
     source = f"compacted_{vectors.source}"
     patterns = [_pattern(vector, input_order) for vector in kept_vectors]
