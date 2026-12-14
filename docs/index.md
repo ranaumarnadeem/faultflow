@@ -104,6 +104,7 @@ getting_started/quickstart
 
 user_guide/tcl_shell
 user_guide/examples
+user_guide/flows
 user_guide/configuration
 user_guide/running_without_shell
 user_guide/hierarchy
