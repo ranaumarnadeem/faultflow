@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -825,9 +826,60 @@ def warn_unoptimised_core(command: str) -> None:
         )
 
 
+_CORE_SOURCES = Path(__file__).resolve().parents[1] / "src" / "core"
+_CORE_SOURCE_SUFFIXES = frozenset({".cpp", ".hpp", ".h"})
+
+
+def _newest_core_source(sources: Path) -> tuple[float, Path] | None:
+    newest: tuple[float, Path] | None = None
+    for path in sources.rglob("*"):
+        if path.suffix not in _CORE_SOURCE_SUFFIXES and path.name != "CMakeLists.txt":
+            continue
+        mtime = path.stat().st_mtime
+        if newest is None or mtime > newest[0]:
+            newest = (mtime, path)
+    return newest
+
+
+def refuse_stale_core() -> bool:
+    """Say so, and return True, when the C++ core is older than its sources.
+
+    A core compiled before its sources last changed runs old code under new Python (a
+    stale core once rejected a new cell map deep in scan-check). Only a source checkout
+    is checked: an installed FaultFlow has no ``src/core`` beside it.
+    FAULTFLOW_ALLOW_STALE_CORE=1 turns the refusal into a warning.
+    """
+    if not _CORE_SOURCES.is_dir():
+        return False
+    core = _load_core()
+    core_file = getattr(core, "__file__", None)
+    if not core_file:
+        return False
+    newest = _newest_core_source(_CORE_SOURCES)
+    core_mtime = Path(core_file).stat().st_mtime
+    # One second of slack: file systems round mtimes (WSL's /mnt/c among them).
+    if newest is None or newest[0] <= core_mtime + 1.0:
+        return False
+    detail = (
+        f"the C++ core ({core_file}) is older than its source "
+        f"{newest[1].relative_to(_CORE_SOURCES.parent.parent)}; rebuild it with "
+        "cmake --build build"
+    )
+    if os.environ.get("FAULTFLOW_ALLOW_STALE_CORE") == "1":
+        print(f"warning: {detail}", file=sys.stderr)
+        return False
+    print(
+        f"error: {detail} (or set FAULTFLOW_ALLOW_STALE_CORE=1 to run it anyway)",
+        file=sys.stderr,
+    )
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if refuse_stale_core():
+        return 2
     warn_unoptimised_core(args.command)
     try:
         if args.command == "shell":
