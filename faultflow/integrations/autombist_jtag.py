@@ -128,7 +128,10 @@ def rebuild_network(access: AutombistTestAccess) -> tuple[Any, Any]:
     specs = instrument_specs(access.instruments)
     graph, root = build_sib_plan(specs, top_name=access.top_module)
     sib_of = {i.hierarchical_path: i.sib_name for i in access.instances}
-    expected = [sib_of.get(ins.sib) for ins in access.instruments]
+    # A plain-JTAG chip's ports sit behind no SIB (ff.py jtag refuses it first).
+    expected = [
+        None if ins.sib is None else sib_of.get(ins.sib) for ins in access.instruments
+    ]
     if [slot_name(node) for node in graph.chain] != expected:
         raise AutombistJtagError(
             "the IJTAG network rebuilt from the manifest is not the one in the "

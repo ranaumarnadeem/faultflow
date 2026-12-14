@@ -90,7 +90,8 @@ class AutombistTestAccessInstance:
     `\\$paramod$<hash>\\march_c_top`: used verbatim, never re-parameterized.
     `sources` is set for a blackbox (the memory) only: its stub. SIB and TDR
     instances name their SIB (`sib_name`), and a TDR bit its `instrument` and
-    `bit`."""
+    `bit`; in a plain-JTAG chip a TDR bit names its data `register` instead of
+    a SIB."""
 
     category: str
     hierarchical_path: str
@@ -101,21 +102,35 @@ class AutombistTestAccessInstance:
     sib_name: str | None = None
     instrument: str | None = None
     bit: int | None = None
+    register: str | None = None
 
 
 @dataclass(frozen=True)
 class AutombistTestAccessInstrument:
     """One wrapped port: a control port becomes JTAG-only, a status port stays
-    readable at its pin and is only tapped. Listed in scan-chain order, TDI
-    side first; `sib` and `tdr_bits` are instance paths. A status port with
+    readable at its pin and is only tapped. A `test_access` block lists them in
+    scan-chain order, TDI side first; a chip (autombist_chip) in build.json's pin
+    order. `sib` and `tdr_bits` are instance paths; `sib` is None in a plain-JTAG
+    chip, whose port sits in the data `register` it names. A status port with
     `capture_sync` is captured through two TCK flops."""
 
     name: str
     role: str  # "control" | "status"
     width: int
-    sib: str
+    sib: str | None
     tdr_bits: tuple[str, ...]
     capture_sync: bool = False
+    register: str | None = None
+
+
+@dataclass(frozen=True)
+class AutombistTdrRegister:
+    """A plain-JTAG chip's data register: one network branch, selected by an
+    instruction of its own."""
+
+    name: str
+    instruction: str
+    opcode: int
 
 
 @dataclass(frozen=True)
@@ -163,7 +178,14 @@ class AutombistTestAccess:
     before the field existed means; "none" for a TAP with a boundary register and
     no network. `chip_reset` names the chip reset the control TDRs also clear on
     (None: they clear on TRST only). `boundary` is the boundary-scan register on
-    the TAP, if any."""
+    the TAP, if any.
+
+    A chip autoMBIST's `add_jtag` built (autombist_chip) has the same plan, read
+    from chip.json and the netlist, plus its `access`: "ijtag", an IJTAG network
+    whose `branch_sibs` (instance paths) each hold one branch's ports, or "jtag",
+    plain JTAG, a data register per branch (`registers`) behind an instruction of
+    its own and no network instruction ("none"). `instruction_length` is the
+    TAP's IR width when the record gives it."""
 
     top_module: str
     output_verilog: Path
@@ -180,15 +202,24 @@ class AutombistTestAccess:
     boundary: AutombistBoundary | None = None
     # The BIST run as a program ff.py jtag grades (mbist-insert writes it).
     bist_program: Path | None = None
+    access: str = "ijtag"  # "ijtag" | "jtag"
+    instruction_length: int | None = None
+    branch_sibs: tuple[str, ...] = ()
+    registers: tuple[AutombistTdrRegister, ...] = ()
 
 
 @dataclass(frozen=True)
 class AutombistManifest:
+    """An autoMBIST instance manifest, or a chip (chip.json, autombist_chip):
+    then `wrapper` is the inserted netlist, `instances` is empty and
+    `test_access` is the plan read from the chip."""
+
     top_module: str
     wrapper: Path
     instances: tuple[AutombistInstance, ...]
     # Set when `autombist wrap-test-access` wrapped the design for JTAG
-    # access: synthesis then builds from this block instead of `instances`.
+    # access, or for a chip: synthesis then builds from this block instead of
+    # `instances`.
     test_access: AutombistTestAccess | None = None
     root: Path = field(default=Path("."))
     # The manifest file this was loaded from.
@@ -466,8 +497,23 @@ def _chip_reset(raw: Any, where: str) -> tuple[str | None, bool]:
     return str(raw["port"]), active == "low"
 
 
+def read_json_object(path: Path, what: str) -> dict[str, Any]:
+    """The JSON object in `path`, or AutombistManifestError naming `what`."""
+    if not path.exists():
+        raise AutombistManifestError(f"{what} not found: {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise AutombistManifestError(f"{what} is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise AutombistManifestError(f"{what} root must be a JSON object")
+    return data
+
+
 def load_autombist_manifest(path: str | Path) -> AutombistManifest:
-    """Parse + validate an autoMBIST instance manifest.
+    """Parse + validate an autoMBIST instance manifest, or read a chip that
+    autoMBIST's `add_jtag` recorded (chip.json, format "autombist-chip"): see
+    `faultflow.integrations.autombist_chip`.
 
     Every `sources` path resolves against the manifest FILE's own directory
     (`manifest_path.resolve().parent`), mirroring
@@ -477,17 +523,23 @@ def load_autombist_manifest(path: str | Path) -> AutombistManifest:
     originally run) and would make a manifest non-portable if trusted.
     """
     manifest_path = Path(path)
-    if not manifest_path.exists():
-        raise AutombistManifestError(f"autoMBIST manifest not found: {manifest_path}")
-    try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise AutombistManifestError(
-            f"autoMBIST manifest is not valid JSON: {exc}"
-        ) from exc
-    if not isinstance(data, dict):
-        raise AutombistManifestError("autoMBIST manifest root must be a JSON object")
+    data = read_json_object(manifest_path, "autoMBIST manifest")
+    from faultflow.integrations.autombist_chip import CHIP_FORMAT, load_autombist_chip
 
+    if data.get("format") == CHIP_FORMAT:
+        return load_autombist_chip(manifest_path)
+    return _instance_manifest(manifest_path, data)
+
+
+def load_instance_manifest(path: str | Path) -> AutombistManifest:
+    """An autoMBIST instance manifest only: a chip record is refused."""
+    manifest_path = Path(path)
+    return _instance_manifest(
+        manifest_path, read_json_object(manifest_path, "autoMBIST manifest")
+    )
+
+
+def _instance_manifest(manifest_path: Path, data: dict[str, Any]) -> AutombistManifest:
     fmt = data.get("format")
     if fmt != MANIFEST_FORMAT:
         raise AutombistManifestError(

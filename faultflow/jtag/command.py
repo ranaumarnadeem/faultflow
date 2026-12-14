@@ -201,7 +201,14 @@ def _test_access(cfg: FaultflowConfig) -> AutombistTestAccess | None:
 def network_access_opcode(access: AutombistTestAccess) -> int | None:
     """The opcode of the IJTAG_ACCESS instruction the manifest's network is behind, or
     None for EXTEST -- which a manifest without the field means -- and for a boundary
-    register without a network ("none")."""
+    register without a network ("none"). A plain-JTAG chip (autombist_chip) has no
+    network instruction: a data register per branch, each behind its own."""
+    if access.access == "jtag":
+        raise JtagError(
+            "the chip is plain JTAG (a data register per branch, each behind an "
+            "instruction of its own); ff.py jtag programs an IJTAG network reached "
+            "through EXTEST or IJTAG_ACCESS"
+        )
     name = access.network_instruction
     if name == "none" and access.boundary is not None and not access.instruments:
         return None
@@ -253,6 +260,13 @@ def manifest_program(access: AutombistTestAccess, jtag: JtagConfig) -> TckProgra
 
     opcode = network_access_opcode(access)
     idcode = tap_idcode(jtag, access)
+    if access.branch_sibs:
+        # rebuild_network makes one SIB per port and no branches: a program for it
+        # wouldn't fit the chip's network.
+        raise JtagError(
+            f"the chip's IJTAG network has {len(access.branch_sibs)} branch SIBs; "
+            "ff.py jtag rebuilds only a network of one SIB per port: pass --program"
+        )
     try:
         graph, root = rebuild_network(access)
         plan = None if access.boundary is None else boundary_plan(access.boundary)

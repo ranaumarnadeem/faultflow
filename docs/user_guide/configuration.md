@@ -587,7 +587,7 @@ Written by `ff.py autombist-generate` (see [External tools](../external_tools.md
 
 | Key | Format | Meaning |
 |---|---|---|
-| `manifest` | path | The autoMBIST instance manifest the netlist was built from. The coverage report then breaks detected faults, the denominator, `blackbox_unresolved` and `hold_unresolved` down by the manifest's instance categories. Report-only: not part of the campaign fingerprint |
+| `manifest` | path | The autoMBIST instance manifest the netlist was built from, or the `chip.json` of a chip built with `--chip`. The coverage report then breaks detected faults, the denominator, `blackbox_unresolved` and `hold_unresolved` down by the manifest's instance categories. Report-only: not part of the campaign fingerprint |
 
 ## `[compression]` and `[compaction]`
 

@@ -1,0 +1,115 @@
+{
+  "format": "autombist_instance_manifest",
+  "generated_at": "2026-12-14T05:27:40.309454+00:00",
+  "generator": {
+    "command": "generate",
+    "config_path": "../spec_config.yml",
+    "topology": "shared-bus"
+  },
+  "instances": [
+    {
+      "category": "memory",
+      "geometry": {
+        "addr_width": 4,
+        "connected_addr_width": 4,
+        "connected_data_width": 8,
+        "data_width": 8,
+        "mem_addr_width": 4,
+        "mem_data_width": 8,
+        "num_diagnosis_entries": 0,
+        "num_spare_cols": 0,
+        "num_spare_rows": 0,
+        "read_latency": 1,
+        "words_per_row": 1
+      },
+      "hierarchical_path": "u_mem_ram0",
+      "hierarchy_hint": "blackbox",
+      "instance_name": "u_mem_ram0",
+      "module_type": "sram_1rw",
+      "present_because": "always",
+      "sources": [
+        "sram_1rw_bbox.v"
+      ]
+    },
+    {
+      "category": "memory",
+      "geometry": {
+        "addr_width": 4,
+        "connected_addr_width": 4,
+        "connected_data_width": 8,
+        "data_width": 8,
+        "mem_addr_width": 4,
+        "mem_data_width": 8,
+        "num_diagnosis_entries": 0,
+        "num_spare_cols": 0,
+        "num_spare_rows": 0,
+        "read_latency": 1,
+        "words_per_row": 1
+      },
+      "hierarchical_path": "u_mem_ram1",
+      "hierarchy_hint": "blackbox",
+      "instance_name": "u_mem_ram1",
+      "module_type": "sram_1rw",
+      "present_because": "always",
+      "sources": [
+        "sram_1rw_bbox.v"
+      ]
+    },
+    {
+      "category": "memory",
+      "geometry": {
+        "addr_width": 4,
+        "connected_addr_width": 4,
+        "connected_data_width": 8,
+        "data_width": 8,
+        "mem_addr_width": 4,
+        "mem_data_width": 8,
+        "num_diagnosis_entries": 0,
+        "num_spare_cols": 0,
+        "num_spare_rows": 0,
+        "read_latency": 1,
+        "words_per_row": 1
+      },
+      "hierarchical_path": "u_mem_ram2",
+      "hierarchy_hint": "blackbox",
+      "instance_name": "u_mem_ram2",
+      "module_type": "sram_1rw",
+      "present_because": "always",
+      "sources": [
+        "sram_1rw_bbox.v"
+      ]
+    },
+    {
+      "category": "mbist_controller",
+      "hierarchical_path": "u_algo_top",
+      "hierarchy_hint": "separate",
+      "instance_name": "u_algo_top",
+      "module_type": "march_prog_top",
+      "parameters": {
+        "ADDR_WIDTH": 4,
+        "DATA_WIDTH": 8,
+        "DEFAULT_PROG": "106'h20311030880c400c2000805",
+        "MAX_ELEMENTS": 6,
+        "MAX_OPS": 5,
+        "PAUSE_BITS": 8,
+        "PROG_W": 106,
+        "READ_LATENCY": 1,
+        "WORDS_PER_ROW": 1
+      },
+      "present_because": "programmable",
+      "sources": [
+        "march_prog/march_prog_fsm.sv",
+        "march_prog/march_prog_top.sv"
+      ]
+    }
+  ],
+  "module_outdir": ".",
+  "schema_version": "1.1.0",
+  "sources": {
+    "blackbox_stub": "sram_1rw_bbox.v",
+    "wrapper": "chip_mbist_mbist1_mbist.v"
+  },
+  "test_access": null,
+  "tool_version": "0.8.1",
+  "top_module": "chip_mbist_mbist1"
+}

@@ -1,0 +1,84 @@
+{
+  "format": "autombist-chip",
+  "schema_version": 1,
+  "name": "chip_mbist",
+  "jtag": {
+    "build": "../build.json",
+    "top": null,
+    "sources": null,
+    "access": "ijtag",
+    "idcode": null,
+    "tck_max_freq_mhz": null,
+    "clk_period_ns": null,
+    "access_instruction": "ijtag-access",
+    "network": [
+      {
+        "branch": "mbist1",
+        "controllers": [
+          "mbist1"
+        ]
+      },
+      {
+        "branch": "mbist2",
+        "controllers": [
+          "mbist2"
+        ]
+      }
+    ]
+  },
+  "files": {
+    "verilog": {
+      "path": "chip_mbist_test_access.v",
+      "sha256": "25c3d79c08b0ca5a0661d007e2fd76659da169024d7f927bec3ef1008267a58b"
+    },
+    "icl": {
+      "path": "chip_mbist_test_access.icl",
+      "sha256": "238375be07521884237a04fc24d052fdfa7076daafa91314f478914125a695b6"
+    },
+    "bsdl": {
+      "path": "chip_mbist_test_access.bsd",
+      "sha256": "2d7d4b214d0cf6da43ab87c90d9da1db7dfa41c577584d9a2f5ed3c550755e3a"
+    }
+  },
+  "tap": {
+    "idcode": "0x1A5A5003",
+    "idcode_is_placeholder": true,
+    "instruction_length": 4,
+    "network_access_instruction": "IJTAG_ACCESS",
+    "network_access_opcode": "1100",
+    "bsdl_entity": "chip_mbist",
+    "tck_max_freq_hz": 10000000.0,
+    "access": "ijtag"
+  },
+  "controllers": [
+    {
+      "name": "mbist1",
+      "test": "march-c",
+      "memories": [
+        "ram0",
+        "ram1",
+        "ram2"
+      ],
+      "programmable": {
+        "dir": "march_prog",
+        "top": "march_prog_top",
+        "fsm": "u_march_prog_fsm",
+        "shape": "single",
+        "width": 106,
+        "default_prog": "106'h20311030880c400c2000805",
+        "max_elements": 6,
+        "max_ops": 5,
+        "pause_bits": 8,
+        "words_per_row": 1
+      }
+    },
+    {
+      "name": "mbist2",
+      "test": "march-2rw",
+      "memories": [
+        "rf0"
+      ],
+      "programmable": null
+    }
+  ]
+}

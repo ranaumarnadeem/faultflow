@@ -262,10 +262,19 @@ def _parser() -> argparse.ArgumentParser:
 
     autombist_p = sub.add_parser(
         "autombist-generate",
-        help="Generate a FaultFlow synthesis (.ofs) from an autoMBIST manifest",
+        help="Generate a FaultFlow synthesis (.ofs) from an autoMBIST manifest, or "
+        "from a chip autoMBIST's add_jtag recorded",
     )
-    autombist_p.add_argument(
-        "--config", type=Path, required=True, help="autoMBIST YAML config"
+    autombist_source = autombist_p.add_mutually_exclusive_group(required=True)
+    autombist_source.add_argument(
+        "--config", type=Path, help="autoMBIST YAML config: run autombist generate"
+    )
+    autombist_source.add_argument(
+        "--chip",
+        type=Path,
+        help="The chip.json autombist add_jtag wrote (out/jtag/chip.json): "
+        "synthesize that chip from its netlist, build.json and the controllers' "
+        "manifests; autoMBIST isn't run",
     )
     autombist_p.add_argument(
         "--out",
@@ -1191,18 +1200,24 @@ def _scan_tap(args: object) -> bool:
 def _handle_autombist_generate(args: object) -> int:
     import shlex
 
-    from faultflow.integrations.autombist import (
-        generate_libraries,
-        run_autombist_generate,
-    )
+    import faultflow.integrations.autombist as autombist
+    from faultflow.integrations.autombist import generate_libraries
 
-    config = Path(getattr(args, "config"))
-    if not config.exists():
-        raise ConfigError(f"autoMBIST config not found: {config}")
+    chip = getattr(args, "chip", None)
     test_access = bool(getattr(args, "test_access", False))
     scan_tap = _scan_tap(args)
-    if scan_tap and not test_access:
-        raise ConfigError("--scan-tap needs --test-access")
+    if chip is not None:
+        if test_access or getattr(args, "algo", None) is not None:
+            raise ConfigError(
+                "--test-access and --algo are for --config: a chip from --chip is "
+                "built already, its TAP inserted by add_jtag"
+            )
+    else:
+        config = Path(getattr(args, "config"))
+        if not config.exists():
+            raise ConfigError(f"autoMBIST config not found: {config}")
+        if scan_tap and not test_access:
+            raise ConfigError("--scan-tap needs --test-access")
     cmd = tuple(shlex.split(str(getattr(args, "autombist_cmd"))))
     libraries = generate_libraries(
         liberty=getattr(args, "liberty"),
@@ -1216,17 +1231,29 @@ def _handle_autombist_generate(args: object) -> int:
         ],
         pdk_root=getattr(args, "pdk_root"),
     )
-    result = run_autombist_generate(
-        config,
-        Path(getattr(args, "out")),
-        autombist_cmd=cmd,
-        liberty=libraries.synth,
-        cell_lib=libraries.cell_lib,
-        design=libraries.design,
-        test_access=test_access,
-        scan_tap=scan_tap,
-        algo=getattr(args, "algo", None),
-    )
+    if chip is not None:
+        from faultflow.integrations.autombist_chip import load_autombist_chip
+
+        result = autombist.synthesize_from_manifest(
+            load_autombist_chip(Path(chip)),
+            out=Path(getattr(args, "out")),
+            liberty=libraries.synth,
+            cell_lib=libraries.cell_lib,
+            scan_tap=scan_tap,
+            design=libraries.design,
+        )
+    else:
+        result = autombist.run_autombist_generate(
+            config,
+            Path(getattr(args, "out")),
+            autombist_cmd=cmd,
+            liberty=libraries.synth,
+            cell_lib=libraries.cell_lib,
+            design=libraries.design,
+            test_access=test_access,
+            scan_tap=scan_tap,
+            algo=getattr(args, "algo", None),
+        )
     counts = ", ".join(f"{k}={v}" for k, v in sorted(result.instance_counts.items()))
     print(
         f"wrote {result.ofs_path}  (top={result.top_module}, "

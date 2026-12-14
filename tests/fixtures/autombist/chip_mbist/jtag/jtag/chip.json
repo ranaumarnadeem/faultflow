@@ -1,0 +1,82 @@
+{
+  "format": "autombist-chip",
+  "schema_version": 1,
+  "name": "chip_mbist",
+  "jtag": {
+    "build": "../build.json",
+    "top": null,
+    "sources": null,
+    "access": "jtag",
+    "idcode": false,
+    "tck_max_freq_mhz": null,
+    "clk_period_ns": null,
+    "access_instruction": null,
+    "network": [
+      {
+        "branch": "mbist1",
+        "controllers": [
+          "mbist1"
+        ]
+      },
+      {
+        "branch": "mbist2",
+        "controllers": [
+          "mbist2"
+        ]
+      }
+    ]
+  },
+  "files": {
+    "verilog": {
+      "path": "chip_mbist_test_access.v",
+      "sha256": "47c87bd633896629dc25e48deca74bc12d980210ae61bf8b59e831aa264e25ef"
+    },
+    "bsdl": {
+      "path": "chip_mbist_test_access.bsd",
+      "sha256": "39e24a50849e422e6ae7054088701d17d5255e2f5980b05deb90b416482abd9b"
+    }
+  },
+  "tap": {
+    "access": "jtag",
+    "idcode": null,
+    "idcode_is_placeholder": false,
+    "instruction_length": 4,
+    "instructions": {
+      "MBIST1": "0011",
+      "MBIST2": "0100"
+    },
+    "bsdl_entity": "chip_mbist",
+    "tck_max_freq_hz": 10000000.0
+  },
+  "controllers": [
+    {
+      "name": "mbist1",
+      "test": "march-c",
+      "memories": [
+        "ram0",
+        "ram1",
+        "ram2"
+      ],
+      "programmable": {
+        "dir": "march_prog",
+        "top": "march_prog_top",
+        "fsm": "u_march_prog_fsm",
+        "shape": "single",
+        "width": 106,
+        "default_prog": "106'h20311030880c400c2000805",
+        "max_elements": 6,
+        "max_ops": 5,
+        "pause_bits": 8,
+        "words_per_row": 1
+      }
+    },
+    {
+      "name": "mbist2",
+      "test": "march-2rw",
+      "memories": [
+        "rf0"
+      ],
+      "programmable": null
+    }
+  ]
+}

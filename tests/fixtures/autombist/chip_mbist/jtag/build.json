@@ -1,0 +1,273 @@
+{
+  "format": "autombist-spec-build",
+  "schema_version": 1,
+  "spec": "mbist.yml",
+  "name": "chip_mbist",
+  "top": "chip_mbist.v",
+  "controllers": [
+    {
+      "name": "mbist1",
+      "wrapper": "chip_mbist_mbist1",
+      "test": "march-c",
+      "memories": [
+        "ram0",
+        "ram1",
+        "ram2"
+      ],
+      "config": "controllers/mbist1/chip_mbist_mbist1/config.yml",
+      "sources": [
+        "controllers/mbist1/chip_mbist_mbist1/chip_mbist_mbist1_mbist.v",
+        "controllers/mbist1/chip_mbist_mbist1/march_prog/march_prog_fsm.sv",
+        "controllers/mbist1/chip_mbist_mbist1/march_prog/march_prog_top.sv"
+      ],
+      "blackbox": "controllers/mbist1/chip_mbist_mbist1/sram_1rw_bbox.v",
+      "pins": [
+        {
+          "top": "clk",
+          "wrapper": "clk",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "rst_n",
+          "wrapper": "rst_n",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "mbist1_test_mode",
+          "wrapper": "test_mode",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "mbist1_bist_start",
+          "wrapper": "bist_start",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "mbist1_bist_done",
+          "wrapper": "bist_done",
+          "direction": "output",
+          "width": 1
+        },
+        {
+          "top": "mbist1_bist_fail",
+          "wrapper": "bist_fail",
+          "direction": "output",
+          "width": 1
+        },
+        {
+          "top": "ram0_csb",
+          "wrapper": "func_csb_ram0",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "ram0_addr",
+          "wrapper": "func_addr_ram0",
+          "direction": "input",
+          "width": 4
+        },
+        {
+          "top": "ram0_din",
+          "wrapper": "func_din_ram0",
+          "direction": "input",
+          "width": 8
+        },
+        {
+          "top": "ram0_we",
+          "wrapper": "func_we_ram0",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "ram0_dout",
+          "wrapper": "func_dout_ram0",
+          "direction": "output",
+          "width": 8
+        },
+        {
+          "top": "ram1_csb",
+          "wrapper": "func_csb_ram1",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "ram1_addr",
+          "wrapper": "func_addr_ram1",
+          "direction": "input",
+          "width": 4
+        },
+        {
+          "top": "ram1_din",
+          "wrapper": "func_din_ram1",
+          "direction": "input",
+          "width": 8
+        },
+        {
+          "top": "ram1_we",
+          "wrapper": "func_we_ram1",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "ram1_dout",
+          "wrapper": "func_dout_ram1",
+          "direction": "output",
+          "width": 8
+        },
+        {
+          "top": "ram2_csb",
+          "wrapper": "func_csb_ram2",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "ram2_addr",
+          "wrapper": "func_addr_ram2",
+          "direction": "input",
+          "width": 4
+        },
+        {
+          "top": "ram2_din",
+          "wrapper": "func_din_ram2",
+          "direction": "input",
+          "width": 8
+        },
+        {
+          "top": "ram2_we",
+          "wrapper": "func_we_ram2",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "ram2_dout",
+          "wrapper": "func_dout_ram2",
+          "direction": "output",
+          "width": 8
+        },
+        {
+          "top": "mbist1_prog_en",
+          "wrapper": "prog_en",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "mbist1_prog_data",
+          "wrapper": "prog_data",
+          "direction": "input",
+          "width": 106
+        },
+        {
+          "top": "mbist1_prog_background",
+          "wrapper": "prog_background",
+          "direction": "input",
+          "width": 8
+        },
+        {
+          "top": "mbist1_prog_pause_cycles",
+          "wrapper": "prog_pause_cycles",
+          "direction": "input",
+          "width": 8
+        },
+        {
+          "top": "mbist1_bist_pausing",
+          "wrapper": "bist_pausing",
+          "direction": "output",
+          "width": 1
+        }
+      ],
+      "area": {
+        "cells": 596,
+        "fixed_cells": 276
+      }
+    },
+    {
+      "name": "mbist2",
+      "wrapper": "chip_mbist_mbist2",
+      "test": "march-2rw",
+      "memories": [
+        "rf0"
+      ],
+      "config": "controllers/mbist2/sram_2rw_dut/config.yml",
+      "sources": [
+        "controllers/mbist2/sram_2rw_dut/sram_2rw_dut_mbist.v",
+        "controllers/mbist2/sram_2rw_dut/march_2rw/march_2rw_algo.sv",
+        "controllers/mbist2/sram_2rw_dut/march_2rw/march_2rw_fsm.sv",
+        "controllers/mbist2/sram_2rw_dut/march_2rw/march_2rw_top.sv"
+      ],
+      "blackbox": "controllers/mbist2/sram_2rw_dut/sram_2rw_dut_bbox.v",
+      "pins": [
+        {
+          "top": "clk",
+          "wrapper": "clk",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "rst_n",
+          "wrapper": "rst_n",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "mbist2_test_mode",
+          "wrapper": "test_mode",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "mbist2_bist_start",
+          "wrapper": "bist_start",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "mbist2_bist_done",
+          "wrapper": "bist_done",
+          "direction": "output",
+          "width": 1
+        },
+        {
+          "top": "mbist2_bist_fail",
+          "wrapper": "bist_fail",
+          "direction": "output",
+          "width": 1
+        },
+        {
+          "top": "rf0_csb",
+          "wrapper": "func_csb",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "rf0_addr",
+          "wrapper": "func_addr",
+          "direction": "input",
+          "width": 4
+        },
+        {
+          "top": "rf0_din",
+          "wrapper": "func_din",
+          "direction": "input",
+          "width": 8
+        },
+        {
+          "top": "rf0_we",
+          "wrapper": "func_we",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "rf0_dout",
+          "wrapper": "func_dout",
+          "direction": "output",
+          "width": 8
+        }
+      ],
+      "area": null
+    }
+  ]
+}

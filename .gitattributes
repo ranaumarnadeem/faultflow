@@ -9,3 +9,7 @@ cells/sky130/sky130_fd_sc_hd.v -text
 # Shell scripts run under bash (WSL or Linux) straight from a Windows checkout:
 # keep them LF there too, or bash stops at the first CR.
 *.sh text eol=lf
+
+# autoMBIST chip fixtures: chip.json records the netlist's SHA-256, so the files
+# must check out byte for byte, never with CRLF.
+tests/fixtures/autombist/chip_mbist/** -text

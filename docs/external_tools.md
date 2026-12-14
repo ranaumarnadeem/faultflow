@@ -119,6 +119,31 @@ netlist is synthesized once — including the parameter-specialized
 `$paramod$<hash>\march_c_top`, used verbatim — and spliced into every instance of it.
 The glue's own non-library cells must be exactly the listed instances.
 
+**A chip from autoMBIST's spec flow (`--chip`).** Newer autoMBIST builds a chip with
+`autombist generate mbist.yml` and `autombist add_jtag jtag.yml` and writes no
+`test_access` block: every controller's `manifest.json` has `"test_access": null`.
+`ff.py autombist-generate --chip out/jtag/chip.json --out build --liberty ... --cell-lib
+...` synthesizes that chip without running autoMBIST. It builds the same plan from what
+autoMBIST recorded: `chip.json` (the netlist and its SHA-256, the access -- `ijtag`, or
+plain `jtag` with a data register per branch -- the network's branches, the TAP's IDCODE,
+IR length and instructions), `build.json` (each controller's wrapper and pins), each
+controller's `manifest.json` (its memories with their stubs, its controller and repair
+logic), and the netlist itself, read with Yosys. Every warptap cell (`tap_core` or
+`tap_core_tdr`, `sib_cell`, `scan_mux_cell`, the WRITE and READ bit cells,
+`tck_reset_sync`) and every controller instance is synthesized once per module from the
+netlist; the controllers' wrappers flatten into the glue, so a memory is a blackbox named
+under its wrapper's instance (`u_mbist1.u_mem_ram0`). A wrapped port is the set of bit
+cells that carry one port name in the `warptap_*` attributes `add_jtag` puts on them
+(behind that port's SIB, or in its branch's register with plain JTAG): its role is the
+cells' type, its width their count, its bits numbered from 0 without a gap, and it must be
+a `build.json` pin. The netlist is refused if its SHA-256 is not the one `chip.json`
+records (it was changed after `add_jtag`), and so is a warptap cell without its
+attributes ("the warptap attributes are missing: use the netlist add_jtag wrote"): a tool
+that rewrote the netlist may have dropped them, and a cell's role is never guessed from
+its instance name. `[autombist] manifest` in the `.ofs` names the `chip.json`. `ff.py
+jtag` doesn't rebuild such a chip's network yet: it refuses a network with branch SIBs
+(pass `--program`) and a plain-JTAG chip. `--chip` takes no `--test-access` or `--algo`.
+
 **Test instruments are tested by their own programs, not by scan ATPG.** The TAP, the
 SIBs and the TDRs are test instruments: an industrial flow tests them through TCK with an
 integrity program, and scan ATPG grades the core and the inserted logic that is ordinary
