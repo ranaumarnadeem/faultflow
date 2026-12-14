@@ -13,7 +13,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Mapping, Sequence
 
 from faultflow.atpg import (
     PatternError,
@@ -295,6 +295,20 @@ def _without_composed_chip(cfg: FaultflowConfig) -> FaultflowConfig:
         compression=dataclasses.replace(cfg.compression, enabled=False),
         compaction=dataclasses.replace(cfg.compaction, enabled=False),
     )
+
+
+def _keep_exported_patterns(path: Path, kept: Sequence[int], raw_count: int) -> None:
+    """Cut a scan run's exported patterns at ``path`` (one per vector of the run,
+    in its order) to the ones pattern compaction kept, ``kept`` their indices. An
+    export with another number of patterns can't be matched: refused, unchanged."""
+    patterns = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(patterns, list) or len(patterns) != raw_count:
+        count = len(patterns) if isinstance(patterns, list) else "no list of"
+        raise RunnerError(
+            f"{path} holds {count} scan patterns for {raw_count} vectors: can't tell "
+            "which ones compaction kept"
+        )
+    path.write_text(json.dumps([patterns[i] for i in kept], indent=2), encoding="utf-8")
 
 
 def _load_json_object(path: Path) -> dict[str, Any]:
@@ -3879,6 +3893,8 @@ class Runner:
             )
         if self.cfg.atpg.compaction != "none":
             scan_cell_map = str(resolve_scan_cell_map(self.cfg))
+            # The indices of the vectors compaction keeps, to cut the export to.
+            kept: list[int] = []
             if self.cfg.fault_model.model == "transition":
                 # Two-frame scan transition compaction MUST re-grade via the
                 # two-capture protocol sim, not the single-frame engine (which
@@ -3903,6 +3919,7 @@ class Runner:
                     # The X engine: its X-mode graphs, possible faults kept.
                     unsupported=self.cfg.simulation.graph_policy,
                     launch_mode=self.cfg.fault_model.launch,
+                    kept_out=kept,
                 )
                 raw_vectors_scan = int(raw_vectors_f)
             else:
@@ -3961,7 +3978,12 @@ class Runner:
                         db_path=str(self.cfg.db_path),
                         campaign_id=campaign_id,
                     ),
+                    kept_out=kept,
                 )
+            if export_patterns is not None and raw_vectors_scan > 0:
+                # The ATPG exported every pattern it accepted; a tester applies
+                # the ones compaction kept.
+                _keep_exported_patterns(export_patterns, kept, raw_vectors_scan)
         else:
             raw_vectors_scan = vectors.count
         total_seconds = time.perf_counter() - total_start

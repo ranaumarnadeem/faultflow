@@ -132,8 +132,8 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         metavar="PATH",
         help=(
-            "Export scan ATPG patterns as JSON to PATH (requires --scan); "
-            "input for `write-patterns`"
+            "Export scan ATPG patterns as JSON to PATH (requires --scan): with "
+            "[atpg] compaction, the ones it kept; input for `write-patterns`"
         ),
     )
 
@@ -173,8 +173,8 @@ def _parser() -> argparse.ArgumentParser:
             type=Path,
             metavar="PATH",
             help=(
-                "Export the scan patterns as JSON to PATH; input for "
-                "`write-patterns`"
+                "Export the scan patterns as JSON to PATH (with [atpg] "
+                "compaction, the ones it kept); input for `write-patterns`"
             ),
         )
 

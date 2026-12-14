@@ -134,7 +134,9 @@ practice it is rarely present — don't rely on it as a routine deliverable.
 The reliable ways to get generated vectors out are the campaign database
 (`faultflow.sqlite`) and `coverage_report.json` below, or
 `sim --scan --export-patterns PATH` — a distinct, JSON-format mechanism (see
-[Running without the shell](running_without_shell.md)). When a `[blackbox]`
+[Running without the shell](running_without_shell.md)). With `[atpg] compaction`
+on (`reverse` by default) the export holds only the patterns compaction kept, in
+their order; with `compaction = none`, every pattern ATPG accepted. When a `[blackbox]`
 output of unknown value reaches a scan flop, each exported pattern carries an
 `unload_mask` parallel to `expected_unload` (per chain, `true` = compare): a
 `false` bit is don't-care, since that flop captured the unknown value (with
