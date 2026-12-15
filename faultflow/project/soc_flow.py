@@ -21,7 +21,7 @@ import dataclasses
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from faultflow.config import FaultflowConfig
 from faultflow.control_trace import Netlist, port_bits
@@ -370,6 +370,21 @@ def _compressed_records(
     return records
 
 
+def _own_pins(
+    records: Sequence[dict[str, Any]], module: dict[str, Any], chain_ends: list[str]
+) -> None:
+    """In the compressed blocks' `records`, in place: where a block's channel comes out
+    on a SoC pin one of the SoC's chains ends on too (`chain_ends`; one net, a
+    compactor of as many channels as chains), the block's own pin instead, if it has
+    one. The SoC's own compactor takes its chains' pins."""
+    nets = dict(port_bits(module, "output"))
+    own = {net: pin for pin, net in reversed(nets.items()) if pin not in chain_ends}
+    for record in records:
+        for key in ("channel_outs", "scan_outs"):
+            if key in record:
+                record[key] = [own.get(nets.get(p, -1), p) for p in record[key]]
+
+
 def _build_dft(
     project: SocProject,
     base: FaultflowConfig,
@@ -679,6 +694,7 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
         exempt=compressed_block_cells({"compressed_blocks": compressed}),
     )
     if compressed:
+        _own_pins(compressed, module, [str(p) for p in manifest["scan_outputs"]])
         manifest["compressed_blocks"] = compressed
     if test_mode is not None:
         manifest["test_mode_port"] = test_mode

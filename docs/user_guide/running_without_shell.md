@@ -320,8 +320,9 @@ SoC's own compression are exclusive for now: both want the SoC's channel pins.
 words the tester drives on the block's channel bits -- the SoC pins the glue brought
 them to, which the SoC manifest's `compressed_blocks` record -- and the unload it
 compares on the block's compactor pins (`access: block:<instance>`; every other SoC pin
-idles at 0). Every pattern is replayed on the SoC chip itself first, alone and each
-load unloading the one before, and the command stops if one output differs. Without
+idles at 0), on the chip a tester connects to: the SoC in its own decompressor and
+compactor, or in its channel network. Every pattern is replayed on that chip first, alone
+and each load unloading the one before, and the command stops if one output differs. Without
 compaction every chain the pattern compares must end at a SoC output pin; a wrapper
 chain that ends at the next block's plain head port doesn't, and the patterns are not
 retargeted: compact the block, or bring the chain to a pin.
