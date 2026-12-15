@@ -197,14 +197,20 @@ def mode_holds(manifest: Mapping[str, Any], mode: str) -> dict[str, int]:
 
 
 def mode_setup(
-    manifest: Mapping[str, Any], mode: str, *, bypass: bool = False
+    manifest: Mapping[str, Any],
+    mode: str,
+    *,
+    bypass: bool = False,
+    block: str | None = None,
 ) -> tuple[SetupCycle, ...]:
     """The test setup program a scan test in ``mode`` starts with for the
     wrapper: a WSP's, loading the mode's instruction (faultflow.wrap.wsp_setup),
     or a SoC's TAP's, loading the mode's values into the TDRs behind its mode pins
     (``access``, faultflow.project.tap_access); none for mode pins, or without a
     wrapper. `bypass`: the test goes through the SoC's compression bypass, which the
-    TAP's program opens too when the bypass is one of its TDRs."""
+    TAP's program opens too when the bypass is one of its TDRs. `block`: the test is
+    that block's INTEST, through the SoC's channel network, whose select the program
+    sets to the block's number when the select is one of its TDRs."""
     wrapper = manifest.get("wrapper")
     if not isinstance(wrapper, dict):
         return ()
@@ -212,6 +218,9 @@ def mode_setup(
     if isinstance(access, dict):
         if mode not in MODES:
             raise WrapError(f"no wrapper mode {mode!r}")
+        own = access.get("block_setups", {}).get(block) if mode == "intest" else None
+        if own is not None:
+            return setup_from_list(own, f"the TAP's {mode} program for {block}")
         setups = access.get("bypass_setups") if bypass else None
         return setup_from_list(
             (setups or access["setups"])[mode], f"the TAP's {mode} program"
@@ -224,6 +233,15 @@ def mode_setup(
     if serial is not None:
         return instruction_program(wrapper, str(serial["instruction"]))
     return mode_program(wrapper, mode)
+
+
+def inner_outputs(manifest: Mapping[str, Any]) -> frozenset[str]:
+    """The outputs of a SoC that are no pins of the chip: the registers of its TAP
+    that a generated wrapper reads (``access``'s ``exports``: the bypass of the SoC's
+    own scan compression, the select of its channel network)."""
+    wrapper = manifest.get("wrapper")
+    access = wrapper.get("access") if isinstance(wrapper, dict) else None
+    return frozenset((access or {}).get("exports", ()))
 
 
 def serial_nets(wrapper: Mapping[str, Any]) -> dict[int, int]:

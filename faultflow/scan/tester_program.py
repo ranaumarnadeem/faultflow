@@ -131,6 +131,14 @@ def _enabled(entry: Any) -> dict[str, Any] | None:
     return entry if isinstance(entry, dict) and entry.get("enabled") else None
 
 
+def _dft_chip(dft: Mapping[str, Any]) -> tuple[str, dict[str, Any], str]:
+    """The top, the module and the SoC's instance prefix of a SoC wrapped in its
+    generated channel network (the SoC manifest's ``dft``)."""
+    top = str(dft["top"])
+    data = json.loads(Path(str(dft["json"])).read_text("utf-8"))
+    return top, data["modules"][top], f"{CORE_INSTANCE}__"
+
+
 def _block_chip(
     manifest: Mapping[str, Any],
     record: Mapping[str, Any],
@@ -158,10 +166,8 @@ def _block_chip(
     dft = manifest.get("dft")
     if record.get("chip") == "dft" and isinstance(dft, dict):
         # The SoC wrapped in its generated channel network: what a tester connects to.
-        top, prefix = str(dft["top"]), f"{CORE_INSTANCE}__"
-        netlist = dft.get("sky130_verilog")
-        json_path = Path(str(dft["json"]))
-        module = json.loads(json_path.read_text("utf-8"))["modules"][top]
+        top, module, prefix = _dft_chip(dft)
+        netlist, json_path = dft.get("sky130_verilog"), Path(str(dft["json"]))
     return Chip(
         top=top,
         module=module,
@@ -213,7 +219,13 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
             "decompressor: run scan-compact again"
         )
     composed = compaction or compression
-    if composed is None:
+    dft = manifest.get("dft")
+    if composed is None and isinstance(dft, dict):
+        # The SoC in its generated channel network: what a tester connects to, for
+        # EXTEST too.
+        top, module, prefix = _dft_chip(dft)
+        verilog, json_path = dft.get("sky130_verilog"), Path(str(dft["json"]))
+    elif composed is None:
         top, module, prefix = str(manifest["top"]), core, ""
         verilog = manifest.get("sky130_verilog")
         json_path = Path(str(manifest["generic_json"]))

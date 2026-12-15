@@ -381,8 +381,9 @@ def retarget_compressed_pattern(
                     f"{int(value)}, at {int(not value)}"
                 )
     _drop_statics((values, shift_values), statics or {}, where)
-    # The chip's network selects the block: its select bus holds the block's value
-    # through the whole pattern (the shift values start from the capture's).
+    # The chip's network selects the block: its select pins hold the block's value
+    # through the whole pattern (the shift values start from the capture's). It has
+    # none with the select behind the TAP, whose program sets it.
     select = record.get("select")
     if isinstance(select, dict):
         for k, pin in enumerate(select["pins"]):
@@ -435,7 +436,7 @@ def retarget_patterns(
     tap_setup: tuple[SetupCycle, ...] = ()
     if tap:
         try:
-            tap_setup = mode_setup(soc_manifest, "intest")
+            tap_setup = mode_setup(soc_manifest, "intest", block=instance)
         except WrapError as exc:
             raise RetargetError(str(exc)) from exc
     record = next(

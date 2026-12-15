@@ -83,7 +83,7 @@
       }
     },
     "access": {
-      "description": "The SoC inputs a TAP drives instead (soc.test_access): each control's nets and value per mode, the setup program that loads them in each mode (bypass_setups: the one that also opens the SoC's compression bypass, when that is a control), and the TAP's ICL and BSDL.",
+      "description": "The SoC inputs a TAP drives instead (soc.test_access): each control's nets and value per mode, the setup program that loads them in each mode (bypass_setups: the one that also opens the SoC's compression bypass, when that is a control; block_setups: per block, the INTEST one that selects it on the SoC's channel network, when its select is), the controls a generated wrapper reads, which the SoC shows as outputs and the chip doesn't (exports), and the TAP's ICL and BSDL.",
       "type": "object",
       "required": ["reset", "controls", "setups", "icl", "bsdl"],
       "additionalProperties": false,
@@ -112,6 +112,21 @@
         },
         "setups": {"$ref": "#/$defs/setups"},
         "bypass_setups": {"$ref": "#/$defs/setups"},
+        "block_setups": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "object"}
+          }
+        },
+        "exports": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
         "icl": {"type": "string"},
         "bsdl": {"type": "string"}
       }

@@ -35,12 +35,14 @@ from faultflow.project.chip import chip_manifest
 from faultflow.project.channel_network import (
     CI_PORT,
     CO_PORT,
+    SEL_PORT,
     BlockChannels,
     ChannelNetwork,
     bit_names,
     build_dft_chip,
     check_network,
     punch_ports,
+    select_width,
 )
 from faultflow.project.composed_block import (
     NormalisedBlock,
@@ -128,11 +130,20 @@ def _clear_of_the_tap(cfg: FaultflowConfig) -> FaultflowConfig:
     return dataclasses.replace(cfg, **sections) if sections else cfg
 
 
-def _own_bypass(cfg: FaultflowConfig) -> str | None:
-    """The bypass port of the SoC's own scan compression, or None without one."""
-    compression = cfg.compression
-    bypass = compression.enabled and compression.bypass
-    return compression.bypass_port if bypass else None
+def _exported_controls(
+    project: SocProject, cfg: FaultflowConfig, compressed: int
+) -> dict[str, int]:
+    """The controls of soc.test_access that a wrapper FaultFlow generates around the
+    SoC reads, no inputs of its glue, and their bits: the bypass of the SoC's own scan
+    compression, and the select of the channel network of its `compressed` blocks."""
+    access = project.soc.test_access
+    found: dict[str, int] = {}
+    if cfg.compression.enabled and cfg.compression.bypass:
+        found[cfg.compression.bypass_port] = 1
+    if project.soc.dft is not None:
+        found[SEL_PORT] = select_width(compressed)
+    controls = access.controls if access is not None else ()
+    return {control: found[control] for control in controls if control in found}
 
 
 def soc_scope(project: SocProject, base: FaultflowConfig, out: Path) -> FaultflowConfig:
@@ -418,7 +429,13 @@ def _build_dft(
                 ports["out"][1] if "out" in ports else 0,
             )
         )
-    network = ChannelNetwork(spec.channels_in, spec.channels_out, tuple(channels))
+    access = manifest["wrapper"].get("access") or {}
+    behind_tap = SEL_PORT in access.get("exports", ())
+    if behind_tap:
+        channel_nets[SEL_PORT] = [int(b) for b in access["controls"][SEL_PORT]["nets"]]
+    network = ChannelNetwork(
+        spec.channels_in, spec.channels_out, tuple(channels), behind_tap
+    )
     soc_with_ports = work / f"{project.soc.top}_ports.json"
     punch_ports(soc_json, project.soc.top, punched)
     soc_with_ports.write_text(json.dumps(soc_json, indent=2), encoding="utf-8")
@@ -462,6 +479,7 @@ def _build_dft(
         value = network.select_value(block.instance)
         record["select"] = {
             "pins": network.select_pins(),
+            **({"control": SEL_PORT} if behind_tap else {}),
             "value": value,
         }
         record["chip"] = "dft"
@@ -472,6 +490,7 @@ def _build_dft(
         "channels_in": spec.channels_in,
         "channels_out": spec.channels_out,
         "select_pins": network.select_pins(),
+        **({"select_control": SEL_PORT} if behind_tap else {}),
         "blocks": [b.instance for b in channels],
     }
 
@@ -490,15 +509,16 @@ def _add_test_access(
     access = project.soc.test_access
     assert access is not None
     wrapper = manifest["wrapper"]
-    bypass = _own_bypass(cfg)
+    compressed = [str(r["instance"]) for r in manifest.get("compressed_blocks", [])]
+    exports = _exported_controls(project, cfg, len(compressed))
     values = tap_access.control_values(
-        access, wrapper["holds"], _static_holds(project, base), bypass
+        access, wrapper["holds"], _static_holds(project, base), exports
     )
     work = cfg.workspace_dir / "test_access"
     tap, jtag = tap_access.build_tap(
-        access, project.soc.top, SynthLibrary.from_config(base), work
+        access, project.soc.top, SynthLibrary.from_config(base), work, exports
     )
-    nets = tap_access.splice_tap(module, tap, access, bypass)
+    nets = tap_access.splice_tap(module, tap, access, exports)
     netlist = Netlist(module, _load(resolve_scan_cell_map(cfg)))
     for name, cell in module["cells"].items():
         if name.startswith(f"{tap_access.PREFIX}__"):
@@ -523,7 +543,15 @@ def _add_test_access(
         for mode, held in wrapper["holds"].items()
     }
     wrapper["access"] = tap_access.access_record(
-        access, jtag, values, nets, project.soc.top, work, bypass
+        access,
+        jtag,
+        values,
+        nets,
+        project.soc.top,
+        work,
+        exports,
+        # As the network numbers them (_build_dft).
+        {instance: number for number, instance in enumerate(compressed)},
     )
 
 
@@ -541,12 +569,6 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
     cfg = soc_scope(project, base, out)
     cfg.ensure_workspace()
     access = project.soc.test_access
-    if access is not None:
-        if project.soc.dft is not None:
-            raise ProjectError(
-                "soc.test_access with soc.dft isn't supported yet: the network's "
-                "select stays on pins"
-            )
     blocks: dict[str, tuple[str, dict[str, Any]]] = {}
     paths: dict[str, Path] = {}
     modules: dict[str, str] = {}
@@ -603,7 +625,8 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
                 "soc.test_access with wrappers an IEEE 1500 WSP controls isn't "
                 "supported yet: their modes are set through WSI"
             )
-        tap_access.check_soc(access, module, _own_bypass(cfg))
+        exports = _exported_controls(project, cfg, len(normalised))
+        tap_access.check_soc(access, module, exports)
     # Every pin's direction on the cell, as the cell map gives the glue's: what
     # drives what, wherever the composed netlist is read.
     trace = Netlist(module, cell_map)

@@ -35,6 +35,7 @@ behind it.
 | A boundary-scan register on a chip's pins | `insert-tap --boundary-scan --boundary-clock CLK` |
 | Memory BIST behind the same TAP | An [insertion file](mbist.md) and `mbist-insert` |
 | Static test inputs of an SoC | `project-test-access --control PORT` |
+| Which block the shared channel pins show | `project-test-access --control dft_sel`, with `project-channels` |
 | The bypass of the SoC's own compression | `project-test-access --control comp_bypass`, with `[compression] bypass = true` in the project's config |
 
 ```bash

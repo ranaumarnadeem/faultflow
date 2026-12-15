@@ -267,8 +267,13 @@ the patterns of a `--bypass` run start with.
 
 The TAP's faults are JTAG's (`excluded_jtag`), never graded by scan; where a control
 enters a boundary cell, the fault is the cell's and scan grades it, as with a pin.
-Not yet with a TAP: blocks a WSP controls, `soc.dft`, a block's test-mode input behind
-the TAP, and grading the TAP itself with `ff.py jtag` at SoC level.
+With `soc.dft` (below), `dft_sel` may be one of the `controls` in the same way: the network
+then reads a TDR as wide as the select, and the chip has no select pins. The modes'
+programs leave it at 0, and each compressed block gets an INTEST program of its own with
+its number, which its retargeted patterns start with.
+
+Not yet with a TAP: blocks a WSP controls, a block's test-mode input behind the TAP, and
+grading the TAP itself with `ff.py jtag` at SoC level.
 
 A block with scan compression or compaction is spliced as `scan-compress` and
 `scan-compact` left it: the glue instantiates it by the ports of its composed chip --
@@ -291,10 +296,12 @@ unconnected and FaultFlow generates the network to the SoC's pins from the budge
 SoC wrapped in it -- `dft_ci[N]` fans out to every block's channel inputs (a block of
 fewer channels reads the low bits), `dft_co[M]` carries the compacted channels of the
 block the select bus `dft_sel` names (its low bits, the rest 0), and `dft_sel`'s width is
-the blocks' count in bits. A block wider than the budget is refused. The generated cells
+the blocks' count in bits (pins, or a register [behind a TAP](#project)). A block wider
+than the budget is refused. The generated cells
 are checked against the budget for every value of `dft_sel` before anything runs. The
 graded SoC (the EXTEST scope, the fault identities) is the one without the network;
-the network is part of the shell.
+the network is part of the shell. Every pattern file is the wrapped chip's, EXTEST's too:
+its STIL drives `dft_ci` and the select pins at 0.
 
 The base config's `[compression]` and `[compaction]` are the SoC's own: the project runs
 `scan-compress` (and `scan-compact`) on the SoC's scope after its scan-check, and its

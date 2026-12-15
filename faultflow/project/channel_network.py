@@ -16,6 +16,10 @@ synthesized cells: for every value of ``dft_sel`` -- and every value of the inpu
 network reads, or a seeded sample of them when there are many -- each ``dft_co`` bit
 must be what the blocks' outputs give it, and each channel input of a block must be the
 ``dft_ci`` bit it should be.
+
+With ``dft_sel`` among ``soc.test_access``'s controls the select is no pin: a register
+of the SoC's TAP, which the SoC shows as an output of that name and the network reads
+inside the chip (``select_behind_tap``).
 """
 
 from __future__ import annotations
@@ -41,6 +45,11 @@ _EXHAUSTIVE_BITS = 14
 _SAMPLES = 300
 
 
+def select_width(blocks: int) -> int:
+    """The select bus's bits for that many blocks."""
+    return max(1, (blocks - 1).bit_length())
+
+
 def bit_names(port: str, width: int) -> list[str]:
     """A bus's bits by the name a pattern gives each: the port, or ``port[i]``."""
     return [port] if width == 1 else [f"{port}[{k}]" for k in range(width)]
@@ -62,11 +71,13 @@ class BlockChannels:
 @dataclass(frozen=True)
 class ChannelNetwork:
     """The budget and the blocks it serves, in select order: block ``k`` is selected
-    by ``dft_sel`` = k."""
+    by ``dft_sel`` = k -- pins of the chip, or (``select_behind_tap``) the SoC's output
+    of that name, a register of its TAP."""
 
     channels_in: int
     channels_out: int
     blocks: tuple[BlockChannels, ...]
+    select_behind_tap: bool = False
 
     def __post_init__(self) -> None:
         for block in self.blocks:
@@ -83,7 +94,7 @@ class ChannelNetwork:
 
     @property
     def select_width(self) -> int:
-        return max(1, (len(self.blocks) - 1).bit_length())
+        return select_width(len(self.blocks))
 
     def select_value(self, instance: str) -> int:
         for index, block in enumerate(self.blocks):
@@ -92,6 +103,9 @@ class ChannelNetwork:
         raise ProjectError(f"the network has no block {instance}")
 
     def select_pins(self) -> list[str]:
+        """The chip's select pins; none with the select behind the TAP."""
+        if self.select_behind_tap:
+            return []
         return bit_names(SEL_PORT, self.select_width)
 
 
@@ -117,7 +131,10 @@ def network_wrapper_verilog(
     missing = sorted(punched - set(ports))
     if missing:
         raise ProjectError(f"the SoC has no channel port {missing}")
-    passthrough = [name for name in ports if name not in punched]
+    inner = {SEL_PORT} if network.select_behind_tap else set()
+    if inner - set(ports):
+        raise ProjectError(f"the SoC shows no {SEL_PORT}, its TAP's register")
+    passthrough = [name for name in ports if name not in punched | inner]
     for name in (CI_PORT, CO_PORT, SEL_PORT):
         if name in passthrough:
             raise ProjectError(f"the SoC has a port named {name}: the network's")
@@ -128,17 +145,16 @@ def network_wrapper_verilog(
     decls += [
         _decl(CI_PORT, "input", network.channels_in),
         _decl(CO_PORT, "output", network.channels_out),
-        _decl(SEL_PORT, "input", network.select_width),
+        _decl(SEL_PORT, "wire" if inner else "input", network.select_width),
     ]
+    pins = [CI_PORT, CO_PORT, *([] if inner else [SEL_PORT])]
     lines = [
-        f"module {wrapper_top}("
-        + ", ".join([*passthrough, CI_PORT, CO_PORT, SEL_PORT])
-        + ");",
+        f"module {wrapper_top}(" + ", ".join([*passthrough, *pins]) + ");",
         *decls,
         f"  reg [{network.channels_out - 1}:0] co_r;",
         f"  assign {CO_PORT} = co_r;",
     ]
-    conns = [f"    .{name}({name})" for name in passthrough]
+    conns = [f"    .{name}({name})" for name in [*passthrough, *sorted(inner)]]
     cases: list[str] = []
     for k, block in enumerate(network.blocks):
         lines.append(f"  wire [{block.ci_width - 1}:0] ci_{k};")
@@ -285,19 +301,29 @@ def check_network(
     """What is wrong with the synthesized network in `module` (``<soc>_dft``), as
     errors; none when it is what :func:`network_wrapper_verilog` says. `remap` and
     `channel_nets`: the SoC's net remap into the wrapper's, and each punched port's
-    nets in the SoC (:func:`punch_ports`)."""
+    nets in the SoC (:func:`punch_ports`) -- and, with the select behind the TAP, its
+    register's (``dft_sel``), which the network must read."""
     from faultflow.runner.runner import _load_core
 
     core = _load_core()
     if core is None:
         return ["the network check needs the C++ core (eval_gate)"]
     ports = module["ports"]
-    for name in (CI_PORT, CO_PORT, SEL_PORT):
+    behind = network.select_behind_tap
+    for name in (CI_PORT, CO_PORT, *([] if behind else [SEL_PORT])):
         if name not in ports:
             return [f"the chip has no port {name}"]
+    if behind and SEL_PORT in ports:
+        return [f"the chip shows {SEL_PORT}, which its TAP sets, as a port"]
     ci = [int(b) for b in ports[CI_PORT]["bits"]]
     co = [int(b) for b in ports[CO_PORT]["bits"]]
-    sel = [int(b) for b in ports[SEL_PORT]["bits"]]
+    if behind:
+        register = [remap.get(n) for n in channel_nets[SEL_PORT]]
+        sel = [bit for bit in register if isinstance(bit, int)]
+        if len(sel) != network.select_width:
+            return [f"the TAP's {SEL_PORT} isn't {network.select_width} bit(s) wide"]
+    else:
+        sel = [int(b) for b in ports[SEL_PORT]["bits"]]
     errors: list[str] = []
     for block in network.blocks:
         seen = [remap.get(n) for n in channel_nets[block.ci_port]]

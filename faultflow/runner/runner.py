@@ -137,6 +137,7 @@ from faultflow.wrap.graybox import (
 from faultflow.wrap.sides import EXTEST, FAULT_TYPES, owner, sides_of
 from faultflow.wrap.errors import WrapError
 from faultflow.wrap.record import (
+    inner_outputs,
     mode_holds,
     mode_setup,
     serial_nets,
@@ -3897,10 +3898,11 @@ class Runner:
             for port in _port_names(netlist, self.cfg.top, "output", expand_buses=True)
             if not port.startswith("__ppo_")
         ]
-        # A bypass behind the TAP is an output of the core, not of the chip.
-        inner = select_behind_tap(manifest)
+        # What a generated wrapper reads behind the TAP (the compression bypass, the
+        # select of a SoC's channel network) is an output of the core, not of the chip.
+        inner = {select_behind_tap(manifest), *inner_outputs(manifest)}
         functional_output_order = [
-            port for port in functional_output_order if port != inner
+            port for port in functional_output_order if port.split("[")[0] not in inner
         ]
         if is_serial(run_manifest):
             # WS_EXTEST reads the boundary register at WSO, its scan output: not
