@@ -1,7 +1,8 @@
-"""Tests for `faultflow.integrations.autombist.invoke_autombist_generate`, the
-per-memory `autombist generate --config ... --emit-manifest` that mbist-insert
-runs. (`ff.py autombist-generate` runs autoMBIST's spec flow instead: see
-test_autombist_spec_generate.py.)
+"""Tests for `faultflow.integrations.autombist.invoke_autombist_convert`: the
+`autombist convert <config> --out <spec> --force [--algo A]` that mbist-insert
+runs to turn a one-controller collar config into an autoMBIST spec (mbist.yml),
+which `autombist generate` then builds. (`ff.py autombist-generate` runs the spec
+flow on a spec of the user's: see test_autombist_spec_generate.py.)
 
 Pure unit tests via `monkeypatch.setattr(subprocess, "run", ...)` -- no real
 autoMBIST invocation, no external tools.
@@ -15,112 +16,80 @@ from types import SimpleNamespace
 
 import pytest
 
+import faultflow.integrations.autombist as autombist
 from faultflow.integrations.autombist import (
     AutombistRunError,
-    invoke_autombist_generate,
+    invoke_autombist_convert,
 )
 
 
-def _fake_run(returncode: int = 0, stderr: str = ""):
+def _fake_run(returncode: int = 0, stderr: str = "", writes: Path | None = None):
     calls: list[list[str]] = []
 
     def run(argv, **kwargs):
         calls.append(list(argv))
+        if writes is not None:
+            writes.write_text("name: mbist_top\n", encoding="utf-8")
         return SimpleNamespace(returncode=returncode, stdout="", stderr=stderr)
 
     return run, calls
 
 
-def test_invokes_expected_argv_with_default_cmd(
+def test_convert_runs_autombist_convert_on_the_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    stem = tmp_path / "out" / "mydesign"
-    stem.mkdir(parents=True)
-    (stem / "manifest.json").write_text("{}", encoding="utf-8")
-
-    run, calls = _fake_run()
+    spec = tmp_path / "mbist.yml"
+    run, argv = _fake_run(writes=spec)
     monkeypatch.setattr(subprocess, "run", run)
 
-    result = invoke_autombist_generate(tmp_path / "cfg.yml", tmp_path / "out")
+    written = invoke_autombist_convert(tmp_path / "sram.yml", spec)
 
-    assert result == stem / "manifest.json"
-    assert calls == [
-        [
-            "autombist",
-            "generate",
-            "--config",
-            str(tmp_path / "cfg.yml"),
-            "--out",
-            str(tmp_path / "out"),
-            "--emit-manifest",
-        ]
+    assert written == spec
+    # --force: a rerun into the same directory converts again.
+    assert argv == [
+        ["autombist", "convert", str(tmp_path / "sram.yml"), "--out", str(spec)]
+        + ["--force"]
     ]
 
 
-def test_invokes_expected_argv_with_custom_cmd_prefix(
+def test_convert_passes_the_algorithm_and_the_command_prefix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    stem = tmp_path / "out" / "mydesign"
-    stem.mkdir(parents=True)
-    (stem / "manifest.json").write_text("{}", encoding="utf-8")
-
-    run, calls = _fake_run()
+    spec = tmp_path / "mbist.yml"
+    run, argv = _fake_run(writes=spec)
     monkeypatch.setattr(subprocess, "run", run)
 
-    invoke_autombist_generate(
-        tmp_path / "cfg.yml",
-        tmp_path / "out",
+    invoke_autombist_convert(
+        tmp_path / "sram.yml",
+        spec,
         cmd=("python3", "-m", "autombist.cli"),
+        algo="march-x",
     )
 
-    assert calls[0][:3] == ["python3", "-m", "autombist.cli"]
+    assert argv[0][:4] == ["python3", "-m", "autombist.cli", "convert"]
+    assert argv[0][-2:] == ["--algo", "march-x"]
 
 
-def test_algo_is_passed_as_generate_algo(
+def test_a_failed_convert_is_refused_with_its_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    stem = tmp_path / "out" / "mydesign"
-    stem.mkdir(parents=True)
-    (stem / "manifest.json").write_text("{}", encoding="utf-8")
-    run, calls = _fake_run()
+    run, _ = _fake_run(returncode=1, stderr="Error: ports is missing csb")
     monkeypatch.setattr(subprocess, "run", run)
 
-    invoke_autombist_generate(tmp_path / "cfg.yml", tmp_path / "out", algo="march-raw")
+    with pytest.raises(AutombistRunError, match="convert failed.*ports is missing"):
+        invoke_autombist_convert(tmp_path / "sram.yml", tmp_path / "mbist.yml")
 
-    assert calls[0][-3:] == ["--emit-manifest", "--algo", "march-raw"]
 
-
-def test_nonzero_exit_raises_with_stderr(
+def test_a_convert_that_writes_no_spec_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    run, _ = _fake_run(returncode=1, stderr="bad config: missing memory_name")
-    monkeypatch.setattr(subprocess, "run", run)
-
-    with pytest.raises(AutombistRunError, match="missing memory_name"):
-        invoke_autombist_generate(tmp_path / "cfg.yml", tmp_path / "out")
-
-
-def test_zero_manifest_matches_raises(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "out").mkdir()
     run, _ = _fake_run()
     monkeypatch.setattr(subprocess, "run", run)
 
-    with pytest.raises(AutombistRunError, match="no \\*/manifest.json"):
-        invoke_autombist_generate(tmp_path / "cfg.yml", tmp_path / "out")
+    with pytest.raises(AutombistRunError, match="wrote no spec"):
+        invoke_autombist_convert(tmp_path / "sram.yml", tmp_path / "mbist.yml")
 
 
-def test_multiple_manifest_matches_raises(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    for name in ("a", "b"):
-        d = tmp_path / "out" / name
-        d.mkdir(parents=True)
-        (d / "manifest.json").write_text("{}", encoding="utf-8")
-
-    run, _ = _fake_run()
-    monkeypatch.setattr(subprocess, "run", run)
-
-    with pytest.raises(AutombistRunError, match="multiple manifest.json"):
-        invoke_autombist_generate(tmp_path / "cfg.yml", tmp_path / "out")
+def test_the_old_per_memory_generate_is_gone() -> None:
+    # autoMBIST's command line has no `generate --config ... --emit-manifest`.
+    assert not hasattr(autombist, "invoke_autombist_generate")

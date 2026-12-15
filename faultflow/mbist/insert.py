@@ -4,7 +4,9 @@ every memory the insertion file configures, keeping the design's hierarchy.
 1. Read the insertion file and each memory's autoMBIST config.
 2. Elaborate the design (Yosys, nothing optimized); keep what `check` reports.
 3. Find every memory instance and verify its pins against the design.
-4. Run `autombist generate --algo` once per (config, algorithm).
+4. Generate each (config, algorithm)'s collar with autoMBIST: `autombist
+   convert` the config to a spec, then `autombist generate` it
+   (autombist_config.generate_collar).
 5. Build a shell per collar; the pins outside the collar's roles are driven in
    a copy of the collar per distinct set of ties.
 6. Merge the shells' modules into the design (no name may collide), give every
@@ -36,10 +38,13 @@ from faultflow.integrations.autombist import (
     CheckProblem,
     _quote,
     _run_yosys,
-    invoke_autombist_generate,
     load_autombist_manifest,
 )
-from faultflow.mbist.autombist_config import CollarConfig, load_collar_config
+from faultflow.mbist.autombist_config import (
+    CollarConfig,
+    generate_collar,
+    load_collar_config,
+)
 from faultflow.mbist.jtag import (
     TAP_PORTS,
     WARPTAP_MODULES,
@@ -406,8 +411,8 @@ def _build_shells(
     shells: dict[str, _Shell] = {}
     for k, group in enumerate(groups):
         gen = work / f"gen{k}"
-        manifest_path = invoke_autombist_generate(
-            group.config.path, gen, cmd=spec.autombist_cmd, algo=group.algo
+        manifest_path = generate_collar(
+            group.config, gen, spec.autombist_cmd, algo=group.algo
         )
         collar_module, sources, categories, memory_instance = _collar_sources(
             manifest_path

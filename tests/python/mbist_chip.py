@@ -1,25 +1,91 @@
 """The MBIST-insertion fixture chip (tests/fixtures/mbist_chip), copied for a
-test with a stand-in for autoMBIST that copies the collar fixture autoMBIST
-generated for the algorithm asked for: tests/fixtures/autombist/
-input_demo_8x16_scn4m_march_x for march-x (from mbist/sram_demo_x.yml),
-input_demo_8x16_scn4m otherwise (march-c, from mbist/sram_demo.yml)."""
+test with a stand-in for autoMBIST's spec flow (collar_autombist): `convert`
+writes a one-controller spec from a collar config, and `generate` copies the
+collar autoMBIST generated for the spec's test, from tests/fixtures/autombist/
+collar_spec: march_x (from mbist/sram_demo_x.yml) or march_c (from
+mbist/sram_demo.yml)."""
 
 from __future__ import annotations
 
+import json
 import re
+import shlex
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[2]
 CHIP = ROOT / "tests/fixtures/mbist_chip"
-COLLAR = ROOT / "tests/fixtures/autombist/input_demo_8x16_scn4m"
-COLLAR_MARCH_X = ROOT / "tests/fixtures/autombist/input_demo_8x16_scn4m_march_x"
+COLLARS = ROOT / "tests/fixtures/autombist/collar_spec"
 MODEL = CHIP / "sim/input_demo_8x16_scn4m_model.v"
 LIBERTY = ROOT / "cells/sky130/sky130_fd_sc_hd__tt_025C_1v80.lib"
 SKY130_MODELS = ROOT / "cells/sky130/sky130_fd_sc_hd.v"
+
+_COLLAR_STUB = """\
+import json, shutil, sys
+from pathlib import Path
+
+import yaml
+
+collars = Path({collars!r})
+args = sys.argv[1:]
+with open({log!r}, "a", encoding="utf-8") as log:
+    log.write(" ".join(args) + "\\n")
+command, target, opts, flags = args[0], Path(args[1]), {{}}, set()
+rest = args[2:]
+while rest:
+    if rest[0] == "--force":
+        flags.add(rest.pop(0))
+    else:
+        opts[rest[0]] = rest[1]
+        del rest[:2]
+if command == "convert":
+    # As autoMBIST's convert: one memory, one controller named mbist.
+    config = yaml.safe_load(target.read_text(encoding="utf-8"))
+    out = Path(opts["--out"])
+    if out.exists() and "--force" not in flags:
+        sys.exit(f"{{out}} exists; pass --force")
+    memory = config["memory_name"]
+    test = opts.get("--algo") or config.get("algo") or "march-c"
+    spec = {{
+        "name": opts.get("--name", "mbist_top"),
+        "memories": {{memory: {{"module": memory, "ports": config["ports"]}}}},
+        "controllers": {{"mbist": {{"memories": [memory], "test": test}}}},
+    }}
+    out.write_text(yaml.safe_dump(spec, sort_keys=False), encoding="utf-8")
+elif command == "generate":
+    spec = yaml.safe_load(target.read_text(encoding="utf-8"))
+    ((name, controller),) = spec["controllers"].items()
+    collar = collars / controller["test"].replace("-", "_")
+    if not collar.is_dir():
+        sys.exit("no collar fixture for test " + controller["test"])
+    built = json.loads((collar / "build.json").read_text(encoding="utf-8"))
+    want = (built["name"], built["controllers"][0]["name"])
+    got = (spec["name"], name)
+    if got != want:
+        sys.exit(f"the {{collar.name}} fixture is spec {{want}}, not {{got}}")
+    shutil.copytree(collar, Path(opts["--out"]), dirs_exist_ok=True)
+else:
+    sys.exit("autombist: no such command: " + " ".join(args))
+"""
+
+
+def collar_autombist(tmp: Path) -> tuple[str, Path]:
+    """A stand-in for autoMBIST's spec flow as mbist-insert runs it, in `tmp`: (its
+    command, the log each call is appended to). `convert <config> [--algo A] --out
+    S [--name N] [--force]` writes the one-controller spec autoMBIST's convert
+    would; `generate S --out OUT` copies the collar_spec fixture of the spec's test
+    into OUT, and fails unless the spec's name and controller are the fixture's
+    (its wrapper the config's wrapper_module_name). Anything else fails."""
+    stub = tmp / "fake_autombist.py"
+    log = tmp / "autombist_calls.txt"
+    stub.write_text(
+        _COLLAR_STUB.format(collars=str(COLLARS), log=str(log)), encoding="utf-8"
+    )
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(stub))}", log
 
 
 def chip_copy(
@@ -29,23 +95,13 @@ def chip_copy(
     insertion: str = "mbist.yml",
 ) -> Path:
     """The fixture chip in `tmp`, its insertion file (`insertion`) running the
-    stand-in for autoMBIST; `spec_edit` and `rtl_edit` change the copy. Returns
-    the insertion file."""
+    stand-in for autoMBIST (collar_autombist); `spec_edit` and `rtl_edit` change
+    the copy. Returns the insertion file."""
     for rel in ("rtl", "macros", "mbist", "sim"):
         shutil.copytree(CHIP / rel, tmp / rel)
-    fake = tmp / "fake_autombist.py"
-    fake.write_text(
-        "import shutil, sys\n"
-        "from pathlib import Path\n"
-        "args = sys.argv[1:]\n"
-        "out = Path(args[args.index('--out') + 1])\n"
-        "algo = args[args.index('--algo') + 1] if '--algo' in args else 'march-c'\n"
-        f"collar = {str(COLLAR_MARCH_X)!r} if algo == 'march-x' else {str(COLLAR)!r}\n"
-        "shutil.copytree(collar, out / 'input_demo_8x16_scn4m')\n",
-        encoding="utf-8",
-    )
+    cmd, _ = collar_autombist(tmp)
     text = (CHIP / insertion).read_text(encoding="utf-8")
-    text = f"autombist_cmd: python3 {fake}\n{text}"
+    text = f"autombist_cmd: {json.dumps(cmd)}\n{text}"
     spec = tmp / insertion
     spec.write_text(spec_edit(text), encoding="utf-8")
     if rtl_edit is not None:

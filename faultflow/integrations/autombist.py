@@ -1,12 +1,14 @@
 """FaultFlow synthesis generation from autoMBIST instance manifests.
 
 autoMBIST (a separate tool, package ``autombist``) generates MBIST wrapper RTL
-for SRAM macros and, with ``--emit-manifest``, an ``autombist_instance_manifest``
+for SRAM macros and, beside each controller, an ``autombist_instance_manifest``
 JSON describing which RTL instances are memory (always blackboxed, never
 synthesized) versus test-instrument logic (``hierarchy_hint == "separate"``:
 synthesizable standalone, needs ATPG grading). FaultFlow talks to autoMBIST only
-as a subprocess (``invoke_autombist_generate``) and by reading the files it
-writes -- never imports or modifies it.
+as a subprocess (its ``convert``, ``generate`` and ``add_jtag`` commands:
+``invoke_autombist_convert``, ``invoke_autombist_spec_generate``,
+``invoke_autombist_add_jtag``) and by reading the files it writes -- never
+imports or modifies it.
 
 The pipeline mirrors ``faultflow.project.assemble``'s own two-phase design
 (freeze each block standalone, then splice into a glue netlist) but is NOT
@@ -711,65 +713,39 @@ def plan_blocks(manifest: AutombistManifest) -> tuple[Block, ...]:
     return tuple(by_module[m] for m in order)
 
 
-def invoke_autombist_generate(
-    config: Path,
-    out: Path,
-    cmd: Sequence[str] = ("autombist",),
-    *,
-    algo: str | None = None,
-) -> Path:
-    """Run `<cmd> generate --config <config> --out <out> --emit-manifest` and
-    return the path to the single manifest.json it writes. `algo` adds
-    `--algo <algo>` (march-c, march-raw, ...); without it autoMBIST uses its
-    default. This is the per-memory command mbist-insert runs; autoMBIST's spec
-    flow, which ff.py autombist-generate runs, is invoke_autombist_spec_generate.
-
-    `cmd` is a command PREFIX (e.g. `("autombist",)` or `("python3", "-m",
-    "autombist.cli")`), not a single binary-name string -- the two forms are
-    not interchangeable in every environment (the `autombist` console-script
-    can be on PATH in an environment where `python -m autombist.cli` fails
-    because the module isn't importable under whatever interpreter is
-    running, or vice versa).
-    """
-    proc = subprocess.run(
-        [
-            *cmd,
-            "generate",
-            "--config",
-            str(config),
-            "--out",
-            str(out),
-            "--emit-manifest",
-            *(["--algo", algo] if algo is not None else []),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise AutombistRunError(
-            f"autombist generate failed (exit {proc.returncode}): {proc.stderr}"
-        )
-    matches = sorted(out.glob("*/manifest.json"))
-    if not matches:
-        raise AutombistRunError(
-            f"autombist generate produced no */manifest.json under {out}"
-        )
-    if len(matches) > 1:
-        raise AutombistRunError(
-            f"autombist generate produced multiple manifest.json files under "
-            f"{out}: {matches}"
-        )
-    return matches[0]
-
-
 def _run_autombist(argv: list[str], what: str) -> None:
+    """Run an autoMBIST command line. Every invoke_* takes `cmd`, a command
+    PREFIX (`("autombist",)` or `("python3", "-m", "autombist.cli")`), not a
+    single binary name: the console script can be on PATH where `python -m
+    autombist.cli` can't import the module, or the other way round."""
     proc = subprocess.run(argv, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise AutombistRunError(
             f"autombist {what} failed (exit {proc.returncode}): "
             f"{proc.stderr or proc.stdout}"
         )
+
+
+def invoke_autombist_convert(
+    config: Path,
+    spec: Path,
+    cmd: Sequence[str] = ("autombist",),
+    *,
+    algo: str | None = None,
+) -> Path:
+    """Run `<cmd> convert <config> --out <spec> --force [--algo <algo>]`: an old
+    one-controller config (mbist-insert's collar config) written as an autoMBIST
+    spec (mbist.yml) with one controller, `mbist`, testing it with `algo` (without
+    it, the config's own test, else march-c). `--force`: a rerun into the same
+    directory converts again. Returns `spec`."""
+    _run_autombist(
+        [*cmd, "convert", str(config), "--out", str(spec), "--force"]
+        + (["--algo", algo] if algo is not None else []),
+        "convert",
+    )
+    if not spec.is_file():
+        raise AutombistRunError(f"autombist convert wrote no spec: no {spec}")
+    return spec
 
 
 def invoke_autombist_spec_generate(
