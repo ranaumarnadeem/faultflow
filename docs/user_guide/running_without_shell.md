@@ -572,8 +572,10 @@ The program is a `warptap-tck-program` JSON file (`--program` or `[jtag] program
 for a design built from an autoMBIST manifest with `test_access`, it's built from that
 network with warptap's `build_integrity_program`, reaching the network the way the
 manifest's TAP does -- EXTEST, or a dedicated IJTAG_ACCESS instruction (`mbist-insert`)
--- and reading the manifest's IDCODE. A program file must reach the network the same
-way. Before grading, faultflow proves TDO can't see an unknown value and checks the
+-- and reading the manifest's IDCODE. For a chip autoMBIST's `add_jtag` built
+(`chip.json`), the network is the one its netlist holds, a branch SIB per controller
+over the SIBs of its ports, and the TAP's instruction length and IDCODE (or that it has
+none) are the chip's. A program file must reach the network the same way. Before grading, faultflow proves TDO can't see an unknown value and checks the
 netlist's own TDO against the program on every bit it expects; either failure refuses
 the run and writes nothing. The proof: every TAP flop is reset by `trst_n` at 0; every
 other flop sits still at a known reset value, or its output can't reach TDO; blackbox

@@ -237,14 +237,21 @@ def chip_reset_of(access: AutombistTestAccess | None) -> ChipReset | None:
 
 def tap_idcode(jtag: JtagConfig, access: AutombistTestAccess | None) -> int | None:
     """The IDCODE the program reads: the manifest's when it records the TAP's, else
-    [jtag] idcode. A [jtag] idcode set against the manifest's is refused."""
-    if access is None or access.idcode_value is None:
+    [jtag] idcode. A chip's record (it gives the instruction length) without an IDCODE
+    is a TAP that has none. A [jtag] idcode set against the manifest's is refused."""
+    if access is None or (
+        access.idcode_value is None and access.instruction_length is None
+    ):
         return jtag.idcode
     if jtag.idcode_given and jtag.idcode != access.idcode_value:
         given = "none" if jtag.idcode is None else f"0x{jtag.idcode:08X}"
+        has = (
+            "no IDCODE"
+            if access.idcode_value is None
+            else f"IDCODE 0x{access.idcode_value:08X}"
+        )
         raise JtagError(
-            f"[jtag] idcode {given} contradicts the manifest, whose TAP has IDCODE "
-            f"0x{access.idcode_value:08X}"
+            f"[jtag] idcode {given} contradicts the manifest, whose TAP has {has}"
         )
     return access.idcode_value
 
@@ -252,6 +259,7 @@ def tap_idcode(jtag: JtagConfig, access: AutombistTestAccess | None) -> int | No
 def manifest_program(access: AutombistTestAccess, jtag: JtagConfig) -> TckProgram:
     """warptap's integrity program for the network the manifest describes, reached the
     way its TAP reaches it, and for its boundary register."""
+    from faultflow.integrations.autombist import AutombistManifestError
     from faultflow.integrations.autombist_jtag import (
         AutombistJtagError,
         boundary_plan,
@@ -260,17 +268,10 @@ def manifest_program(access: AutombistTestAccess, jtag: JtagConfig) -> TckProgra
 
     opcode = network_access_opcode(access)
     idcode = tap_idcode(jtag, access)
-    if access.branch_sibs:
-        # rebuild_network makes one SIB per port and no branches: a program for it
-        # wouldn't fit the chip's network.
-        raise JtagError(
-            f"the chip's IJTAG network has {len(access.branch_sibs)} branch SIBs; "
-            "ff.py jtag rebuilds only a network of one SIB per port: pass --program"
-        )
     try:
         graph, root = rebuild_network(access)
         plan = None if access.boundary is None else boundary_plan(access.boundary)
-    except AutombistJtagError as exc:
+    except (AutombistJtagError, AutombistManifestError) as exc:
         raise JtagError(f"{exc}; or pass --program") from exc
     reset = chip_reset_of(access)
     reset_pins = None
@@ -281,7 +282,7 @@ def manifest_program(access: AutombistTestAccess, jtag: JtagConfig) -> TckProgra
     return program_from_warptap(
         graph,
         root,
-        ir_width=jtag.ir_width,
+        ir_width=access.instruction_length or jtag.ir_width,
         has_idcode=idcode is not None,
         idcode_value=idcode if idcode is not None else 1,
         margin=jtag.margin,

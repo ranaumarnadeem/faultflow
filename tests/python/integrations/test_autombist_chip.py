@@ -549,19 +549,15 @@ def test_a_controller_manifest_of_a_chip_loads_with_no_test_access() -> None:
     ]
 
 
-# ff.py jtag rebuilds a flat network behind EXTEST or IJTAG_ACCESS: a chip's
-# network has branch SIBs, or no network at all, so it refuses one.
+# ff.py jtag builds the program of a chip's IJTAG network, branch SIBs and all
+# (tests/python/jtag/test_branch_sibs.py); a plain-JTAG chip has no network.
 
 
-@pytest.mark.parametrize(
-    ("chip_json", "said"),
-    [(IJTAG_CHIP, "branch SIB"), (JTAG_CHIP, "plain JTAG")],
-)
-def test_ff_jtag_refuses_to_rebuild_a_chips_network(chip_json: Path, said: str) -> None:
+def test_ff_jtag_refuses_a_plain_jtag_chip() -> None:
     from faultflow.jtag.command import JtagError, manifest_program
 
-    with pytest.raises(JtagError, match=said):
-        manifest_program(_access(chip_json), JtagConfig())
+    with pytest.raises(JtagError, match="plain JTAG"):
+        manifest_program(_access(JTAG_CHIP), JtagConfig())
 
 
 # The synthesis the plan drives, end to end on real Yosys.

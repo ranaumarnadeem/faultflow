@@ -116,6 +116,16 @@ class _Pin:
 
 
 @dataclass(frozen=True)
+class NetworkSib:
+    """A SIB on a chip's scan path: a port's (`instrument`, with no `nested`), or a
+    branch's, over the SIBs `nested` behind it, TDI side first."""
+
+    name: str
+    instrument: str | None
+    nested: tuple[NetworkSib, ...] = ()
+
+
+@dataclass(frozen=True)
 class _Bit:
     path: str
     cell_type: str
@@ -384,6 +394,89 @@ def _instruments(
             )
         )
     return instruments
+
+
+def _net(cell: Mapping[str, Any], pin: str, path: str) -> int:
+    bits = cell.get("connections", {}).get(pin) or []
+    if len(bits) != 1 or not isinstance(bits[0], int):
+        raise AutombistChipError(f"{path}: its {pin} is not on a net")
+    return int(bits[0])
+
+
+def trace_network(netlist: Path, top_name: str) -> tuple[NetworkSib, ...]:
+    """The chip's IJTAG network as the inserted netlist wires it, TDI side first:
+    from the TAP's TDI along the scan path (each cell's `so` is the next one's `si`;
+    a SIB's segment runs from its `nested_si` to its `nested_so`) back to the TAP.
+    The order is the netlist's own, so no record of it has to be trusted. Raises
+    AutombistChipError where the path is no chain of SIBs over the ports' registers,
+    or leaves a SIB or a bit cell out."""
+    cells = {
+        str(name): cell
+        for name, cell in read_netlist(netlist)[top_name].get("cells", {}).items()
+        if cell.get("type") in WARPTAP_CATEGORIES
+    }
+    tap_path = _check_tap(cells, "ijtag", str(netlist))
+    muxes = [p for p, c in cells.items() if c["type"] == SCAN_MUX_CELL]
+    if muxes:
+        raise AutombistChipError(
+            f"the network has scan muxes ({_named(muxes)}); only SIBs are traced"
+        )
+    fed: dict[int, str] = {}  # a net -> the cell that scans in from it
+    left = set()
+    for path, cell in cells.items():
+        if cell["type"] != SIB_CELL and cell["type"] not in WRITE_CELLS | READ_CELLS:
+            continue
+        net = _net(cell, "si", path)
+        if net in fed:
+            raise AutombistChipError(
+                f"more than one cell scans in from one net: {fed[net]} and {path}"
+            )
+        fed[net] = path
+        left.add(path)
+
+    def chain(start: int, end: int, where: str) -> list[str]:
+        found: list[str] = []
+        net = start
+        while net != end:
+            path = fed.get(net)
+            if path is None or path not in left:
+                after = found[-1] if found else where
+                raise AutombistChipError(f"the scan path breaks after {after}")
+            left.discard(path)
+            found.append(path)
+            net = _net(cells[path], "so", path)
+        return found
+
+    def sib(path: str) -> NetworkSib:
+        cell = cells[path]
+        name = _attributes(cell)[SIB_NAME]
+        inside = chain(
+            _net(cell, "nested_si", path), _net(cell, "nested_so", path), path
+        )
+        kinds = {cells[p]["type"] == SIB_CELL for p in inside}
+        if len(kinds) != 1:
+            raise AutombistChipError(f"{path} holds neither SIBs nor one register")
+        if kinds == {True}:
+            return NetworkSib(name, None, tuple(sib(p) for p in inside))
+        attrs = [_attributes(cells[p]) for p in inside]
+        bits = [_bit_number(a[INSTRUMENT_BIT], p) for a, p in zip(attrs, inside)]
+        if {a[SIB_NAME] for a in attrs} != {name} or bits != list(range(len(bits))):
+            raise AutombistChipError(
+                f"{path}: the bit cells behind it are not its port's, bit 0 first: "
+                f"{_named(inside)}"
+            )
+        return NetworkSib(name, _attributes(cell).get(INSTRUMENT_NAME))
+
+    tap = cells[tap_path]
+    top = chain(
+        _net(tap, "tdi", tap_path), _net(tap, "external_dr_tdo", tap_path), tap_path
+    )
+    if any(cells[p]["type"] != SIB_CELL for p in top):
+        raise AutombistChipError("a register sits on the scan path behind no SIB")
+    network = tuple(sib(p) for p in top)
+    if left:
+        raise AutombistChipError(f"not on the scan path: {_named(left)}")
+    return network
 
 
 def _instances_by_type(

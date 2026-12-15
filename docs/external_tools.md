@@ -141,8 +141,11 @@ records (it was changed after `add_jtag`), and so is a warptap cell without its
 attributes ("the warptap attributes are missing: use the netlist add_jtag wrote"): a tool
 that rewrote the netlist may have dropped them, and a cell's role is never guessed from
 its instance name. `[autombist] manifest` in the `.ofs` names the `chip.json`. `ff.py
-jtag` doesn't rebuild such a chip's network yet: it refuses a network with branch SIBs
-(pass `--program`) and a plain-JTAG chip. `--chip` takes no `--test-access` or `--algo`.
+jtag` tests such a chip's network too, the branch SIBs included: it traces the SIBs'
+order and nesting along the netlist's scan path, from the TAP's TDI back to the TAP, and
+refuses a path that is no chain of SIBs over the ports' registers. A plain-JTAG chip
+(`access: jtag`) has no network, and `ff.py jtag` refuses it. `--chip` takes no
+`--test-access` or `--algo`.
 
 **Test instruments are tested by their own programs, not by scan ATPG.** The TAP, the
 SIBs and the TDRs are test instruments: an industrial flow tests them through TCK with an
@@ -198,8 +201,9 @@ network held still under SAMPLE/PRELOAD and through Pause, each control TDR writ
 read back, a TMS reset -- through the TAP of the scanned netlist, grades the scan
 campaign's faults at TDO, and reports the credit beside the scan coverage (`jtag` and
 `combined`, per category too). The program is built by warptap's
-`build_integrity_program` from the network the manifest describes (it needs warptap with
-`warptap.tap_integrity`), or read from a `warptap-tck-program` file. What it leaves
+`build_integrity_program` from the network the manifest describes, or the one a chip's
+netlist holds (it needs warptap with `warptap.tap_integrity`), or read from a
+`warptap-tck-program` file. What it leaves
 undetected in the TAP is mostly beyond any TCK sequence: a register's behaviour under
 another instruction (every read starts with a capture), decodes of opcodes the TAP never
 latches, and TDO outside the shift states.

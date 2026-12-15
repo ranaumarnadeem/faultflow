@@ -1,6 +1,7 @@
-"""The IJTAG network autoMBIST's ``wrap-test-access`` builds, rebuilt from the
-manifest's ``test_access`` block with warptap (an optional dependency), to drive it over
-JTAG or to build its integrity program."""
+"""The IJTAG network of an autoMBIST design, rebuilt with warptap (an optional
+dependency), to drive it over JTAG or to build its integrity program: from the
+manifest's ``test_access`` block (``wrap-test-access``, ``mbist-insert``), one SIB per
+port, or, for a chip with branch SIBs (chip.json), as the chip's netlist wires it."""
 
 from __future__ import annotations
 
@@ -117,14 +118,53 @@ def boundary_plan(boundary: AutombistBoundary) -> Any:
     return bsr.BsrPlan(cells, list(boundary.skipped_ports), ports, "two_state")
 
 
+def _rebuild_branches(access: AutombistTestAccess) -> tuple[Any, Any]:
+    """(graph, root) of a chip's network, whose branch SIBs each hold the SIBs of
+    their ports: the order and the nesting traced through the chip's netlist."""
+    from warptap.sib_plan import (  # type: ignore[import-not-found]
+        HierarchySpec,
+        build_sib_plan,
+    )
+
+    from faultflow.integrations.autombist_chip import NetworkSib, trace_network
+
+    ports = {spec.name: spec for spec in instrument_specs(access.instruments)}
+
+    def spec_of(sib: NetworkSib) -> Any:
+        if sib.instrument is not None:
+            return ports[sib.instrument]
+        return HierarchySpec(
+            sib.name.removeprefix("sib_"), tuple(spec_of(s) for s in sib.nested)
+        )
+
+    def traced(sibs: tuple[NetworkSib, ...]) -> list[Any]:
+        return [(s.name, traced(s.nested)) for s in sibs]
+
+    def rebuilt(chain: Any) -> list[Any]:
+        return [(s.sib_name, rebuilt(s.nested)) for s in chain]
+
+    network = trace_network(access.output_verilog, access.top_module)
+    graph, root = build_sib_plan(
+        [spec_of(s) for s in network], top_name=access.top_module
+    )
+    if rebuilt(graph.chain) != traced(network):
+        raise AutombistJtagError(
+            "the IJTAG network rebuilt with warptap is not the one in the netlist: "
+            f"SIBs {rebuilt(graph.chain)} vs {traced(network)}"
+        )
+    return graph, root
+
+
 def rebuild_network(access: AutombistTestAccess) -> tuple[Any, Any]:
-    """(graph, root) of the network wrap-test-access built: one SIB per instrument, in
-    chain order, control ports WRITE and status ports READ, each bound to its port. The
-    rebuilt SIB names must be the manifest's, in order."""
+    """(graph, root) of the design's network, control ports WRITE and status ports
+    READ, each bound to its port: one SIB per instrument in chain order, whose names
+    must be the manifest's, in order; or a chip's, with its branch SIBs."""
     _require_warptap("rebuilding the IJTAG network")
     from warptap.icl_model import slot_name  # type: ignore[import-not-found]
     from warptap.sib_plan import build_sib_plan  # type: ignore[import-not-found]
 
+    if access.branch_sibs:
+        return _rebuild_branches(access)
     specs = instrument_specs(access.instruments)
     graph, root = build_sib_plan(specs, top_name=access.top_module)
     sib_of = {i.hierarchical_path: i.sib_name for i in access.instances}
