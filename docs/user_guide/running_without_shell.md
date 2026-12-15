@@ -57,6 +57,7 @@ command.
 | `--ext PATH` | Use external `.test` vectors instead of ATPG; requires a same-stem `.bench` sidecar for PI order. Stuck-at only: refused with `fault_model = transition` (or `--model transition`), since each vector is one combinational vector, not a launch/capture pair. Combinational designs only: refused on a design with flip-flops (each vector is graded on its own from power-up, the clock low before it, while a tester applies the vectors in sequence, so the flops' state and clock edges on the chip differ from the grade's); run ATPG with `--scan` instead |
 | `--max ROUNDS` | Maximum progressive ATPG rounds (default: `[atpg] max_rounds`, which itself defaults to 20); must be ≥ 1 |
 | `--scan` | Run full-scan stuck-at ATPG on the reduced pseudo-PI/PO view |
+| `--bypass` | With `--scan`: through the [compression bypass](configuration.md#bypass), the chains on their plain pins, as without compression. A campaign of its own, beside the compressed one |
 | `--serial-ref` | Run isolated serial reference diagnostics; does not update production coverage. Cannot be combined with `--ext` |
 | `-t PCT` | Target coverage percent at which to stop ATPG (default: `[report] threshold`); must be in `(0, 100]` |
 | `--model {stuck-at,transition}` | Override `[fault_model] model` for this run. `transition` with `collapsing = true` is rejected |
@@ -148,6 +149,7 @@ core, the boundary cells and the mode pins.
 | `--max ROUNDS` | Maximum progressive ATPG rounds (default: `[atpg] max_rounds`) |
 | `-t PCT` | Target coverage percent (default: `[report] threshold`) |
 | `--export-patterns PATH` | Export the scan patterns as JSON, for `write-patterns`. On the wrapper `ff.py wrap` puts on they replay on its sky130 cells with the wrapped inputs at X |
+| `--bypass` | Through the [compression bypass](configuration.md#bypass), as `sim --scan --bypass` |
 
 ## `extest`
 
@@ -386,7 +388,9 @@ the holds keep every flop a preamble settles settled, and each capture's pulse a
 the decompressor's ring clear for the next load, so both give the same results; the test
 suite checks both on the cells.
 The chip is the scanned netlist, or with scan compression or compaction the one
-`scan-compress` or `scan-compact` wrote (with both, the compacted one).
+`scan-compress` or `scan-compact` wrote (with both, the compacted one). Patterns of a
+`--bypass` run go through its plain pins, the bypass pin at 1; a file holds either those
+or the compressed ones, not both.
 The Tcl shell's `write_patterns -patterns PATH -o PATH [-no_overlap]` does the same.
 
 | Option | Required | Meaning |
@@ -483,7 +487,7 @@ for the fault.
 ## `status`
 
 ```bash
-python3 ff.py status --top <top> -c config.ofs [--scan]
+python3 ff.py status --top <top> -c config.ofs [--scan [--bypass]]
 ```
 
 Print the current coverage status from the campaign database.
@@ -491,6 +495,7 @@ Print the current coverage status from the campaign database.
 | Option | Meaning |
 |---|---|
 | `--scan` | Report status from the scan campaign instead of the combinational one |
+| `--bypass` | With `--scan`: from the campaign run through the compression bypass |
 
 ## `scan`
 

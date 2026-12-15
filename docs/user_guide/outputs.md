@@ -74,7 +74,7 @@ Its top-level structure is:
 | Section | Contents |
 |---|---|
 | `metadata` | Tool/run identity and input fingerprints |
-| `policy` | The active policies (collapsing, clock/reset inclusion, unsupported-cell mode, how `[blackbox]` instances were modeled and, for scan, what their outputs hold) |
+| `policy` | The active policies (collapsing, clock/reset inclusion, unsupported-cell mode, how `[blackbox]` instances were modeled and, for scan, what their outputs hold; `scan_access: bypass` for a run through the compression bypass) |
 | `summary` | The coverage and fault-count totals (see below) |
 | `run` | Per-run statistics, including ATPG round counts and timing |
 | `per_node` | Per-net fault counts and detection status |

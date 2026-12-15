@@ -40,7 +40,9 @@ CORE_INSTANCE = "core_inst"
 # A manifest's key for a view of the chip a tester reaches through plain pins, not
 # the decompressor's channels and the compactor's: {"scan_inputs": [...],
 # "scan_outputs": [...]}, each chain's pin by chain index, "" for a chain without
-# one (faultflow.wrap.serial).
+# one (faultflow.wrap.serial). The compression bypass (faultflow.scan.bypass) adds
+# what holds its pin, "held" or "shift_held", and "functional_inputs", the scan-in
+# pins that are functional inputs too: Chip's fields.
 PLAIN_ACCESS = "plain_access"
 # A SoC manifest's view of one compressed block's INTEST: the block's record of
 # faultflow.project.soc_flow's ``compressed_blocks`` (the pins its channels reach).
@@ -110,6 +112,11 @@ class Chip:
     # its capture: a decompressor's shared channel pins (but for the words of the
     # load) and a shared bypass pin.
     shift_low: tuple[str, ...] = ()
+    # Inputs held at a level in every cycle, whatever the pattern gives them, and
+    # only while the chains shift (in the capture the pattern's own value): the
+    # compression bypass's pin, one of its own or a functional one.
+    held: Mapping[str, int] = field(default_factory=dict)
+    shift_held: Mapping[str, int] = field(default_factory=dict)
 
     @property
     def inputs(self) -> list[str]:
@@ -220,8 +227,9 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
     plain = manifest.get(PLAIN_ACCESS)
     if composed is not None and isinstance(plain, dict):
         # The tester reaches the chains by plain pins alone (EXTEST's wrapper chains,
-        # WS_EXTEST's serial chain): the composed chip's, its channels at 0, and the
-        # chains it has no pin for (""), the core's, neither loaded nor compared.
+        # WS_EXTEST's serial chain, or every chain with the compression bypass): the
+        # composed chip's, its channels at 0, and the chains it has no pin for (""),
+        # the core's in EXTEST, neither loaded nor compared.
         return Chip(
             top=top,
             module=module,
@@ -240,6 +248,9 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
             max_chain_length=int(manifest["max_chain_length"]),
             clock_off=clock_off,
             json_path=json_path,
+            functional_ins=tuple(str(p) for p in plain.get("functional_inputs", [])),
+            held={str(k): int(v) for k, v in plain.get("held", {}).items()},
+            shift_held={str(k): int(v) for k, v in plain.get("shift_held", {}).items()},
         )
     fanout: tuple[tuple[int, ...], ...] = ()
     channel_bits: tuple[str, ...] = ()
@@ -410,6 +421,7 @@ def _preamble_cycle(chip: Chip, first: list[Cycle]) -> Cycle:
     values[chip.scan_enable] = 0
     values.update(dict.fromkeys(filter(None, chip.scan_ins), 0))
     values.update(dict.fromkeys(chip.shift_low, 0))
+    values.update(chip.shift_held)
     return Cycle(load.pattern, "preamble", values, {})
 
 
@@ -430,11 +442,13 @@ def _pattern_cycles(
     scan_ins = [pin for pin in chip.scan_ins if pin]
     shift.update(dict.fromkeys(scan_ins, 0))
     shift.update(dict.fromkeys(chip.shift_low, 0))
+    shift.update(chip.shift_held)
     capture.update(
         dict.fromkeys((p for p in scan_ins if p not in chip.functional_ins), 0)
     )
     for values in (capture, shift):
         values[chip.scan_enable] = 0
+        values.update(chip.held)
     own: list[Cycle] = _setup_cycles(
         chip,
         inputs,
@@ -495,7 +509,10 @@ def check_chip_setup(chip: Chip, setup: Sequence[SetupCycle], where: str) -> Non
         unknown = sorted(set(cycle.pulse) - set(chip.clocks))
         if unknown:
             raise ScanError(f"{where} pulses {unknown}, not scan clocks")
-        if chip.channel_ins and cycle.pulse and cycle.value(chip.scan_enable):
+        # With a bypass pin that is a functional input, the program may leave the
+        # decompressor on: refused alike.
+        ring = chip.channel_ins or chip.shift_held
+        if ring and cycle.pulse and cycle.value(chip.scan_enable):
             raise ScanError(
                 f"{where}, cycle {number}, pulses with {chip.scan_enable} at 1: "
                 "that shifts the scan chains, which the chip's decompressor would "
@@ -516,6 +533,7 @@ def _setup_cycles(
         values = dict.fromkeys(inputs, 0)
         for name, value in cycle.inputs:
             values[name] = int(value)
+        values.update(chip.held)
         pulsed = tuple(sorted(cycle.pulse))
         found.append(
             Cycle(

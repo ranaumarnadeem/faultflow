@@ -1,7 +1,9 @@
 from faultflow.db.campaign import (
     CAMPAIGN_TYPE_COMB,
     CAMPAIGN_TYPE_SCAN,
+    CAMPAIGN_TYPE_SCAN_BYPASS,
     CAMPAIGN_TYPE_SCAN_EXTEST,
+    SCAN_CAMPAIGN_TYPES,
     SchemaError,
     abort_pending_candidates,
     campaign_type_of,
@@ -20,7 +22,9 @@ from faultflow.db.sqlite import (
 __all__ = [
     "CAMPAIGN_TYPE_COMB",
     "CAMPAIGN_TYPE_SCAN",
+    "CAMPAIGN_TYPE_SCAN_BYPASS",
     "CAMPAIGN_TYPE_SCAN_EXTEST",
+    "SCAN_CAMPAIGN_TYPES",
     "SchemaError",
     "abort_pending_candidates",
     "campaign_type_of",

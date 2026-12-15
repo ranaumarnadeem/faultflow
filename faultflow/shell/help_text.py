@@ -451,13 +451,15 @@ COMMAND_HELP = {
     ),
     "run_atpg": CommandHelp(
         "Run",
-        "run_atpg [-sa] [-scan] [-tf broadside|los] [-serial_ref] [-max ROUNDS] "
-        "[-target PERCENT] [-export-patterns PATH]",
+        "run_atpg [-sa] [-scan [-bypass]] [-tf broadside|los] [-serial_ref] "
+        "[-max ROUNDS] [-target PERCENT] [-export-patterns PATH]",
         "Run native SAT ATPG",
         "Runs combinational stuck-at ATPG by default. Use -scan for scan-protocol "
-        "ATPG (needs a fresh scan check). -tf broadside|los switches to "
-        "transition-fault ATPG (los is scan-only). -serial_ref runs isolated "
-        "serial-reference diagnostics without updating production coverage. "
+        "ATPG (needs a fresh scan check). -bypass runs it through the compression "
+        "bypass, the chains on their plain pins, as a campaign of its own. "
+        "-tf broadside|los switches to transition-fault ATPG (los is scan-only). "
+        "-serial_ref runs isolated serial-reference diagnostics without updating "
+        "production coverage. "
         "-export-patterns PATH writes scan pattern JSON, consumed by "
         "write_patterns.",
         "A synthesized design; scan ATPG additionally requires a fresh scan check.",
@@ -465,9 +467,10 @@ COMMAND_HELP = {
     ),
     "status": CommandHelp(
         "Run",
-        "status [-scan]",
+        "status [-scan [-bypass]]",
         "Show campaign status",
-        "Returns coverage, classification, terminal reason, and timing fields.",
+        "Returns coverage, classification, terminal reason, and timing fields. "
+        "-bypass: the scan campaign run through the compression bypass.",
         "A loaded project.",
         "status -scan",
     ),

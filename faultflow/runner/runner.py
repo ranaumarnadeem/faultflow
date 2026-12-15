@@ -102,6 +102,7 @@ from faultflow.scan.nonscan import (
     analyze_nonscan,
     scan_clock_off,
 )
+from faultflow.scan.bypass import BYPASS, bypass_manifest
 from faultflow.scan.setup import SetupCycle, check_setup, load_setup, setup_hash
 from faultflow.scan.sharing import (
     pin_bit,
@@ -287,14 +288,25 @@ def _soc_composed(manifest: Mapping[str, Any]) -> bool:
 
 
 def _without_composed_chip(cfg: FaultflowConfig) -> FaultflowConfig:
-    """``cfg`` for the EXTEST of a compressed or compacted block: its wrapper chains
-    are loaded and read one by one through plain ports (faultflow.wrap.serial), so
-    the run grades them without the decompressor and the compactor."""
+    """``cfg`` for the EXTEST of a compressed or compacted block, whose wrapper chains
+    are loaded and read one by one through plain ports (faultflow.wrap.serial), or
+    for a scan test through the compression bypass, whose every chain is
+    (faultflow.scan.bypass): the run grades them without the decompressor and the
+    compactor."""
     return dataclasses.replace(
         cfg,
         compression=dataclasses.replace(cfg.compression, enabled=False),
         compaction=dataclasses.replace(cfg.compaction, enabled=False),
     )
+
+
+def _mark_bypass_patterns(path: Path) -> None:
+    """The patterns a bypass run exported at ``path``, marked as going through the
+    compression bypass (faultflow.scan.bypass): the chip takes them by its plain
+    ports, the bypass pin at 1."""
+    patterns = json.loads(path.read_text(encoding="utf-8"))
+    marked = [{**pattern, "access": BYPASS} for pattern in patterns]
+    path.write_text(json.dumps(marked, indent=2) + "\n", encoding="utf-8")
 
 
 def _keep_exported_patterns(path: Path, kept: Sequence[int], raw_count: int) -> None:
@@ -499,7 +511,9 @@ class Runner:
             conn.close()
 
     def _campaign_type(self, scan: bool = False) -> str:
-        return campaign_type_of(scan, str(self.cfg.test_mode))
+        return campaign_type_of(
+            scan, str(self.cfg.test_mode), bool(self.cfg.scan_bypass)
+        )
 
     def _ensure_campaign(
         self,
@@ -645,6 +659,10 @@ class Runner:
             # WSI to WSO: another scan access than the wrapper chains' own ports,
             # so it can't resume a parallel one. Keyed only for it.
             payload["wrap_extest_instruction"] = self.cfg.wrap.extest_instruction
+        if self.cfg.scan_bypass:
+            # Through the compression bypass no load is the decompressor's and no
+            # unload the compactor's. Keyed only for such a run.
+            payload["scan_access"] = BYPASS
         if self.cfg.scan.test_setup is not None:
             # What the test setup program loads decides the programmed non-scan
             # flops' values and the faults left to JTAG. Keyed only when set,
@@ -1676,7 +1694,7 @@ class Runner:
             manifest = for_patterns(
                 manifest, exported, _load_json_object(resolve_scan_cell_map(self.cfg))
             )
-        except WrapError as exc:
+        except (ScanError, WrapError) as exc:
             raise RunnerError(str(exc)) from exc
         chains = manifest.get("chains", [])
         try:
@@ -3234,6 +3252,10 @@ class Runner:
                 f"{mode.upper()} is a scan test of the IEEE 1500 wrapper: run it "
                 f"with --scan (ff.py {mode})"
             )
+        if self.cfg.scan_bypass and not scan:
+            raise RunnerError(
+                "the compression bypass is a scan test's: run it with --scan"
+            )
         x_engine = self.cfg.simulation.engine == "x"
         # A scan campaign on the X engine (stuck-at or transition) simulates its
         # unknown values in place of the cone masking (scan.x_mask).
@@ -3693,6 +3715,24 @@ class Runner:
                 "the scanned design has none: wrap it ([wrap] enabled, then ff.py "
                 "scan)"
             )
+        if self.cfg.scan_bypass:
+            if mode == "extest" or is_soc_wrapper(wrapper):
+                raise RunnerError(
+                    "EXTEST loads the wrapper chains through plain ports, or a WSP's "
+                    "serial path, already: run it without the compression bypass"
+                    if mode == "extest"
+                    else "the compression bypass of a SoC's own decompressor isn't "
+                    "driven yet: run the SoC's scan test through its channels"
+                )
+            try:
+                bypass_manifest(manifest)
+            except ScanError as exc:
+                raise RunnerError(str(exc)) from exc
+            # The chip as if nothing were composed around the core: its chains, its
+            # ports and its ATPG are the plain scan test's.
+            cfg = _without_composed_chip(cfg)
+            for key in ("compression", "compaction"):
+                run_manifest.pop(key, None)
         raw_shared = manifest.get("shared")
         shared: dict[str, Any] = raw_shared if isinstance(raw_shared, dict) else {}
         driven = ("scan_inputs", "channel_inputs", "scan_enable")
@@ -3717,7 +3757,7 @@ class Runner:
                 )
             scope = "intest"
             generic_json = self._intest_harness(manifest, generic_json)
-            cfg = with_environment(self.cfg)
+            cfg = with_environment(cfg)
             blocking = (ENVIRONMENT,)
         elif wrapper is not None and mode == "extest":
             if (
@@ -3759,7 +3799,11 @@ class Runner:
         # cfg.blackbox_instances. Non-scan flops and held inputs are tied the
         # same way (scan.nonscan).
         nonscan = self._nonscan_setup(run_manifest, generic_json, extra_holds)
-        setup = self._checked_test_setup(run_manifest, generic_json)
+        # In bypass too the program must fit the composed chip as its channels reach
+        # it: a chip's setup is the same for both.
+        setup = self._checked_test_setup(
+            manifest if self.cfg.scan_bypass else run_manifest, generic_json
+        )
         view, pseudo_port_map = build_scan_atpg_view(
             _load_json_object(generic_json),
             run_manifest,
@@ -3848,7 +3892,7 @@ class Runner:
             abort_pending_candidates(conn, campaign_id)
 
         model_id = redundancy_model_id(fp)
-        if scope == "extest" and export_patterns is not None:
+        if export_patterns is not None and (scope == "extest" or self.cfg.scan_bypass):
             # Only this run's patterns are rewritten for the chip below.
             export_patterns.unlink(missing_ok=True)
         vectors, atpg_stats, run_id, atpg_seconds, fault_sim_seconds = (
@@ -3891,6 +3935,12 @@ class Runner:
                 + "\n",
                 encoding="utf-8",
             )
+        if (
+            self.cfg.scan_bypass
+            and export_patterns is not None
+            and export_patterns.exists()
+        ):
+            _mark_bypass_patterns(export_patterns)
         if self.cfg.atpg.compaction != "none":
             scan_cell_map = str(resolve_scan_cell_map(self.cfg))
             # The indices of the vectors compaction keeps, to cut the export to.
@@ -4020,6 +4070,7 @@ class Runner:
         )
         return (
             f"sim complete top={self.cfg.top} mode=scan "
+            f"{self._access_note()}"
             f"vectors={vectors.count}{scan_compaction_note} "
             f"source={vectors.source} sidecar={atpg_view_path} "
             f"coverage={report['summary']['coverage_percent']:.3f}% "
@@ -4029,11 +4080,18 @@ class Runner:
             f"report={txt_path} json={json_path}{purge_note}{clean_note}"
         )
 
+    def _access_note(self) -> str:
+        """What a scan run's summary says of a run through the compression bypass."""
+        return f"scan_access={BYPASS} " if self.cfg.scan_bypass else ""
+
     def status(self, scan: bool = False) -> str:
         with self._db(scan=scan) as conn:
             campaign_id = latest_campaign_id(conn, self._campaign_type(scan))
             if campaign_id is None:
-                return f"top={self.cfg.top} scan_mode={str(scan).lower()} coverage=n/a"
+                return (
+                    f"top={self.cfg.top} scan_mode={str(scan).lower()} "
+                    f"{self._access_note()}coverage=n/a"
+                )
             data = summary(
                 conn,
                 campaign_id=campaign_id,
@@ -4085,7 +4143,8 @@ class Runner:
                     + ("n/a" if combined_cov is None else f"{combined_cov:.3f}%")
                 )
             return (
-                f"top={self.cfg.top} scan_mode={str(scan).lower()} coverage={cov_text} "
+                f"top={self.cfg.top} scan_mode={str(scan).lower()} "
+                f"{self._access_note()}coverage={cov_text} "
                 f"detected={data['detected']} denominator={data['denominator']} "
                 f"undetected={data['undetected']} redundant={data.get('redundant', 0)} "
                 + (

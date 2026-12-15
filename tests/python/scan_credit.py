@@ -598,8 +598,9 @@ def soc_compressed_credit_not_reproduced(
     block_cfg: Any,
     soc_cfg: Any,
     patterns_path: Path,
-    soc_sites: Mapping[str, Collection[str]],
+    soc_sites: Mapping[str, Collection[str]] | None,
     environment: Collection[str],
+    campaign_type: str = "scan",
 ) -> list[tuple[str, str]]:
     """For a compressed block's INTEST patterns retargeted onto its SoC
     (`patterns_path`, access ``block:<instance>``): the (block site key, fault type)
@@ -610,7 +611,7 @@ def soc_compressed_credit_not_reproduced(
     site keys that stand for it). The fault is active from the launch on (the
     setup, preamble and load are fault-free, as the block's grade runs them), and
     each cycle compares what the pattern compares there. A credit with no SoC site is
-    listed."""
+    listed. `soc_sites` None: the block is the SoC, its own sites."""
     from faultflow.scan.chip_replay import sim_rows
     from faultflow.scan.tester_program import chip_of, cycles
     from faultflow.wrap.serial import for_patterns
@@ -629,7 +630,7 @@ def soc_compressed_credit_not_reproduced(
     unsupported = soc_cfg.simulation.unsupported_cells
     conn = sqlite3.connect(block_cfg.db_path)
     (campaign,) = conn.execute(
-        "SELECT MAX(id) FROM campaigns WHERE campaign_type = 'scan'"
+        "SELECT MAX(id) FROM campaigns WHERE campaign_type = ?", (campaign_type,)
     ).fetchone()
     credited = [
         (str(key), str(fault_type))
@@ -652,7 +653,7 @@ def soc_compressed_credit_not_reproduced(
     specs: list[tuple[Any, Any]] = []
     owners: list[int] = []
     for number, (key, fault_type) in enumerate(credited):
-        for site in sorted(soc_sites.get(key, ())):
+        for site in sorted((key,) if soc_sites is None else soc_sites.get(key, ())):
             chip_site = _composed_site_key(site, renumber) if renumber else site
             specs.append((index[chip_site], fault_type_to_sa_code(fault_type)))
             owners.append(number)
@@ -702,3 +703,18 @@ def soc_compressed_credit_not_reproduced(
         reproduced.append(found)
     both = reproduced[0] & reproduced[1]
     return [credited[i] for i in range(len(credited)) if i not in both]
+
+
+def chip_credit_not_reproduced(
+    cfg: Any,
+    patterns_path: Path,
+    campaign_type: str = "scan",
+    environment: Collection[str] = (),
+) -> list[tuple[str, str]]:
+    """The (site key, fault type) of each stuck-at fault the latest `campaign_type`
+    campaign credits that the tester program its patterns make doesn't detect on the
+    composed chip itself, decompressor and compactor as built, with `environment` at
+    0 and at 1 (soc_compressed_credit_not_reproduced, the chip its own SoC)."""
+    return soc_compressed_credit_not_reproduced(
+        cfg, cfg, patterns_path, None, environment, campaign_type
+    )

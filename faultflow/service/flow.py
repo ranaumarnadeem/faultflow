@@ -237,7 +237,7 @@ class FlowService:
             cfg.top,
             message,
             metrics=self._campaign_metrics(
-                cfg, campaign_type_of(scan, str(cfg.test_mode))
+                cfg, campaign_type_of(scan, str(cfg.test_mode), cfg.scan_bypass)
             ),
         )
 
@@ -412,7 +412,7 @@ class FlowService:
             metrics={
                 "scan": scan,
                 **self._campaign_metrics(
-                    cfg, campaign_type_of(scan, str(cfg.test_mode))
+                    cfg, campaign_type_of(scan, str(cfg.test_mode), cfg.scan_bypass)
                 ),
             },
             warnings=warnings,

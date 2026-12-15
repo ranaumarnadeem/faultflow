@@ -719,6 +719,10 @@ class FaultflowConfig:
     # EXTEST hold the wrapper's mode pins in a scan test of the wrapped block
     # (faultflow.wrap), so they are distinct runs (part of the fingerprint).
     test_mode: str = "functional"
+    # Not read from the file: a scan run through the compression bypass (ff.py sim
+    # --scan --bypass), whose patterns load and unload the chains through plain pins
+    # (faultflow.scan.bypass). A campaign of its own (part of the fingerprint).
+    scan_bypass: bool = False
     wrap: WrapConfig = WrapConfig()
     # [autombist] manifest: the autoMBIST instance manifest the netlist was
     # built from (ff.py autombist-generate). The coverage report then breaks

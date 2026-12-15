@@ -709,6 +709,8 @@ class ProjectSession:
                 "SCAN_CHECK_STALE",
             )
         cfg = self.materialize_config()
+        if bool(options.pop("bypass", False)):
+            cfg = replace(cfg, scan_bypass=True)
         if transition_model is not None:
             if cfg.fault_model.collapsing:
                 raise unsupported(
@@ -783,8 +785,9 @@ class ProjectSession:
             },
         )
 
-    def status(self, *, scan: bool = False) -> OperationResult:
-        return self.service.status(self.materialize_config(), scan=scan)
+    def status(self, *, scan: bool = False, bypass: bool = False) -> OperationResult:
+        cfg = replace(self.materialize_config(), scan_bypass=bypass)
+        return self.service.status(cfg, scan=scan)
 
     def report(self) -> OperationResult:
         return self.service.write_report(self.materialize_config())

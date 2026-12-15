@@ -286,6 +286,9 @@ proc {name} {{args}} {{
             elif key == "-serial_ref":
                 options["serial_ref"] = True
                 index += 1
+            elif key == "-bypass":
+                options["bypass"] = True
+                index += 1
             elif key == "-sa":
                 index += 1
             elif key == "-tf":
@@ -320,6 +323,8 @@ proc {name} {{args}} {{
                     "CONFIG",
                     "INVALID_OPTION",
                 )
+        if options.get("bypass") and not scan:
+            raise ShellError("run_atpg -bypass needs -scan", "CONFIG", "INVALID_OPTION")
         return self.session.run_atpg(
             scan=scan, transition_model=transition_model, **options
         )
@@ -385,9 +390,11 @@ proc {name} {{args}} {{
         return self.session.check_scan(structural_only=structural_only)
 
     def _status(self, args: list[str]) -> Any:
-        if args not in ([], ["-scan"]):
-            raise ShellError("usage: status ?-scan?", "CONFIG", "INVALID_OPTION")
-        return self.session.status(scan=args == ["-scan"])
+        if args not in ([], ["-scan"], ["-scan", "-bypass"]):
+            raise ShellError(
+                "usage: status ?-scan ?-bypass??", "CONFIG", "INVALID_OPTION"
+            )
+        return self.session.status(scan="-scan" in args, bypass="-bypass" in args)
 
     def _report(self, args: list[str]) -> Any:
         if args:

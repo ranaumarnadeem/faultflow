@@ -107,8 +107,8 @@ Hierarchical compression, IJTAG static control and boundary scan are in; these p
 not, and are put off until asked for:
 
 - **Setting a generated wrapper's controls through the TAP.** A control that lives in a
-  generated wrapper, such as the compression bypass, is a pin. Tester programs, STIL and
-  the chip replay don't drive the bypass either.
+  generated wrapper, such as the compression bypass, is a pin (`sim --scan --bypass` runs
+  patterns through it).
 - **Broadcasting one set of channel pins to several identical blocks** to test them at
   once.
 - **A SoC's own scan compression together with `soc.dft`'s generated channel network**:

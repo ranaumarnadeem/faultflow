@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from faultflow.control_trace import Netlist, one_net, port_bits
+from faultflow.scan.bypass import BYPASS, bypass_manifest
 from faultflow.scan.stitch import SCAN_CELL_TYPES
 from faultflow.scan.tester_program import BLOCK_ACCESS, PLAIN_ACCESS
 from faultflow.wrap.errors import WrapError
@@ -407,8 +408,8 @@ def for_patterns(
 ) -> dict[str, Any]:
     """The manifest exported `patterns` are applied with: the chip's, its serial
     one when they are WS_EXTEST's (``access``), or its plain-pin one when they are
-    the EXTEST of a compressed or compacted block (:data:`PLAIN`). Every pattern
-    must agree."""
+    the EXTEST of a compressed or compacted block (:data:`PLAIN`) or go through the
+    compression bypass (``faultflow.scan.bypass``). Every pattern must agree."""
     accesses = {str(pattern.get("access", "")) for pattern in patterns}
     if len(accesses) > 1:
         raise WrapError(
@@ -418,6 +419,8 @@ def for_patterns(
         return serial_manifest(manifest, cell_map)
     if accesses == {PLAIN}:
         return plain_extest_manifest(manifest)
+    if accesses == {BYPASS}:
+        return bypass_manifest(manifest)
     blocks = {a for a in accesses if a.startswith(BLOCK_PREFIX)}
     if blocks and blocks == accesses:
         (access,) = blocks

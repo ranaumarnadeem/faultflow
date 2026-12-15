@@ -8,7 +8,12 @@ from collections.abc import Sequence
 from typing import Any, cast
 
 from faultflow.config import FaultflowConfig
-from faultflow.db import latest_campaign_id, summary
+from faultflow.db import (
+    CAMPAIGN_TYPE_SCAN_BYPASS,
+    SCAN_CAMPAIGN_TYPES,
+    latest_campaign_id,
+    summary,
+)
 from faultflow.db.sqlite import DEFAULT_POSSIBLE_CREDIT
 
 # The coverage schema ships with the package; resolve it relative to this file so
@@ -127,7 +132,7 @@ def _blackbox_boundary(
     are not."""
     if not blackbox_instances:
         return "opaque" if unknown_cells else "none"
-    scan = fp.get("campaign_type") in ("scan", "scan_extest")
+    scan = fp.get("campaign_type") in SCAN_CAMPAIGN_TYPES
     return "opaque" if scan else "pseudo_port"
 
 
@@ -159,6 +164,10 @@ def _policy(
         # credited this percent of a detection.
         policy["engine"] = engine
         policy["possible_credit_percent"] = possible_credit
+    if fp.get("campaign_type") == CAMPAIGN_TYPE_SCAN_BYPASS:
+        # Through the compression bypass: the chip as if it had no decompressor
+        # and no compactor.
+        policy["scan_access"] = "bypass"
     return policy
 
 
@@ -528,7 +537,7 @@ def _autombist_categories(
 
     netlist = cfg.netlist
     view = cfg.intermediate_dir / "scan_atpg_view.json"
-    if campaign_type == "scan" and view.exists():
+    if campaign_type in ("scan", "scan_bypass") and view.exists():
         netlist = view
     return category_coverage(
         conn,
@@ -791,6 +800,11 @@ def write_reports(
         txt.extend(
             [
                 "scan_mode:           true",
+                *(
+                    ["scan_access:         bypass (the compression bypass)"]
+                    if cfg.scan_bypass
+                    else []
+                ),
                 "excluded_faults:     scan-cell-internal, scan-path-only (Q->SDI)",
                 "",
             ]

@@ -53,6 +53,7 @@
           "additionalProperties": { "enum": ["x", "0"] }
         },
         "engine": { "enum": ["x"] },
+        "scan_access": { "enum": ["bypass"] },
         "possible_credit_percent": { "type": "number", "minimum": 0, "maximum": 100 }
       }
     },

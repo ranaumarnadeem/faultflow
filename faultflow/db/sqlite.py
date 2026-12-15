@@ -6,13 +6,16 @@ from typing import Any
 
 from faultflow.db.campaign import EXPECTED_USER_VERSION, SchemaError, require_v3_schema
 
+# The newest campaign type: a campaigns table whose CHECK has it has them all.
+_NEWEST_CAMPAIGN_TYPE = "'scan_bypass'"
+
 SCHEMA_V3 = """
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS campaigns (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     campaign_type TEXT NOT NULL
-        CHECK (campaign_type IN ('comb', 'scan', 'scan_extest')),
+        CHECK (campaign_type IN ('comb', 'scan', 'scan_extest', 'scan_bypass')),
     top TEXT NOT NULL,
     netlist_hash TEXT NOT NULL,
     cell_lib_hash TEXT NOT NULL,
@@ -243,11 +246,12 @@ def _is_legacy_schema(conn: sqlite3.Connection) -> bool:
 
 
 def _migrate_campaigns_constraint(conn: sqlite3.Connection) -> None:
-    """Rebuild campaigns table if its CHECK constraint predates scan_extest support."""
+    """Rebuild the campaigns table if its CHECK constraint predates a campaign type
+    (scan_extest, then scan_bypass)."""
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='campaigns'"
     ).fetchone()
-    if row is None or "'scan_extest'" in row[0]:
+    if row is None or _NEWEST_CAMPAIGN_TYPE in row[0]:
         return
     # SQLite cannot ALTER a CHECK constraint; rebuild the table in-place.
     # foreign_keys must be OFF to DROP a table that other tables reference.
@@ -257,7 +261,8 @@ def _migrate_campaigns_constraint(conn: sqlite3.Connection) -> None:
         "CREATE TABLE campaigns_new ("
         "    id INTEGER PRIMARY KEY AUTOINCREMENT,"
         "    campaign_type TEXT NOT NULL"
-        "        CHECK (campaign_type IN ('comb', 'scan', 'scan_extest')),"
+        "        CHECK (campaign_type IN"
+        "            ('comb', 'scan', 'scan_extest', 'scan_bypass')),"
         "    top TEXT NOT NULL,"
         "    netlist_hash TEXT NOT NULL,"
         "    cell_lib_hash TEXT NOT NULL,"
@@ -331,7 +336,7 @@ def _schema_is_current(conn: sqlite3.Connection) -> bool:
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='campaigns'"
     ).fetchone()
-    return row is not None and "'scan_extest'" in row[0]
+    return row is not None and _NEWEST_CAMPAIGN_TYPE in row[0]
 
 
 def record_sat_outcomes(

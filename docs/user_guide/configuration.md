@@ -643,10 +643,21 @@ these ports, as a flow without compression would. A wrapper chain of a pin-wrapp
 has one plain port, the `_ext` one, for EXTEST and the bypass alike (it loads from it
 while either pin is 1). `scan-compress` and `scan-compact` check the synthesized cells
 for every value of both pins, and the manifest records the heads, the pin and the tails
-(`compression.bypass`, `compaction.bypass_tails`). Tester programs, STIL and the chip
-replay do not drive the bypass yet: a compressed or compacted pattern holds the pin and
-every plain port at 0. With [scan on functional pins](#scan-on-functional-pins) the plain
-heads and tails are shared pins instead of new ports.
+(`compression.bypass`, `compaction.bypass_tails`). A compressed or compacted pattern holds
+the pin and every plain port at 0. With [scan on functional pins](#scan-on-functional-pins)
+the plain heads and tails are shared pins instead of new ports.
+
+`ff.py sim --scan --bypass` (the shell's `run_atpg -scan -bypass`) runs the scan test
+through these ports: the same patterns and the same verdict for every fault as on the chip
+without compression, so it also tests what no channel word can load and what the compactor
+hides. It is a campaign of its own beside the compressed one (`status --scan --bypass`),
+though each run writes the coverage report anew, with `scan_access: bypass` for this one.
+Its exported patterns carry `access: bypass`; `write-patterns` and `shell-coverage` take
+them, and the tester program holds the bypass pin at 1 -- a functional input named by
+`bypass_port` only while the chains shift, with the pattern's own value in the capture.
+A STIL file holds one kind of pattern: write the compressed and the bypass ones
+separately. `ff.py intest --bypass` does the same for a wrapped block. EXTEST needs no
+bypass; a SoC's own decompressor can't be bypassed yet.
 
 ### EXTEST of a compressed or compacted block
 

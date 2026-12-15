@@ -6,13 +6,23 @@ from typing import Any
 CAMPAIGN_TYPE_COMB = "comb"
 CAMPAIGN_TYPE_SCAN = "scan"
 CAMPAIGN_TYPE_SCAN_EXTEST = "scan_extest"
+CAMPAIGN_TYPE_SCAN_BYPASS = "scan_bypass"
+# Every scan campaign: the scan protocol's, whatever the chip's access.
+SCAN_CAMPAIGN_TYPES = (
+    CAMPAIGN_TYPE_SCAN,
+    CAMPAIGN_TYPE_SCAN_EXTEST,
+    CAMPAIGN_TYPE_SCAN_BYPASS,
+)
 EXPECTED_USER_VERSION = 10
 
 
-def campaign_type_of(scan: bool, test_mode: str) -> str:
+def campaign_type_of(scan: bool, test_mode: str, bypass: bool = False) -> str:
     """The campaign a run writes: a scan or a combinational one -- and the IEEE
     1500 wrapper's EXTEST a campaign of its own, beside the block's scan
-    campaign (INTEST or functional)."""
+    campaign (INTEST or functional), as is a scan test through the compression
+    bypass (``bypass``)."""
+    if scan and bypass:
+        return CAMPAIGN_TYPE_SCAN_BYPASS
     if scan and test_mode == "extest":
         return CAMPAIGN_TYPE_SCAN_EXTEST
     return CAMPAIGN_TYPE_SCAN if scan else CAMPAIGN_TYPE_COMB

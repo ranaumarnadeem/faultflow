@@ -95,6 +95,14 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run full-scan stuck-at ATPG on reduced pseudo-PI/PO view",
     )
+    bypass_help = (
+        "Through the compression bypass ([compression] / [compaction] bypass): the "
+        "chains loaded and unloaded by their plain pins, as without compression; a "
+        "campaign of its own, beside the compressed one"
+    )
+    sim.add_argument(
+        "--bypass", action="store_true", help=f"{bypass_help} (requires --scan)"
+    )
     sim.add_argument(
         "--serial-ref",
         action="store_true",
@@ -187,6 +195,7 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     add_wrapper_mode_opts(intest)
+    intest.add_argument("--bypass", action="store_true", help=bypass_help)
 
     extest = sub.add_parser(
         "extest",
@@ -444,6 +453,11 @@ def _parser() -> argparse.ArgumentParser:
             "Read status from the scan campaign in "
             "output/<top>/.faultflow/faultflow.sqlite"
         ),
+    )
+    status.add_argument(
+        "--bypass",
+        action="store_true",
+        help="With --scan: the campaign run through the compression bypass",
     )
 
     scan = sub.add_parser("scan", help="Insert generic scan chains")
@@ -1024,6 +1038,12 @@ def main(argv: list[str] | None = None) -> int:
                 "target_coverage": args.target_coverage,
                 "scan": args.scan,
             }
+            if args.bypass:
+                import dataclasses
+
+                if not args.scan:
+                    parser.error("--bypass requires --scan")
+                cfg = dataclasses.replace(cfg, scan_bypass=True)
             if args.export_patterns is not None:
                 sim_kwargs["export_patterns"] = args.export_patterns
             if args.ext is None:
@@ -1039,7 +1059,11 @@ def main(argv: list[str] | None = None) -> int:
                 0.0 < args.target_coverage <= 100.0
             ):
                 parser.error("-t must be in (0, 100]")
-            mode_cfg = dataclasses.replace(cfg, test_mode=args.command)
+            mode_cfg = dataclasses.replace(
+                cfg,
+                test_mode=args.command,
+                scan_bypass=bool(getattr(args, "bypass", False)),
+            )
             mode_kwargs: dict[str, object] = {
                 "purge": args.purge,
                 "clean": args.clean,
@@ -1051,6 +1075,12 @@ def main(argv: list[str] | None = None) -> int:
                 mode_kwargs["export_patterns"] = args.export_patterns
             print(service.run_atpg(mode_cfg, **mode_kwargs).message)
         elif args.command == "status":
+            if args.bypass:
+                import dataclasses
+
+                if not args.scan:
+                    parser.error("--bypass requires --scan")
+                cfg = dataclasses.replace(cfg, scan_bypass=True)
             print(service.status(cfg, scan=args.scan).message)
         elif args.command == "scan":
             run_techmap = args.techmap
