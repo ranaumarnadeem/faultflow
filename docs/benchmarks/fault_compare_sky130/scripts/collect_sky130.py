@@ -1,4 +1,4 @@
-"""Print the README tables from results.log: python3 collect.py ../logs/results.log"""
+"""Print the README tables: python3 collect_sky130.py ../logs/results.log"""
 
 import re
 import statistics
@@ -24,11 +24,7 @@ def load(path):
                 raise SystemExit(f"failed run: {line.strip()}")
             runs[tool, design, int(rep)] = fields
     missing = [
-        (t, d, r)
-        for t in TOOLS
-        for d in DESIGNS
-        for r in REPS
-        if (t, d, r) not in runs
+        (t, d, r) for t in TOOLS for d in DESIGNS for r in REPS if (t, d, r) not in runs
     ]
     if missing:
         raise SystemExit(f"missing runs: {missing}")

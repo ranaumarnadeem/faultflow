@@ -172,9 +172,12 @@ def rebuild_network(access: AutombistTestAccess) -> tuple[Any, Any]:
     expected = [
         None if ins.sib is None else sib_of.get(ins.sib) for ins in access.instruments
     ]
-    if [slot_name(node) for node in graph.chain] != expected:
+    # Every slot is a SIB: none of these instruments is always on.
+    chain: list[Any] = list(graph.chain)
+    rebuilt = [slot_name(node) for node in chain]
+    if rebuilt != expected:
         raise AutombistJtagError(
             "the IJTAG network rebuilt from the manifest is not the one in the "
-            f"netlist: SIBs {[slot_name(node) for node in graph.chain]} vs {expected}"
+            f"netlist: SIBs {rebuilt} vs {expected}"
         )
     return graph, root

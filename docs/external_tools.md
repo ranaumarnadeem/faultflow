@@ -208,9 +208,9 @@ plays the network-integrity program a production flow uses -- IDCODE, the instru
 register's capture and length, BYPASS and every unimplemented opcode, every TAP state
 transition with each TAP register held in Pause at 0 and at 1, each SIB opened alone, the
 network held still under SAMPLE/PRELOAD and through Pause, each control TDR written and
-read back, a TMS reset -- through the TAP of the scanned netlist, grades the scan
-campaign's faults at TDO, and reports the credit beside the scan coverage (`jtag` and
-`combined`, per category too). The program is built by warptap's
+read back, and held while its gate is shut, a TMS reset -- through the TAP of the scanned
+netlist, grades the scan campaign's faults at TDO, and reports the credit beside the scan
+coverage (`jtag` and `combined`, per category too). The program is built by warptap's
 `build_integrity_program` from the network the manifest describes, or the one a chip's
 netlist holds (it needs warptap with `warptap.tap_integrity`), or read from a
 `warptap-tck-program` file. What it leaves

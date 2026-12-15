@@ -96,9 +96,9 @@ def test_a_program_file_reaching_the_network_another_way_is_refused(
     ijtag = _access(network_instruction="IJTAG_ACCESS", network_opcode=IJTAG_ACCESS)
     with pytest.raises(JtagError, match=r"with EXTEST, the manifest's TAP with "):
         _program(cfg, PROGRAM, ijtag)
-    assert len(_program(cfg, PROGRAM, _access())) == 1483
-
     data = json.loads(PROGRAM.read_text(encoding="utf-8"))
+    assert len(_program(cfg, PROGRAM, _access())) == len(data["tms"])
+
     data["tap"]["ijtag_access_opcode"] = IJTAG_ACCESS
     own = tmp_path / "ijtag.json"
     own.write_text(json.dumps(data), encoding="utf-8")

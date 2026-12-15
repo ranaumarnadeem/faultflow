@@ -64,6 +64,6 @@ Wall time in seconds, mean of three runs. A range is the spread over the runs.
   5.5 and 10.7 s, and s1423 took 17.2, 10.1 and 11.0 s. Its CPU time varied by
   under 4% in total.
 
-`python3 scripts/collect.py logs/results.log` recomputes these numbers. In a
-FaultFlow line of `results.log`, the second `detected=` is the undetected count:
+`python3 scripts/collect_sky130.py logs/results.log` recomputes these numbers. In
+a FaultFlow line of `results.log`, the second `detected=` is the undetected count:
 `run.sh` matched the end of `undetected=`.

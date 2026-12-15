@@ -294,7 +294,7 @@ an input cell, so every pin of the chip is observed, as IEEE 1149.1 asks. If you
 while it holds the chip in reset. A port that
 clocks flops after synthesis but has an ordinary cell is refused: list it under `clocks`
 (every memory's clock too). It needs warptap with clock cells
-(`build_bsr_plan(observe_clocks=...)`, warptap's `dev` after 0.0.7).
+(`build_bsr_plan(observe_clocks=...)`, warptap 0.0.8 or later).
 
 The register is warptap's two-state one: no tri-state buffer (the two-valued engine
 holds none), so TDO is driven low outside the shift states, which the BSDL states. Each
