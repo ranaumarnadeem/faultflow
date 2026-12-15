@@ -193,21 +193,22 @@ COMMAND_HELP = {
     "autombist_generate": CommandHelp(
         "Project",
         "autombist_generate -config PATH -out PATH [-autombist_cmd CMD] "
-        "[-algo NAME] (-liberty PATH -cell_lib PATH | -pdk NAME "
+        "(-liberty PATH -cell_lib PATH | -pdk NAME "
         "-std_cell_library NAME [-extra_libraries LIB,...] [-pdk_root PATH]) "
         "[-test_access [-scan_tap]]",
-        "Generate a FaultFlow synthesis from an autoMBIST manifest",
-        "Runs `autombist generate --emit-manifest` (or the command given by "
-        "-autombist_cmd, e.g. 'python3 -m autombist.cli'; -algo passes its "
-        "--algo, e.g. march-raw, autoMBIST's default otherwise), synthesizes each "
-        "distinct test-instrument instance standalone plus the wrapper glue "
-        "(memories and instruments as blackboxes), splices the real block "
-        "netlists back in, and loads the composed design into this session "
+        "Run autoMBIST's spec flow and synthesize the MBIST design it builds",
+        "Runs `autombist generate <-config> --out <-out>` on the MBIST spec "
+        "(mbist.yml, which picks each controller's test; or the command given by "
+        "-autombist_cmd, e.g. 'python3 -m autombist.cli'), elaborates the MBIST "
+        "top it writes, synthesizes each distinct instrument module standalone "
+        "plus the glue (memories and instruments as blackboxes), splices the real "
+        "block netlists back in, and loads the composed design into this session "
         "with each memory instance declared blackbox -- run_atpg works "
         "afterward with no further setup. Also writes a `.ofs` for later "
-        "standalone use with `ff.py sim`. -test_access first runs `autombist "
-        "wrap-test-access`, which puts the control/status ports behind a JTAG "
-        "TAP and an IJTAG network, and synthesizes that wrapped design; its "
+        "standalone use with `ff.py sim`. -test_access then runs `autombist "
+        "add_jtag` on the jtag.yml generate wrote, which puts the controllers' "
+        "control/status ports behind a JTAG TAP (and an IJTAG network), and "
+        "synthesizes the chip it records (jtag/chip.json); its "
         "clocks (the MBIST clock and tck) are declared in the session, and "
         "the TAP and the IJTAG network are test instruments, so they are kept "
         "out of scan, held in reset (trst_n and tck at 0), leaving one clock "
@@ -216,8 +217,9 @@ COMMAND_HELP = {
         "their own (add_scan -chains 2), graded by scan ATPG. The libraries are "
         "a Liberty and a cell map, or a PDK's standard-cell library (and extra "
         "libraries whose cells the design instantiates), as [design] names them.",
-        "autoMBIST installed and reachable via -autombist_cmd (or on PATH); "
-        "for -test_access, warptap importable by autoMBIST.",
+        "autoMBIST with its spec flow (generate mbist.yml, add_jtag) reachable via "
+        "-autombist_cmd (or on PATH); for -test_access, warptap importable by "
+        "autoMBIST.",
         "autombist_generate -config mbist.yml -out build -liberty "
         "cells/sky130/sky130_fd_sc_hd__tt_025C_1v80.lib -cell_lib "
         "cells/sky130/sky130_fd_sc_hd.json",

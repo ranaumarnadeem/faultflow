@@ -89,14 +89,21 @@ python3 ff.py autombist-generate --config mbist.yml --out build \
     --cell-lib cells/sky130/sky130_fd_sc_hd.json
 ```
 
-This runs `autombist generate --emit-manifest` (`--autombist-cmd` names another command,
-e.g. `'python3 -m autombist'`; `--algo` picks the MBIST algorithm, e.g. `march-raw`,
-autoMBIST's default otherwise), then builds the design from the manifest: every distinct
-instrument synthesized once on its own, the wrapper synthesized with the instruments and
-the memory as blackboxes, and the instruments' netlists spliced back in. It writes the
-composed netlist and a `.ofs` for it: `[blackbox] instances` names the memories, and
-`[autombist] manifest` names the manifest. The Tcl shell's `autombist_generate` does the
-same and loads the design into the session.
+This runs autoMBIST's spec flow: `autombist generate mbist.yml --out build`
+(`--autombist-cmd` names another command, e.g. `'python3 -m autombist.cli'`), which
+writes every controller the spec names (each with its `manifest.json`), the MBIST top,
+`jtag.yml` and `build.json`. The spec picks each controller's test; `--algo` is refused.
+faultflow then elaborates the MBIST top as autoMBIST's `add_jtag` would, without a TAP
+(`build/autombist_elaborated/<top>_elaborated.v`, recorded with its SHA-256 and
+`build.json` in `build_record.json` beside it), and builds the design from it: every
+distinct controller module (parameter-specialized, `$paramod$<hash>\march_c_top`, used
+verbatim) synthesized once on its own, the rest -- the MBIST top and the controllers'
+wrappers -- as glue with the controllers and the memories as blackboxes, and the
+controllers' netlists spliced back in; each memory is a blackbox named under its
+wrapper's instance (`u_mbist1.u_mem_ram0`), with the stub its manifest names. It writes
+the composed netlist and a `.ofs` for it: `[blackbox] instances` names the memories, and
+`[autombist] manifest` names the build record. The Tcl shell's `autombist_generate` does
+the same and loads the design into the session.
 
 Instead of `--liberty` and `--cell-lib`, a PDK's library can be named as an `.ofs`
 names it: `--pdk sky130A --std-cell-library sky130_fd_sc_hd`, with
@@ -109,30 +116,23 @@ they reach is masked (`[blackbox] output_value`), and a fault only a memory pin 
 reveal counts as `blackbox_unresolved`.
 
 **JTAG access (`--test-access`, `-test_access` in the shell).** autoMBIST then also runs
-`wrap-test-access --manifest <dir> --emit-icl`, which puts the design's control and
-status ports behind a JTAG TAP and an IJTAG network (one SIB per port, one TDR bit per
-port bit; it needs the [warptap](https://github.com/ranaumarnadeem/warptap) package). The
-control ports (`test_mode`, `bist_start`, ...) become JTAG-only: their pins are left
-without fanout. The status ports stay readable at their pins. faultflow builds the wrapped
-design from the manifest's `test_access` block alone: each distinct module of the wrapped
-netlist is synthesized once — including the parameter-specialized
-`$paramod$<hash>\march_c_top`, used verbatim — and spliced into every instance of it.
-The glue's own non-library cells must be exactly the listed instances.
+`add_jtag build/jtag.yml`, which puts the controllers' control and status ports behind a
+JTAG TAP -- an IJTAG network (a SIB per branch and per port, one TDR bit per port bit),
+or with `access: jtag` in `jtag.yml` plain JTAG (a data register per branch behind an
+instruction of its own) -- and records the chip in `build/jtag/chip.json` (it needs the
+[warptap](https://github.com/ranaumarnadeem/warptap) package). `jtag.yml` is the one
+`generate` proposed; to review or edit it first, run autoMBIST yourself and pass the chip
+with `--chip`. The control ports (`test_mode`, `bist_start`, ...) become JTAG-only: their
+pins are left without fanout. The status ports stay readable at their pins.
 
-**A chip from autoMBIST's spec flow (`--chip`).** Newer autoMBIST builds a chip with
-`autombist generate mbist.yml` and `autombist add_jtag jtag.yml` and writes no
-`test_access` block: every controller's `manifest.json` has `"test_access": null`.
-`ff.py autombist-generate --chip out/jtag/chip.json --out build --liberty ... --cell-lib
-...` synthesizes that chip without running autoMBIST. It builds the same plan from what
-autoMBIST recorded: `chip.json` (the netlist and its SHA-256, the access -- `ijtag`, or
-plain `jtag` with a data register per branch -- the network's branches, the TAP's IDCODE,
-IR length and instructions), `build.json` (each controller's wrapper and pins), each
-controller's `manifest.json` (its memories with their stubs, its controller and repair
-logic), and the netlist itself, read with Yosys. Every warptap cell (`tap_core` or
-`tap_core_tdr`, `sib_cell`, `scan_mux_cell`, the WRITE and READ bit cells,
-`tck_reset_sync`) and every controller instance is synthesized once per module from the
-netlist; the controllers' wrappers flatten into the glue, so a memory is a blackbox named
-under its wrapper's instance (`u_mbist1.u_mem_ram0`). A wrapped port is the set of bit
+faultflow builds the chip from what autoMBIST recorded: `chip.json` (the netlist and its
+SHA-256, the access, the network's branches, the TAP's IDCODE, IR length and
+instructions), `build.json` (each controller's wrapper and pins), each controller's
+`manifest.json` (its memories with their stubs, its controller and repair logic), and the
+netlist itself, read with Yosys. Every warptap cell (`tap_core` or `tap_core_tdr`,
+`sib_cell`, `scan_mux_cell`, the WRITE and READ bit cells, `tck_reset_sync`) and every
+controller instance is synthesized once per module from the netlist, and the
+controllers' wrappers flatten into the glue as above. A wrapped port is the set of bit
 cells that carry one port name in the `warptap_*` attributes `add_jtag` puts on them
 (behind that port's SIB, or in its branch's register with plain JTAG): its role is the
 cells' type, its width their count, its bits numbered from 0 without a gap, and it must be
@@ -142,7 +142,18 @@ attributes ("the warptap attributes are missing: use the netlist add_jtag wrote"
 that rewrote the netlist may have dropped them, and a cell's role is never guessed from
 its instance name. `[autombist] manifest` in the `.ofs` names the `chip.json`. `ff.py
 jtag` doesn't rebuild such a chip's network yet: it refuses a network with branch SIBs
-(pass `--program`) and a plain-JTAG chip. `--chip` takes no `--test-access` or `--algo`.
+(pass `--program`) and a plain-JTAG chip.
+
+**A chip autoMBIST already built (`--chip`).** `ff.py autombist-generate --chip
+build/jtag/chip.json --out ff --liberty ... --cell-lib ...` builds a chip as above without
+running autoMBIST, e.g. after editing `jtag.yml` and rerunning `add_jtag`. It takes no
+`--test-access`.
+
+**Older autoMBIST (`test_access` block).** A `manifest.json` that autoMBIST's removed
+`wrap-test-access` wrapped holds a `test_access` block, which faultflow still reads (e.g.
+as `[autombist] manifest`): each distinct module of the wrapped netlist is synthesized
+once and spliced into every instance of it, and the glue's own non-library cells must be
+exactly the listed instances.
 
 **Test instruments are tested by their own programs, not by scan ATPG.** The TAP, the
 SIBs and the TDRs are test instruments: an industrial flow tests them through TCK with an

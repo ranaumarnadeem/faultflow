@@ -633,7 +633,8 @@ def test_autombist_generate_chip_synthesizes_the_chip_it_is_given(
         raise AssertionError("--chip runs no autoMBIST")
 
     monkeypatch.setattr(autombist, "synthesize_from_manifest", fake_synthesize)
-    monkeypatch.setattr(autombist, "invoke_autombist_generate", no_autombist)
+    monkeypatch.setattr(autombist, "invoke_autombist_spec_generate", no_autombist)
+    monkeypatch.setattr(autombist, "invoke_autombist_add_jtag", no_autombist)
     rc = main(
         [
             "autombist-generate",
@@ -661,7 +662,7 @@ def test_autombist_generate_chip_synthesizes_the_chip_it_is_given(
         (["--config", "x.yml", "--chip", str(IJTAG_CHIP)], ["not allowed with"]),
         ([], ["--config", "--chip", "required"]),
         (["--chip", str(IJTAG_CHIP), "--test-access"], ["--test-access", "--chip"]),
-        (["--chip", str(IJTAG_CHIP), "--algo", "march-c"], ["--algo", "--chip"]),
+        (["--chip", str(IJTAG_CHIP), "--algo", "march-c"], ["--algo", "mbist.yml"]),
     ],
 )
 def test_autombist_generate_takes_a_config_or_a_chip(
