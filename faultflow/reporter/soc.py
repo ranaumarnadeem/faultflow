@@ -4,7 +4,9 @@ block's INTEST and the SoC's EXTEST, each fault counted once by its identities
 
 Unlike `reporter/unified.py`, which shows scan and combinational campaigns side by
 side without adding them, this report adds its scopes: they own disjoint fault
-sets, and every fault one leaves to another is graded there or accounted for.
+sets, and every fault one leaves to another is graded there or accounted for. A SoC
+whose TAP is graded (``soc.test_access``) also has a ``combined`` number: the TAP's
+faults with scan's.
 """
 
 from __future__ import annotations
@@ -48,6 +50,26 @@ def soc_report_dict(chip: ChipCoverage) -> dict[str, object]:
             for scope in chip.scopes
         ],
         "guards": chip.guards,
+        **_tap_blocks(chip),
+    }
+
+
+def _tap_blocks(chip: ChipCoverage) -> dict[str, object]:
+    """The ``jtag`` and ``combined`` blocks of a SoC whose TAP is graded."""
+    if chip.tap is None or chip.combined is None:
+        return {}
+    denominator, detected = chip.combined
+    return {
+        "jtag": {
+            "owned": chip.tap.owned,
+            "owned_detected": chip.tap.owned_detected,
+            "also_detected": chip.tap.also_detected,
+        },
+        "combined": {
+            "denominator": denominator,
+            "detected": detected,
+            "coverage_percent": 100.0 * detected / denominator,
+        },
     }
 
 
@@ -114,6 +136,18 @@ def write_soc_report(chip: ChipCoverage, out_dir: Path) -> tuple[Path, Path]:
             f"{_percent(scope.coverage_percent):>9s}  {scope.handoff:6d}  "
             f"{scope.excluded:6d}  {scope.total:6d}"
         )
+    if chip.tap is not None and chip.combined is not None:
+        denominator, detected = chip.combined
+        lines += [
+            "",
+            "with the TAP (its integrity program, on the faults scan leaves to JTAG):",
+            f"  TAP faults:       {chip.tap.owned}",
+            f"  detected:         {chip.tap.owned_detected}",
+            f"  scan's, detected by it alone: {chip.tap.also_detected}",
+            f"  denominator:      {denominator}",
+            f"  detected:         {detected}",
+            f"  coverage_percent: {_percent(100.0 * detected / denominator)}",
+        ]
     lines += ["", "guards:"]
     lines += [f"  {key}: {value}" for key, value in chip.guards.items()]
     txt_path = out_dir / "soc_coverage.rpt"

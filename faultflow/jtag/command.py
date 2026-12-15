@@ -17,6 +17,10 @@ that TAP, and that reset is pulsed during the program's TRST lead-in. A
 ``boundary_register`` in it makes the program a version 2 one, which drives the
 chip's inputs and checks its outputs too.
 
+A SoC a project composed (``ff.py project``) has the TAP of ``soc.test_access``: its
+program is the one the build wrote for it, its chip reset the project's, and the
+campaign graded is the SoC's EXTEST.
+
 With [simulation] engine = x, the BIST run mbist-insert wrote (the manifest's
 ``bist_program``, or [jtag] mbist_program) is graded as well, on the faults the
 integrity program doesn't detect, the memories' outputs unknown. The two-valued
@@ -145,10 +149,35 @@ def _unknown_nets(cfg: FaultflowConfig, netlist: Path, top: str) -> list[int]:
     return list(instance_output_nets(module, cfg.blackbox_x_instances))
 
 
-def _require_scan_campaign(conn: Any) -> int:
+class _SocTap(NamedTuple):
+    """The TAP a project put into its SoC (faultflow.project.tap_access): the program
+    that tests it, and the chip reset its registers also clear on."""
+
+    program: Path
+    reset: ChipReset
+
+
+def _soc_tap(manifest: Mapping[str, Any]) -> _SocTap | None:
+    """The scan manifest's SoC TAP (its wrapper's ``access``), if it has one."""
+    access = (manifest.get("wrapper") or {}).get("access")
+    if not isinstance(access, dict):
+        return None
+    if "program" not in access:
+        raise JtagError(
+            "the SoC was built before its TAP had a test program: run ff.py project "
+            "again"
+        )
+    reset = access["reset"]
+    return _SocTap(
+        Path(str(access["program"])),
+        ChipReset(str(reset["port"]), 0 if reset["active_low"] else 1),
+    )
+
+
+def _require_scan_campaign(conn: Any, campaign_type: str) -> int:
     from faultflow.db.campaign import latest_campaign_id
 
-    campaign_id = latest_campaign_id(conn, "scan")
+    campaign_id = latest_campaign_id(conn, campaign_type)
     if campaign_id is None:
         raise JtagError("no scan campaign: run 'ff.py sim --scan' first")
     run = conn.execute(
@@ -340,9 +369,11 @@ def _build_setup(
     netlist: Path,
     access: AutombistTestAccess | None,
     program: TckProgram,
+    soc_tap: _SocTap | None = None,
 ) -> JtagSetup:
-    """The X-isolation proof of ``netlist`` for ``program``: its holds, and for a
-    version 2 program its pins."""
+    """The X-isolation proof of ``netlist`` for ``program``: its holds, the chip reset
+    it pulses (the manifest's, or the SoC's TAP's), and for a version 2 program its
+    pins."""
     from faultflow.scan.cell_map import resolve_scan_cell_map
 
     manifest = json.loads(cfg.scan_manifest_path.read_text(encoding="utf-8"))
@@ -365,7 +396,7 @@ def _build_setup(
         holds=dict(jcfg.hold),
         unsupported=cfg.simulation.unsupported_cells,
         blackbox_instances=list(cfg.blackbox_instances),
-        chip_reset=chip_reset_of(access),
+        chip_reset=chip_reset_of(access) if soc_tap is None else soc_tap.reset,
         drive=drive,
         observe=observe,
         clocks=_clock_pins(access, drive),
@@ -423,8 +454,11 @@ def _program(
     cfg: FaultflowConfig,
     program_path: Path | None,
     access: AutombistTestAccess | None,
+    soc_tap: _SocTap | None = None,
 ) -> TckProgram:
     path = program_path or cfg.jtag.program
+    if path is None and soc_tap is not None:
+        path = soc_tap.program
     if path is not None:
         program = load_program(path)
         expected = None if access is None else network_access_opcode(access)
@@ -502,7 +536,7 @@ def run_jtag(
 ) -> JtagOutcome:
     """Grade, record and report; see the module docstring."""
     from faultflow.config import resolve_sim_threads
-    from faultflow.db import connect
+    from faultflow.db import campaign_type_of, connect
     from faultflow.reporter.coverage import write_reports
     from faultflow.runner.runner import _load_core
     from faultflow.scan.cell_map import resolve_scan_cell_map
@@ -531,9 +565,10 @@ def run_jtag(
     manifest = json.loads(cfg.scan_manifest_path.read_text(encoding="utf-8"))
     netlist = Path(str(manifest["generic_json"]))
     cell_map = resolve_scan_cell_map(cfg)
-    access = _test_access(cfg)
+    soc_tap = _soc_tap(manifest)
+    access = None if soc_tap is not None else _test_access(cfg)
     try:
-        program = _program(cfg, program_path, access)
+        program = _program(cfg, program_path, access, soc_tap)
     except JtagProgramError as exc:
         raise JtagError(str(exc)) from exc
     if export is not None:
@@ -541,7 +576,9 @@ def run_jtag(
             json.dumps(program.to_json(), indent=1) + "\n", encoding="utf-8"
         )
     with connect(cfg.db_path) as conn:
-        campaign_id = _require_scan_campaign(conn)
+        campaign_id = _require_scan_campaign(
+            conn, campaign_type_of(True, str(cfg.test_mode), cfg.scan_bypass)
+        )
         cfg = _on_campaign_engine(conn, campaign_id, cfg)
     # The scan campaign's graph policy ("+x" on the X engine, whose x/z bits are
     # unknown).
@@ -560,7 +597,7 @@ def run_jtag(
     for played in (program, mbist):
         if played is None:
             continue
-        setup = _build_setup(core, cfg, netlist, access, played)
+        setup = _build_setup(core, cfg, netlist, access, played, soc_tap)
         # The tester drives each inout pad through a driver of its own, in a graph
         # that has it ("+io"): the same sites as the campaign's, other indices.
         policy = (

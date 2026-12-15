@@ -486,8 +486,10 @@ class FlowService:
         """Build the SoC of a faultflow_project_v2 project, run each block's INTEST
         and the SoC's EXTEST (its patterns exported to `export_patterns` when
         given; with `bypass`, through the bypass of the SoC's own scan
-        compression), then aggregate the chip number."""
+        compression), then aggregate the chip number; then grade the TAP
+        soc.test_access puts into it, and add its faults."""
         from faultflow.config import load_config
+        from faultflow.jtag.command import run_jtag
         from faultflow.project.manifest import load_soc_project
         from faultflow.project.soc_flow import (
             project_output,
@@ -515,6 +517,20 @@ class FlowService:
         )
         chip = soc_chip_coverage(project, scopes)
         json_path, txt_path = write_soc_report(chip, out_dir)
+        tap = ""
+        if project.soc.test_access is not None:
+            if scopes.soc.fault_model.model == "stuck_at":
+                # The report above stands should the TAP's grade fail.
+                log.info("tap start  name=%s", project.name)
+                graded = run_jtag(scopes.soc)
+                log.info("tap done  %s", graded.message(scopes.soc.top))
+                chip = soc_chip_coverage(project, scopes)
+                json_path, txt_path = write_soc_report(chip, out_dir)
+            else:
+                tap = " tap=not_graded(its program tests stuck-at faults)"
+        if chip.combined is not None:
+            denominator, detected = chip.combined
+            tap = f" with_tap={100.0 * detected / denominator:.3f}%"
         log.info(
             "project done  name=%s chip_coverage=%s",
             project.name,
@@ -535,7 +551,7 @@ class FlowService:
             (
                 f"project complete name={project.name} scopes={len(chip.scopes)} "
                 f"chip_denominator={chip.chip_denominator} "
-                f"chip_detected={chip.chip_detected} chip_coverage={cov} "
+                f"chip_detected={chip.chip_detected} chip_coverage={cov}{tap} "
                 f"report={txt_path} json={json_path}"
             ),
             artifacts={"soc_report": txt_path, "soc_json": json_path},

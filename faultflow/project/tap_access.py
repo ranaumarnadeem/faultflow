@@ -29,9 +29,10 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from faultflow.config import CompressionConfig
+from faultflow.config import CompressionConfig, JtagConfig
 from faultflow.control_trace import port_bits
 from faultflow.integrations.autombist import _quote, _run_yosys
+from faultflow.jtag.program import JtagProgramError, program_from_warptap
 from faultflow.mbist.access import control_steps
 from faultflow.mbist.jtag import (
     TAP_PORTS,
@@ -57,6 +58,8 @@ from faultflow.wrap.record import MODES
 # selects them: test instruments, tested by their own program, never by scan.
 PREFIX = "faultflow_access"
 NONSCAN_GLOB = f"{PREFIX}__*"
+# warptap's TAP has a 4-bit instruction register.
+IR_WIDTH = 4
 # A control's output of the host module.
 _OUT = "__faultflow_tdr"
 # What a control needs that is no SoC input, but could be a generated wrapper's.
@@ -292,12 +295,17 @@ def access_record(
     out: Path,
     exports: Mapping[str, int],
     selects: Mapping[str, int],
+    grading: JtagConfig,
 ) -> dict[str, Any]:
     """The SoC wrapper record's ``access``: each control's nets and per-mode values,
     the setup program that loads them in each mode, and the ICL and BSDL. With the
     compression bypass among the `exports`, also the mode's program that opens it;
     with the channel network's select, the INTEST program of each block in `selects`
-    (instance -> the select's value)."""
+    (instance -> the select's value).
+
+    Beside them the program that tests the TAP and its network themselves, warptap's for
+    the very network inserted (``program``, which ``ff.py project`` grades them with;
+    `grading`: its options, [jtag] margin and exhaustive_opcodes)."""
 
     def program(mode: str, control: str = "", value: int = 0) -> list[dict[str, Any]]:
         steps = control_steps(
@@ -335,6 +343,23 @@ def access_record(
         icl, bsdl = write_descriptions(jtag, spec.jtag, soc_top, out)
     except InsertError as exc:
         raise ProjectError(f"soc.test_access: {exc}") from exc
+    try:
+        integrity = program_from_warptap(
+            jtag.graph,
+            jtag.root,
+            ir_width=IR_WIDTH,
+            has_idcode=True,
+            idcode_value=jtag.idcode,
+            margin=grading.margin,
+            exhaustive_opcodes=grading.exhaustive_opcodes,
+            ijtag_access_opcode=jtag.opcode,
+        )
+    except JtagProgramError as exc:
+        raise ProjectError(f"soc.test_access: {exc}") from exc
+    tested_with = out / f"{soc_top}_tap_program.json"
+    tested_with.write_text(
+        json.dumps(integrity.to_json(), indent=1) + "\n", encoding="utf-8"
+    )
     return {
         "reset": {"port": spec.reset.port, "active_low": spec.reset.active_low},
         "controls": {
@@ -342,6 +367,7 @@ def access_record(
             for c in spec.controls
         },
         **record,
+        "program": str(tested_with),
         "icl": str(icl),
         "bsdl": str(bsdl),
     }

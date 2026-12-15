@@ -141,3 +141,67 @@ def test_a_scope_without_its_campaign_is_refused(tmp_path: Path) -> None:
     with pytest.raises(AggregateError, match="no scan_extest run"):
         aggregate_soc("soc2", [scope])
     assert sqlite3.connect(path)
+
+
+def _jtag_run(path: Path, detected: list[tuple[str, str]]) -> None:
+    """A grade of the integrity program on the one campaign of the database `path`
+    that detects the faults `detected`."""
+    from faultflow.jtag.store import ensure_tables
+
+    with connect(path) as conn:
+        ensure_tables(conn)
+        (campaign,) = conn.execute("SELECT MAX(id) FROM campaigns").fetchone()
+        run = conn.execute(
+            "INSERT INTO jtag_runs (campaign_id, run_key, program_digest, tests, "
+            "periods, graded, reset_path, holds) VALUES (?, 'k', 'd', '[]', 7, 5, 0, "
+            "'{}')",
+            (campaign,),
+        ).lastrowid
+        for key, fault_type in detected:
+            conn.execute(
+                "INSERT INTO jtag_detections (run_id, fault_id, test, period) "
+                "SELECT ?, id, 't', 0 FROM faults WHERE fault_site_key = ? AND "
+                "fault_type = ?",
+                (run, key, fault_type),
+            )
+        conn.commit()
+
+
+def test_the_taps_faults_join_the_combined_number_once(tmp_path: Path) -> None:
+    """The TAP's faults scan leaves to JTAG are added, but for one another scope
+    grades (a mode pin's stem, which is also the block's), and what JTAG detects beside
+    them counts as detected: an undetected fault of the SoC's EXTEST, and one scan took
+    for redundant."""
+    block = _block(
+        tmp_path,
+        "A",
+        [
+            ("net:1:stem", "sa0", "undetected", "none", False),
+            ("net:2:stem", "sa0", "detected", "none", False),
+        ],
+    )
+    faults: list[Fault] = [
+        ("net:9:stem", "sa0", "excluded", "jtag", False),  # A's net 1
+        ("net:20:stem", "sa0", "excluded", "jtag", False),
+        ("net:21:stem", "sa0", "excluded", "jtag", False),
+        ("net:22:stem", "sa0", "excluded", "jtag", True),
+        ("net:23:stem", "sa0", "undetected", "none", False),
+        ("net:24:stem", "sa0", "redundant", "none", False),
+        ("net:25:stem", "sa0", "redundant", "none", False),
+        ("net:26:stem", "sa0", "excluded", "clock", False),
+    ]
+    soc = _soc(tmp_path, faults, {"net:9:stem": [("A", "net:1:stem")]})
+    alone = aggregate_soc("soc2", [block, soc])
+    assert alone.tap is None and alone.combined is None
+    assert (alone.chip_denominator, alone.chip_detected) == (3, 1)
+    found = ("net:9:stem", "net:20:stem", "net:23:stem", "net:24:stem")
+    _jtag_run(soc.db_path, [(key, "sa0") for key in found])
+    chip = aggregate_soc("soc2", [block, soc])
+    # Scan's number is what it was.
+    assert (chip.chip_denominator, chip.chip_detected) == (3, 1)
+    assert chip.tap is not None
+    # Owned: nets 20 and 21, and net 24, which the program detects.
+    assert (chip.tap.owned, chip.tap.owned_detected) == (3, 2)
+    # Beside them: net 23, and A's net 1 through its SoC stem.
+    assert chip.tap.also_detected == 2
+    assert chip.combined == (6, 5)

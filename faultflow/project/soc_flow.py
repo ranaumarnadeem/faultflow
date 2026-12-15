@@ -150,8 +150,8 @@ def soc_scope(project: SocProject, base: FaultflowConfig, out: Path) -> Faultflo
     """The SoC's scope under `out`: its tests hold the inputs ``soc.hold`` names,
     beside the base config's ``[scan] hold``. With ``soc.test_access`` the inputs
     behind the TAP are no longer the chip's, so no hold names them; the TAP's own
-    holds are added, its cells run non-scan (faultflow.project.tap_access), and the
-    SoC's own channels keep clear of its pins."""
+    holds are added, its cells run non-scan (faultflow.project.tap_access), the SoC's
+    own channels keep clear of its pins, and [jtag]'s port names are its own."""
     hold = _static_holds(project, base)
     nonscan = base.scan.nonscan_cells
     access = project.soc.test_access
@@ -176,6 +176,10 @@ def soc_scope(project: SocProject, base: FaultflowConfig, out: Path) -> Faultflo
     )
     if access is not None:
         cfg = _clear_of_the_tap(cfg)
+        jtag = dataclasses.replace(
+            cfg.jtag, tck="tck", tms="tms", tdi="tdi", trst_n="trst_n", tdo="tdo"
+        )
+        cfg = dataclasses.replace(cfg, jtag=jtag)
     return dataclasses.replace(cfg, netlist=cfg.scan_json_path)
 
 
@@ -567,6 +571,7 @@ def _add_test_access(
         exports,
         # As the network numbers them (_build_dft).
         {instance: number for number, instance in enumerate(compressed)},
+        cfg.jtag,
     )
 
 

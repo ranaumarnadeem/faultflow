@@ -23,6 +23,28 @@
         }
       }
     },
+    "jtag": {
+      "description": "The SoC's TAP graded with its integrity program: the faults scan leaves to it that no scope grades, and scan's undetected faults it detects.",
+      "type": "object",
+      "required": ["owned", "owned_detected", "also_detected"],
+      "additionalProperties": false,
+      "properties": {
+        "owned": { "type": "integer", "minimum": 0 },
+        "owned_detected": { "type": "integer", "minimum": 0 },
+        "also_detected": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "combined": {
+      "description": "Scan and the TAP's program together.",
+      "type": "object",
+      "required": ["denominator", "detected", "coverage_percent"],
+      "additionalProperties": false,
+      "properties": {
+        "denominator": { "type": "integer", "minimum": 1 },
+        "detected": { "type": "integer", "minimum": 0 },
+        "coverage_percent": { "type": "number", "minimum": 0, "maximum": 100 }
+      }
+    },
     "scopes": {
       "type": "array",
       "items": {

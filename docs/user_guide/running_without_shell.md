@@ -266,14 +266,18 @@ is then a TDR and no pin of the chip. Each mode gets a second program that opens
 the patterns of a `--bypass` run start with.
 
 The TAP's faults are JTAG's (`excluded_jtag`), never graded by scan; where a control
-enters a boundary cell, the fault is the cell's and scan grades it, as with a pin.
+enters a boundary cell, the fault is the cell's and scan grades it, as with a pin. After
+EXTEST the project grades them as [`ff.py jtag`](#jtag) does a chip's: warptap's integrity
+program for the TAP and network it inserted (`<soc>_tap_program.json`, beside the ICL) is
+played through the composed SoC, with `[jtag]`'s `margin` and `exhaustive_opcodes`. The
+report then has a `jtag` block (the TAP's faults, and those detected) and a `combined`
+number with scan's; `chip` stays scan's alone. Stuck-at projects only.
 With `soc.dft` (below), `dft_sel` may be one of the `controls` in the same way: the network
 then reads a TDR as wide as the select, and the chip has no select pins. The modes'
 programs leave it at 0, and each compressed block gets an INTEST program of its own with
 its number, which its retargeted patterns start with.
 
-Not yet with a TAP: blocks a WSP controls, a block's test-mode input behind the TAP, and
-grading the TAP itself with `ff.py jtag` at SoC level.
+Not yet with a TAP: blocks a WSP controls, and a block's test-mode input behind the TAP.
 
 A block with scan compression or compaction is spliced as `scan-compress` and
 `scan-compact` left it: the glue instantiates it by the ports of its composed chip --
@@ -348,7 +352,8 @@ The run:
 
 It writes `output/<project>/soc_coverage.json` (`faultflow_soc_coverage_v2`) and
 `soc_coverage.rpt`: the chip number, and per scope the faults it owns (and
-detects), leaves to the other mode, and excludes, and its total.
+detects), leaves to the other mode, and excludes, and its total. With a graded TAP
+(`soc.test_access`) also `jtag` and `combined`, the chip number with the TAP's faults.
 
 A `faultflow_project_v1` manifest (the abstract wrapper's, with an `interconnect`)
 is refused, with what to write instead.
