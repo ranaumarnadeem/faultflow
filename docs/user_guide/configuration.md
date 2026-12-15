@@ -613,6 +613,7 @@ inserted, and `scan-compress` run afterwards builds it again around its new one.
 | `channel_port` | `tdi` / `tdo` | The name of the channel bus. It can't be a port the design already has, and `ff.py jtag` refuses a TAP pin's name. The `.ofs` `mbist-insert -c` writes for a chip with a TAP sets `comp_si` and `comp_so` unless yours sets them |
 | `bypass` | `false` | A bypass for plain scan patterns, see below. `[compression]`: the decompressor's pin and every chain's plain head; `[compaction]`: every chain's plain tail |
 | `bypass_port` | `comp_bypass` | `[compression]` only: the name of the bypass pin, a new input of the chip -- or, with [scan on functional pins](#scan-on-functional-pins), an input pin bit the chip has |
+| `bypass_setup` | (none) | `[compression]` only, with the [bypass behind the TAP](mbist.md#the-compression-bypass-behind-the-tap): the test setup program that opens it, which a `--bypass` run applies instead of `[scan] test_setup` |
 
 The decompressor takes a word of `channels` bits on every shift of a load, so a load
 is `channels` x (`warmup` + the longest chain's length) free bits and a compressed design

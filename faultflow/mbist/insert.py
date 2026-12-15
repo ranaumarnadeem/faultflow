@@ -132,6 +132,8 @@ class InsertResult:
     # With controls (mbist/access.py): the test setup program that writes them,
     # and the same write as PDL.
     setup: Path | None = None
+    # The program that writes an exported control's other value, by its port.
+    mode_setups: dict[str, Path] = field(default_factory=dict)
     controls: tuple[ControlSpec, ...] = ()
     access_pdl: Path | None = None
     # The design drives z somewhere (a tri-state pad): its synthesis maps the driver.
@@ -501,7 +503,14 @@ def mbist_insert(
     mbist-insert creates may be named after; `cells` are the Liberty files of
     the libraries whose cells the design instantiates. `tristate`: the design may
     drive a pad through a tri-state driver (the X engine models it)."""
-    from faultflow.mbist.access import access_insert, control_ports, write_access_files
+    from faultflow.mbist.access import (
+        access_insert,
+        control_ports,
+        control_summary,
+        export_ports,
+        mode_setups_summary,
+        write_access_files,
+    )
 
     spec = load_mbist_spec(spec_path)
     if not spec.memories:
@@ -642,6 +651,7 @@ def mbist_insert(
                 jtag=spec.jtag,
                 boundary=spec.boundary_scan,
             )
+        export_ports(modules[top], spec.controls)
 
     merged = work / f"{top}_mbist.json"
     merged.write_text(json.dumps(design.netlist), encoding="utf-8")
@@ -656,6 +666,7 @@ def mbist_insert(
 
     icl = bsdl = pdl = vectors = None
     setup: Path | None = None
+    modes: dict[str, Path] = {}
     access_pdl: Path | None = None
     bist_program: Path | None = None
     if jtag is not None and spec.jtag is not None:
@@ -664,7 +675,7 @@ def mbist_insert(
             jtag, program_memories, spec.schedule, top, out, icl=icl, bsdl=bsdl
         )
         if spec.controls:
-            setup, access_pdl = write_access_files(jtag, spec, top, out)
+            setup, access_pdl = write_access_files(jtag, spec, top, out, modes=modes)
     sdc = out / f"{top}_mbist.sdc"
     sdc.write_text(rtl_sdc(rtl.name, crossings(sdc_shells, jtag)), encoding="utf-8")
     manifest = out / "manifest.json"
@@ -716,10 +727,10 @@ def mbist_insert(
             "instruments": [p.name for p in jtag.ports],
         }
     if spec.controls:
-        summary["controls"] = [
-            {"port": c.port, "value": c.value} for c in spec.controls
-        ]
-        summary["jtag"].update(access_pdl=str(access_pdl), setup=str(setup))
+        summary["controls"] = [control_summary(c) for c in spec.controls]
+        summary["jtag"].update(
+            access_pdl=str(access_pdl), setup=str(setup), **mode_setups_summary(modes)
+        )
     if jtag is not None and jtag.boundary is not None:
         summary["boundary_scan"] = boundary_summary(jtag.boundary)
     report.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -740,6 +751,7 @@ def mbist_insert(
         program_memories=tuple(program_memories),
         schedule=spec.schedule,
         setup=setup,
+        mode_setups=modes,
         controls=spec.controls,
         access_pdl=access_pdl,
         has_tristate=has_tristate_driver(design.netlist),
@@ -1021,7 +1033,12 @@ def _synthesize_for_flow(
     """Synthesize the inserted design and write its .ofs: `<out>/<top>_mbist.ofs`,
     its outputs under `<out>/output`."""
     from faultflow.integrations.autombist import _clock_domains, access_nonscan_settings
-    from faultflow.mbist.ofs import nonscan_globs, scan_holds, write_inserted_ofs
+    from faultflow.mbist.ofs import (
+        compression_bypass_port,
+        nonscan_globs,
+        scan_holds,
+        write_inserted_ofs,
+    )
     from faultflow.mbist.synth import synthesize_inserted
 
     assert spec.reset is not None and result.manifest is not None
@@ -1062,6 +1079,13 @@ def _synthesize_for_flow(
                 f"the boundary register has a cell on {', '.join(clocked)}, which "
                 "clock(s) flops: list them in boundary_scan.clocks"
             )
+    bypass_port = compression_bypass_port(base)
+    if any(c.export and c.port == bypass_port and c.value for c in result.controls):
+        raise InsertError(
+            f"controls: {bypass_port} is the compression bypass ([compression] "
+            "bypass_port): its value is what the ordinary setup program writes, so it "
+            "must be 0, loading through the decompressor"
+        )
     return write_inserted_ofs(
         out / f"{result.top}_mbist.ofs",
         base,
@@ -1079,6 +1103,7 @@ def _synthesize_for_flow(
         tap=result.jtag is not None,
         scan_test_access=scan_tap,
         test_setup=result.setup,
+        mode_setups=result.mode_setups,
     )
 
 

@@ -343,7 +343,8 @@ COMMAND_HELP = {
         tcl_usage("insert-tap"),
         "Put a JTAG TAP into a chip's RTL",
         "With static controls behind it (-control PORT=VALUE: the port becomes an "
-        "IJTAG register, and the test setup program writes VALUE), an IEEE 1149.1 "
+        "IJTAG register, and the test setup program writes VALUE; -export_control "
+        "comp_bypass=0: a new register that is the compression bypass), an IEEE 1149.1 "
         "boundary-scan register (-boundary_scan), or both. It is mbist_insert without "
         "an insertion file: the file the flags stand for is written as "
         "<top>_tap.json in -out, to edit and run again with mbist_insert. With "

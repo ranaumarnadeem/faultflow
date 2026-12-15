@@ -761,7 +761,7 @@ same chip. [Placing test logic](hierarchy.md) says at which level to run them.
 
 ```bash
 python3 ff.py insert-tap --top <top> --source chip.v [--source ...] \
-    --reset rst_n --tck-max-mhz 20 [--control PORT=VALUE ...] \
+    --reset rst_n --tck-max-mhz 20 [--control PORT=VALUE ...] [--export-control NAME=VALUE ...] \
     [--boundary-scan] [--boundary-clock CLK ...] [-c chip.ofs]
 ```
 
@@ -775,6 +775,7 @@ the flags stand for is written to `<out>/<top>_tap.json`, to edit and run again.
 | `--reset PORT`, `--reset-active low\|high` | The chip reset (active low by default) |
 | `--tck-max-mhz N` | The fastest TCK the chip takes, for the BSDL |
 | `--control PORT=VALUE` | An input that becomes an IJTAG register, and what the test setup writes to it (repeatable) |
+| `--export-control NAME=VALUE` | A new one-bit register for a wrapper FaultFlow generates: `comp_bypass=0` puts the [compression bypass](mbist.md#the-compression-bypass-behind-the-tap) behind the TAP (repeatable) |
 | `--boundary-scan` | An IEEE 1149.1 register on the pins |
 | `--boundary-clock PORT`, `--boundary-exclude PORT` | Pins that are only observed, and pins without a cell (repeatable) |
 | `--idcode`, `--bsdl-entity` | The TAP's IDCODE and the BSDL's entity name |

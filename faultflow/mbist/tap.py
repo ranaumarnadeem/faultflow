@@ -31,15 +31,20 @@ def insertion_file(args: argparse.Namespace) -> dict[str, Any]:
             **tap_spec(args),
         }
         controls = pairs(args.control, "--control")
+        exported = pairs(args.export_control, "--export-control")
     except ValueError as exc:
         raise ConfigError(f"insert-tap: {exc}") from None
-    if controls:
-        data["controls"] = [{"port": p, "value": v} for p, v in controls.items()]
+    if controls or exported:
+        data["controls"] = [
+            *({"port": p, "value": v} for p, v in controls.items()),
+            *({"port": p, "value": v, "export": True} for p, v in exported.items()),
+        ]
     if boundary:
         data["boundary_scan"] = boundary
-    if not controls and not boundary:
+    if not controls and not exported and not boundary:
         raise ConfigError(
-            "insert-tap puts something on the TAP: --control, --boundary-scan or both"
+            "insert-tap puts something on the TAP: --control, --export-control or "
+            "--boundary-scan"
         )
     return data
 

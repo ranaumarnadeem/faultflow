@@ -287,6 +287,20 @@ def _channel_port(parser: ConfigParser, section: str, default: str) -> str:
     return _port_name(parser, section, "channel_port", default)
 
 
+def _setup_path(parser: ConfigParser, section: str, key: str) -> Path | None:
+    """A test setup program's file, which must hold one (scan.setup), or None."""
+    path = _optional_path(parser, section, key)
+    if path is not None:
+        from faultflow.scan.errors import ScanError
+        from faultflow.scan.setup import load_setup
+
+        try:
+            load_setup(path)
+        except ScanError as exc:
+            raise ConfigError(str(exc)) from exc
+    return path
+
+
 def _compression_config(parser: ConfigParser) -> "CompressionConfig":
     cfg = CompressionConfig(
         enabled=_bool(parser, "compression", "enabled", False),
@@ -301,6 +315,7 @@ def _compression_config(parser: ConfigParser) -> "CompressionConfig":
         bypass_port=_port_name(
             parser, "compression", "bypass_port", "comp_bypass", bit=True
         ),
+        bypass_setup=_setup_path(parser, "compression", "bypass_setup"),
     )
     if cfg.enabled:
         if not 1 <= cfg.channels <= 64:
@@ -554,8 +569,11 @@ class CompressionConfig:
     warmup: int | None = None
     # A bypass pin ``bypass_port`` (a new input of the composed chip): while 1, every
     # chain loads from a plain input port of its own, the decompressor out of the way.
+    # Or an output port of the scanned core: a control behind the TAP (mbist-insert's
+    # ``export``), which ``bypass_setup`` -- a test setup program -- sets to 1.
     bypass: bool = False
     bypass_port: str = "comp_bypass"
+    bypass_setup: Path | None = None
 
     @property
     def effective_ring_width(self) -> int:
@@ -967,15 +985,7 @@ def _parse_scan(parser: ConfigParser) -> ScanConfig:
             "[scan] golden_engine must be bit_parallel or scalar, "
             f"got '{golden_engine}'"
         )
-    test_setup = _optional_path(parser, "scan", "test_setup")
-    if test_setup is not None:
-        from faultflow.scan.errors import ScanError
-        from faultflow.scan.setup import load_setup
-
-        try:
-            load_setup(test_setup)
-        except ScanError as exc:
-            raise ConfigError(str(exc)) from exc
+    test_setup = _setup_path(parser, "scan", "test_setup")
     return ScanConfig(
         chains=_int(parser, "scan", "chains", 1),
         max_chain_length=_optional_int(parser, "scan", "max_chain_length"),
@@ -1302,7 +1312,7 @@ CONFIG_KEYS: dict[str, frozenset[str]] = {
         "test_mode_port share_scan_in share_scan_out share_scan_enable nonscan_cells "
         "hold shift_controls wrapper_chains test_setup scan_test_access golden_engine",
         "compression": "enabled channels scan_enable clock channel_port ring_width "
-        "warmup bypass bypass_port",
+        "warmup bypass bypass_port bypass_setup",
         "compaction": "enabled channels channel_port bypass",
         "clocks": "ports off groups",
         "blackbox": "instances output_value",

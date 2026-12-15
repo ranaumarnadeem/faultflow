@@ -11,8 +11,10 @@ each chain's plain pins and what holds the bypass pin
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Any, Mapping
 
+from faultflow.control_trace import Netlist
 from faultflow.scan.errors import ScanError
 from faultflow.scan.sharing import shared_scan_inputs
 
@@ -23,6 +25,73 @@ BYPASS = "bypass"
 def _entry(manifest: Mapping[str, Any], key: str) -> dict[str, Any]:
     entry = manifest.get(key)
     return entry if isinstance(entry, dict) and entry.get("enabled") else {}
+
+
+def select_behind_tap(manifest: Mapping[str, Any]) -> str | None:
+    """The bypass port when it is a control behind the TAP, an output of the core and
+    no pin of the chip; None for a pin, or without a bypass."""
+    compression = _entry(manifest, "compression")
+    if not compression.get("core_select"):
+        return None
+    return str(compression["bypass"]["select"])
+
+
+def core_select(
+    module: Mapping[str, Any],
+    cell_map: Mapping[str, Any],
+    port: str,
+    nonscan: Collection[str],
+) -> tuple[str, str] | None:
+    """The (cell, output pin) of the scanned core that drives its output port `port`,
+    when `port` is one -- a control behind the TAP (mbist-insert's ``export``) --
+    or None when it is no output of the core. ScanError for any other output, which the
+    composed chip would lose: the cell must be one of the `nonscan` flops, as a TDR
+    is, and the port one bit."""
+    found = module.get("ports", {}).get(port)
+    if found is None or found.get("direction") != "output":
+        return None
+    bits = found.get("bits", [])
+    if len(bits) == 1 and isinstance(bits[0], int):
+        driver = Netlist(module, cell_map).drivers.get(bits[0])
+        if driver is not None and driver[0] in nonscan:
+            return str(driver[0]), str(driver[1])
+    raise ScanError(
+        f"[compression] bypass_port: {port} is an output of the design, but no control "
+        "behind its TAP: one bit a TDR drives (mbist-insert's export)"
+    )
+
+
+def check_select_program(
+    manifest: Mapping[str, Any],
+    module: Mapping[str, Any],
+    cell_map: Mapping[str, Any],
+    programmed: Mapping[int, int],
+    wanted: int,
+) -> None:
+    """With the bypass behind the TAP: refuse a run whose test setup program doesn't
+    leave it at `wanted` (0 through the decompressor, 1 in bypass). `programmed`: each
+    net a programmed non-scan flop drives, and its value (scan.nonscan)."""
+    port = select_behind_tap(manifest)
+    if port is None:
+        return
+    key = "[compression] bypass_setup" if wanted else "[scan] test_setup"
+    bit = module["ports"][port]["bits"][0]
+    trace = Netlist(module, cell_map).trace(bit, "", port)
+    source = trace.steps[-1][0] if trace.steps else None
+    value = programmed.get(source) if source is not None else None
+    if value is None:
+        raise ScanError(
+            f"the test setup program ({key}) doesn't set {port}, the compression "
+            "bypass behind the TAP: nothing says whether the chains load through the "
+            "decompressor"
+        )
+    value = trace.value_at_pin(value)
+    if value != wanted:
+        raise ScanError(
+            f"the test setup program ({key}) leaves {port} at {value}; a run "
+            + ("through the bypass" if wanted else "through the decompressor")
+            + f" needs it at {wanted}"
+        )
 
 
 def bypass_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
@@ -55,8 +124,10 @@ def bypass_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         ]
         # A pin of its own is 1 all along; a functional one only while the chains
         # shift, the pattern's own value on it in the capture.
-        key = "shift_held" if compression.get("shared_select") else "held"
-        access[key] = {str(bypass["select"]): 1}
+        # A control behind the TAP is no pin: the patterns' setup program sets it.
+        if not compression.get("core_select"):
+            key = "shift_held" if compression.get("shared_select") else "held"
+            access[key] = {str(bypass["select"]): 1}
     if compaction:
         shared = [str(pin) for pin in compaction.get("pins", [])]
         tails = compaction.get("bypass_tails") or {}

@@ -125,7 +125,8 @@ def decompressor_wrapper_verilog(
     if not isinstance(ports, dict):
         raise ValueError(f"module {core_module!r} has no ports")
 
-    scan_in_set = set(scan_in_ports)
+    inner = [*scan_in_ports, *decompressor.core_wires]
+    scan_in_set = set(inner)
     passthrough_names = [name for name in ports if name not in scan_in_set]
     decompressor.check_ports(passthrough_names, core_module)
 
@@ -143,9 +144,9 @@ def decompressor_wrapper_verilog(
     ]
     port_decls += [_port_decl(name, "input", 1) for name in plain_heads]
 
-    wire_decls = [f"  wire {name};" for name in scan_in_ports]
+    wire_decls = [f"  wire {name};" for name in inner]
     wire_decls += decompressor.channel_wires()
-    inst_conns = [f"    .{name}({name})" for name in passthrough_names + scan_in_ports]
+    inst_conns = [f"    .{name}({name})" for name in passthrough_names + inner]
 
     lines = [
         f"module {wrapper_module}({', '.join(port_list)});",
@@ -250,6 +251,9 @@ class ContinuousDecompressor:
     # ``shared_select``: the bypass pin is one of the chip's inputs too.
     channel_pins: tuple[str, ...] = ()
     shared_select: bool = False
+    # The bypass pin is no pin: an output port of the core, a control behind the TAP,
+    # which (cell, output pin) of the core drives. The chip doesn't show it.
+    core_select: tuple[str, str] | None = None
 
     def __post_init__(self) -> None:
         _check_rows(self.phase_shifter_taps, self.scan_in_ports)
@@ -362,8 +366,13 @@ class ContinuousDecompressor:
         select = [self.bypass_select] if self.bypass_heads else []
         return [
             *(p for p in self.plain_ports if p not in self.channel_pins),
-            *([] if self.shared_select else select),
+            *([] if self.shared_select or self.core_select else select),
         ]
+
+    @property
+    def core_wires(self) -> list[str]:
+        """The core's output ports that stay inside the chip: the wrapper's own."""
+        return [self.bypass_select] if self.core_select else []
 
     def channel_bits(self) -> list[str]:
         """The chip's input carrying each channel, as patterns name it."""
@@ -425,6 +434,9 @@ class ContinuousDecompressor:
         if self.channel_pins:
             entry["channel_pins"] = list(self.channel_pins)
             entry["shared_select"] = self.shared_select
+        if self.core_select:
+            cell, pin = self.core_select
+            entry["core_select"] = {"cell": cell, "pin": pin}
         return entry
 
     @classmethod
@@ -451,6 +463,7 @@ class ContinuousDecompressor:
         polynomial = compression["polynomial"]
         extest = compression.get("extest") or {}
         bypass = compression.get("bypass") or {}
+        driver = compression.get("core_select")
         decompressor = cls(
             [str(p) for p in compression["scan_in_ports"]],
             LfsrPolynomial(
@@ -468,6 +481,7 @@ class ContinuousDecompressor:
             bypass_heads={str(k): str(v) for k, v in bypass.get("heads", {}).items()},
             channel_pins=tuple(str(p) for p in compression.get("channel_pins", [])),
             shared_select=bool(compression.get("shared_select")),
+            core_select=((str(driver["cell"]), str(driver["pin"])) if driver else None),
         )
         stated = compression.get("injectors")
         if stated is not None and [int(s) for s in stated] != decompressor.injectors:
@@ -588,6 +602,7 @@ def build_continuous_decompressor(
     bypass_heads: Mapping[str, str] | None = None,
     channel_pins: Sequence[str] = (),
     shared_select: bool = False,
+    core_select: tuple[str, str] | None = None,
 ) -> ContinuousDecompressor:
     """The continuous decompressor for these scan inputs and channels: a ring of
     ``ring_width`` stages (a curated width, at least ``num_channels``; default
@@ -613,6 +628,7 @@ def build_continuous_decompressor(
         bypass_heads=dict(bypass_heads or {}),
         channel_pins=tuple(channel_pins),
         shared_select=shared_select,
+        core_select=core_select,
     )
 
 
@@ -636,6 +652,7 @@ def insert_continuous_compression(
     bypass_heads: Mapping[str, str] | None = None,
     channel_pins: Sequence[str] = (),
     shared_select: bool = False,
+    core_select: tuple[str, str] | None = None,
 ) -> tuple[Path, ContinuousDecompressor]:
     """Insert a continuous-flow decompressor around a frozen, already scan-stitched
     core netlist, composing one flat netlist at ``output_json``: the core is the
@@ -662,6 +679,7 @@ def insert_continuous_compression(
         bypass_heads=bypass_heads,
         channel_pins=channel_pins,
         shared_select=shared_select,
+        core_select=core_select,
     )
     core_json = json.loads(core_json_path.read_text(encoding="utf-8"))
     wrapper_top = f"{core_top}_compressed"

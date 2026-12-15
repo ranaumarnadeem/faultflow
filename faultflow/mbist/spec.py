@@ -21,6 +21,7 @@ memories:
     unused_outputs: [dout1]                # read by nothing
 controls:                                  # static test inputs behind the TAP,
   - {port: test_mode, value: 1}            # written before the test
+  - {port: comp_bypass, value: 0, export: true}  # a new bit, for a wrapper
 boundary_scan: {clocks: [clk]}             # an IEEE 1149.1 register on the chip's
                                            # pins (or true)
 ```
@@ -105,10 +106,16 @@ class JtagSpec:
 class ControlSpec:
     """A static test input of the chip (test mode, a compression bypass...) put
     behind the TAP: its port becomes a WRITE TDR, and the test setup program
-    writes `value` to it before the scan test."""
+    writes `value` to it before the scan test.
+
+    With `export` the design has no such port: a new one-bit TDR, which the inserted
+    chip shows as an output port of that name, for a wrapper FaultFlow generates
+    around it later (the compression bypass: ``[compression] bypass_port``). A second
+    setup program writes the other value."""
 
     port: str
     value: int
+    export: bool = False
 
 
 @dataclass(frozen=True)
@@ -343,7 +350,7 @@ def _controls(raw: Any) -> tuple[ControlSpec, ...]:
     controls = []
     for index, entry in enumerate(raw):
         where = f"controls[{index}]"
-        item = _mapping(entry, where, ("port", "value"))
+        item = _mapping(entry, where, ("port", "value", "export"))
         port = item.get("port")
         if not isinstance(port, str) or not _NAME.match(port):
             raise MbistSpecError(
@@ -354,7 +361,18 @@ def _controls(raw: Any) -> tuple[ControlSpec, ...]:
                 f"{where}: value is required: what the test setup program writes "
                 f"to {port}"
             )
-        controls.append(ControlSpec(port, _tie_value(item["value"], f"{where}.value")))
+        value = _tie_value(item["value"], f"{where}.value")
+        export = item.get("export", False)
+        if not isinstance(export, bool):
+            raise MbistSpecError(
+                f"{where}.export must be true or false, got {export!r}"
+            )
+        if export and value not in (0, 1):
+            raise MbistSpecError(
+                f"{where}: an exported control is one bit, its value 0 or 1, got "
+                f"{value}"
+            )
+        controls.append(ControlSpec(port, value, export))
     ports = [c.port for c in controls]
     twice = sorted({p for p in ports if ports.count(p) > 1})
     if twice:

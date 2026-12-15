@@ -143,7 +143,8 @@ def compactor_wrapper_verilog(
         raise ValueError(f"module {core_module!r} has no ports")
 
     scan_in_ports = decompressor.scan_in_ports if decompressor is not None else []
-    internal = set(scan_out_ports) | set(scan_in_ports) | set(mux_inputs)
+    core_wires = decompressor.core_wires if decompressor is not None else []
+    internal = {*scan_out_ports, *scan_in_ports, *mux_inputs, *core_wires}
     passthrough_names = [name for name in ports if name not in internal]
     if channel_port in passthrough_names:
         raise ValueError(
@@ -205,7 +206,7 @@ def compactor_wrapper_verilog(
     port_decls += [_port_decl(name, "input", 1) for name in plain_heads]
     port_decls += [_port_decl(name, "output", 1) for name in tails.values()]
 
-    wires = [*scan_in_ports, *scan_out_ports, *mux_inputs]
+    wires = [*scan_in_ports, *scan_out_ports, *mux_inputs, *core_wires]
     wire_decls = [f"  wire {name};" for name in wires]
     targets = (
         [channel_port]

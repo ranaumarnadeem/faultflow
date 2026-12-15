@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import configparser
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
+from faultflow.config import CompressionConfig
 from faultflow.integrations.autombist import literal_glob
 from faultflow.mbist.netlist import InsertError
 from faultflow.mbist.spec import ResetSpec
@@ -132,6 +133,12 @@ def nonscan_globs(
     return tuple(sorted(own)) + tuple(jtag_globs)
 
 
+def compression_bypass_port(base: configparser.ConfigParser) -> str:
+    """The name [compression] bypass_port gives the bypass, or its default."""
+    given = base.get("compression", "bypass_port", fallback="").strip()
+    return given or CompressionConfig.bypass_port
+
+
 def write_inserted_ofs(
     path: Path,
     base: configparser.ConfigParser,
@@ -148,6 +155,7 @@ def write_inserted_ofs(
     tap: bool = False,
     scan_test_access: bool = False,
     test_setup: Path | None = None,
+    mode_setups: Mapping[str, Path] | None = None,
 ) -> Path:
     """The user's .ofs (`base`) for the synthesized, inserted chip. Paths are
     absolute (an .ofs's resolve against the current directory). Its blackboxes are
@@ -157,7 +165,9 @@ def write_inserted_ofs(
     one chain per clock domain and the non-scan cells and holds added; with
     `scan_test_access` it records that the TAP's flops are scan flops on purpose.
     With a `tap`, the scan compression and compaction channels get names of their
-    own unless the user's .ofs names them."""
+    own unless the user's .ofs names them. An exported control with the name of the
+    compression bypass ([compression] bypass_port) is that bypass: `mode_setups` has
+    the program that opens it."""
     out = configparser.ConfigParser(interpolation=None)
     out.read_dict({name: dict(base[name]) for name in base.sections()})
 
@@ -223,6 +233,12 @@ def write_inserted_ofs(
             )
         put("scan", "test_setup", str(test_setup.resolve()))
     put("autombist", "manifest", str(manifest.resolve()))
+    bypass_port = compression_bypass_port(base)
+    opens = (mode_setups or {}).get(bypass_port)
+    if opens is not None:
+        put("compression", "bypass", "true")
+        put("compression", "bypass_port", bypass_port)
+        put("compression", "bypass_setup", str(opens.resolve()))
     if tap:
         for section, name in CHANNEL_PORTS:
             if not base.has_option(section, "channel_port"):

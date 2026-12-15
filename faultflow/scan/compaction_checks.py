@@ -218,8 +218,14 @@ def _mux_errors(
     netnames = module.get("netnames", {})
     compression = manifest.get("compression") or {}
     bypass = compression.get("bypass") if compaction.get("with_decompressor") else None
-    select = None
-    if bypass:
+    select: Any = None
+    if bypass and compression.get("core_select"):
+        driver = compression["core_select"]
+        cell = module["cells"].get(f"core_inst__{driver['cell']}", {})
+        select = one_net(cell.get("connections", {}).get(driver["pin"]))
+        if not isinstance(select, int):
+            return [f"the chip's core has no {driver['cell']} to choose the bypass"]
+    elif bypass:
         found = pin_location(module, str(bypass["select"]))
         if found is None:
             return [f"the chip has no bypass pin {bypass['select']}"]

@@ -13,6 +13,11 @@ inactive and TCK at 0 after it, and the TDRs are *programmed* non-scan flops
 power-up state, and they hold. ``<top>_access.pdl`` is the same write as IEEE 1687
 PDL, beside the ICL and BSDL.
 
+A control marked ``export`` is a bit the design doesn't have: its TDR drives an output
+port of the inserted chip instead, which a wrapper FaultFlow generates around it reads
+(``[compression] bypass_port``), and ``<top>_access_setup_<port>.json`` is the program
+of the mode it is for, the same but for that bit.
+
 The boundary register's cells and the TAP are test instruments (``ff.py jtag`` tests
 them); its mode muxes on the output path stay scan's. Without controls there is no
 network, no setup program, and scan holds TRST active.
@@ -21,7 +26,8 @@ network, no setup program, and scan holds TRST active.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +60,8 @@ from faultflow.scan.access_setup import tap_setup
 from faultflow.scan.setup import SETUP_FORMAT, setup_to_list
 
 SETUP_FILE = "{top}_access_setup.json"
+# The program of the mode an exported control is for: that control at its other value.
+MODE_SETUP_FILE = "{top}_access_setup_{port}.json"
 PDL_FILE = "{top}_access.pdl"
 
 
@@ -63,10 +71,14 @@ def control_ports(
     reset_port: str,
 ) -> list[TestPort]:
     """The WRITE TDR of each control: its port must be an input of the top, wide
-    enough for its value, and not the chip reset."""
+    enough for its value, and not the chip reset. An exported control's is no port of
+    the design: it is added here, an input that drives nothing, which warptap gives
+    its TDR like the others' (export_ports then shows the TDR as an output)."""
     ports = top_module.get("ports", {})
     found = []
     for control in controls:
+        if control.export:
+            _add_input(top_module, control.port)
         port = ports.get(control.port)
         if port is None:
             raise InsertError(
@@ -93,6 +105,36 @@ def control_ports(
     return found
 
 
+def _add_input(top_module: dict[str, Any], name: str) -> None:
+    ports, netnames = top_module["ports"], top_module.setdefault("netnames", {})
+    if name in ports or name in netnames:
+        kind = "port" if name in ports else "net"
+        raise InsertError(
+            f"controls: the top already has a {kind} {name!r}; an exported control is "
+            "a new bit (leave out export to put the port behind the TAP)"
+        )
+    used = [0]
+    for entry in (*ports.values(), *netnames.values()):
+        used += [bit for bit in entry.get("bits", []) if isinstance(bit, int)]
+    for cell in top_module.get("cells", {}).values():
+        for bits in cell.get("connections", {}).values():
+            used += [bit for bit in bits if isinstance(bit, int)]
+    bit = max(used) + 1
+    ports[name] = {"direction": "input", "bits": [bit]}
+    netnames[name] = {"hide_name": 0, "bits": [bit], "attributes": {}}
+
+
+def export_ports(top_module: dict[str, Any], controls: Sequence[ControlSpec]) -> None:
+    """Show each exported control's TDR as an output port of its name (after the
+    insertion, which left its net that name)."""
+    for control in controls:
+        if control.export:
+            top_module["ports"][control.port] = {
+                "direction": "output",
+                "bits": list(top_module["netnames"][control.port]["bits"]),
+            }
+
+
 def control_steps(controls: Sequence[ControlSpec]) -> list[Step]:
     """The IJTAG program: each control written, each write applied on its own."""
     steps: list[Step] = []
@@ -100,6 +142,19 @@ def control_steps(controls: Sequence[ControlSpec]) -> list[Step]:
         steps.append(Step("write", control.port, control.value))
         steps.append(Step("apply"))
     return steps
+
+
+def control_summary(control: ControlSpec) -> dict[str, Any]:
+    """insertion.json's entry for a control."""
+    summary: dict[str, Any] = {"port": control.port, "value": control.value}
+    return {**summary, "export": True} if control.export else summary
+
+
+def mode_setups_summary(modes: Mapping[str, Path]) -> dict[str, Any]:
+    """insertion.json's entry for the exported controls' other programs, if any."""
+    if not modes:
+        return {}
+    return {"mode_setups": {port: str(path) for port, path in modes.items()}}
 
 
 def _periods(vectors: Sequence[Vector]) -> list[tuple[int, int]]:
@@ -114,25 +169,44 @@ def write_access_files(
     spec: MbistSpec,
     top: str,
     out: Path,
+    *,
+    modes: dict[str, Path] | None = None,
 ) -> tuple[Path, Path]:
-    """`<top>_access_setup.json` (the test setup program) and `<top>_access.pdl`."""
+    """`<top>_access_setup.json` (the test setup program) and `<top>_access.pdl`. Per
+    exported control also the program of its other value, whose path goes into `modes`
+    by the control's port."""
     from warptap.icl_emit import (  # type: ignore[import-not-found]
         INSTRUMENT_MODULE_PREFIX,
     )
 
-    assert spec.reset is not None
-    steps = control_steps(spec.controls)
-    vectors = retarget(jtag.graph, jtag.root, steps, opcode=jtag.opcode)
-    cycles = tap_setup(
-        _periods(vectors),
-        reset_port=spec.reset.port,
-        reset_active_low=spec.reset.active_low,
-    )
-    setup = out / SETUP_FILE.format(top=top)
-    setup.write_text(
-        json.dumps({"format": SETUP_FORMAT, "cycles": setup_to_list(cycles)}) + "\n",
-        encoding="utf-8",
-    )
+    reset = spec.reset
+    assert reset is not None
+
+    def write_setup(path: Path, controls: Sequence[ControlSpec]) -> Path:
+        vectors = retarget(
+            jtag.graph, jtag.root, control_steps(controls), opcode=jtag.opcode
+        )
+        cycles = tap_setup(
+            _periods(vectors),
+            reset_port=reset.port,
+            reset_active_low=reset.active_low,
+        )
+        program = {"format": SETUP_FORMAT, "cycles": setup_to_list(cycles)}
+        path.write_text(json.dumps(program) + "\n", encoding="utf-8")
+        return path
+
+    setup = write_setup(out / SETUP_FILE.format(top=top), spec.controls)
+    # Each program's controls, by its PDL procedure.
+    programs = {"set_controls": spec.controls}
+    for exported in (c for c in spec.controls if c.export):
+        other = tuple(
+            replace(c, value=1 - c.value) if c is exported else c for c in spec.controls
+        )
+        path = out / MODE_SETUP_FILE.format(top=top, port=exported.port)
+        write_setup(path, other)
+        programs[f"set_controls_{exported.port}"] = other
+        if modes is not None:
+            modes[exported.port] = path
     widths = {p.name: p.width for p in jtag.ports}
     lines = [
         f"# IEEE 1687 PDL: load the static controls of {top} through the TAP.",
@@ -141,14 +215,15 @@ def write_access_files(
         f"(IR {jtag.opcode:04b}).",
         "",
         f"iProcsForModule {top}",
-        "",
-        "iProc set_controls {} {",
     ]
-    for control in spec.controls:
-        register = f"{INSTRUMENT_MODULE_PREFIX}{control.port}.DR"
-        value = "0b" + format(control.value, f"0{widths[control.port]}b")
-        lines += [f"    iWrite {register} {value}", "    iApply"]
-    lines += ["}", ""]
+    for name, controls in programs.items():
+        lines += ["", f"iProc {name} {{}} {{"]
+        for control in controls:
+            register = f"{INSTRUMENT_MODULE_PREFIX}{control.port}.DR"
+            value = "0b" + format(control.value, f"0{widths[control.port]}b")
+            lines += [f"    iWrite {register} {value}", "    iApply"]
+        lines.append("}")
+    lines.append("")
     pdl = out / PDL_FILE.format(top=top)
     pdl.write_text("\n".join(lines), encoding="utf-8")
     return setup, pdl
@@ -195,6 +270,7 @@ def access_insert(
             jtag=spec.jtag,
             boundary=spec.boundary_scan,
         )
+    export_ports(modules[top], spec.controls)
 
     merged = work / f"{top}_mbist.json"
     merged.write_text(json.dumps(design.netlist), encoding="utf-8")
@@ -210,8 +286,9 @@ def access_insert(
     icl, bsdl = write_descriptions(jtag, spec.jtag, top, out)
     setup: Path | None = None
     pdl: Path | None = None
+    modes: dict[str, Path] = {}
     if spec.controls:
-        setup, pdl = write_access_files(jtag, spec, top, out)
+        setup, pdl = write_access_files(jtag, spec, top, out, modes=modes)
     sdc = out / f"{top}_mbist.sdc"
     sdc.write_text(rtl_sdc(rtl.name, crossings([], jtag)), encoding="utf-8")
     manifest = out / "manifest.json"
@@ -240,13 +317,14 @@ def access_insert(
                 "sdc": str(sdc),
                 "manifest": str(manifest),
                 "memories": [],
-                "controls": [{"port": c.port, "value": c.value} for c in spec.controls],
+                "controls": [control_summary(c) for c in spec.controls],
                 "module_copies": {},
                 "jtag": {
                     "icl": None if icl is None else str(icl),
                     "bsdl": str(bsdl),
                     "access_pdl": None if pdl is None else str(pdl),
                     "setup": None if setup is None else str(setup),
+                    **mode_setups_summary(modes),
                     "network_instruction": (
                         "IJTAG_ACCESS" if jtag.has_network else "none"
                     ),
@@ -278,6 +356,7 @@ def access_insert(
         bsdl=bsdl,
         pdl=pdl,
         setup=setup,
+        mode_setups=modes,
         controls=spec.controls,
         access_pdl=pdl,
         has_tristate=has_tristate_driver(design.netlist),

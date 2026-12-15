@@ -127,7 +127,11 @@ class _Checker:
                 named[name] = net
         extest_ports = [
             *([decompressor.extest_select] if decompressor.extest_heads else []),
-            *([decompressor.bypass_select] if decompressor.bypass_heads else []),
+            *(
+                [decompressor.bypass_select]
+                if decompressor.bypass_heads and not decompressor.core_select
+                else []
+            ),
             *decompressor.extra_ports,
             *decompressor.plain_ports,
         ]
@@ -153,7 +157,12 @@ class _Checker:
         self.bypass_net: int | None = None
         if decompressor.extest_heads:
             self.select_net = named[decompressor.extest_select]
-        if decompressor.bypass_heads:
+        if decompressor.core_select:
+            # A control behind the TAP: the net the core's own cell drives.
+            self.bypass_net = core_select_net(
+                module, decompressor.core_select, core_prefix
+            )
+        elif decompressor.bypass_heads:
             self.bypass_net = named[decompressor.bypass_select]
         self.plain_nets = [named[name] for name in decompressor.plain_ports]
         netnames = module.get("netnames", {})
@@ -181,6 +190,8 @@ class _Checker:
             if net in seen:
                 continue
             seen.add(net)
+            if self.decompressor.core_select and net == self.bypass_net:
+                continue
             if net in self.port_net:
                 name = self.port_net[net][0]
                 if name == self.decompressor.clock_port:
@@ -387,6 +398,19 @@ class _Checker:
         if data is None:
             raise _Fail(f"what decompressor flop {name} stores isn't linear")
         return Value.of(data)
+
+
+def core_select_net(
+    module: Mapping[str, Any], driver: tuple[str, str], core_prefix: str
+) -> int:
+    """The composed chip's net that the core cell ``driver`` (instance, output pin)
+    drives: a bypass select that is a control behind the TAP, not a pin."""
+    cell, pin = driver
+    found = module.get("cells", {}).get(f"{core_prefix}{cell}", {})
+    net = one_net(found.get("connections", {}).get(pin))
+    if not isinstance(net, int):
+        raise _Fail(f"the chip's core has no {cell} pin {pin} to choose the bypass")
+    return net
 
 
 def check_continuous_decompressor(

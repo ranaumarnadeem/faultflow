@@ -141,6 +141,12 @@ FLAGS: dict[str, tuple[Flag, ...]] = {
             many=True,
         ),
         Flag(
+            "export-control",
+            "NAME=VALUE: a new one-bit IJTAG register for a wrapper FaultFlow "
+            "generates, such as comp_bypass=0, the compression bypass (repeatable)",
+            many=True,
+        ),
+        Flag(
             "boundary-scan",
             "Put an IEEE 1149.1 boundary-scan register on the pins",
             switch=True,

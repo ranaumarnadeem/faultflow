@@ -270,6 +270,29 @@ bits' own nets and their branches into the logic are test access, graded by
 `ff.py jtag` with the rest of the network. The logic the chip builds from the controls
 -- a decode, a gate with a constant -- stays scan's.
 
+### The compression bypass behind the TAP
+
+The [compression bypass](configuration.md#bypass) is a pin of the chip by default. An
+exported control makes it a register bit instead, so the chip needs no pin for it:
+
+```yaml
+controls:
+  - {port: comp_bypass, value: 0, export: true}
+```
+
+`export: true` names a bit the design does *not* have. Its TDR drives an output port of
+the inserted chip, and `scan-compress` reads that port when `[compression] bypass_port`
+names it (`comp_bypass` is the default), leaving it inside the composed chip. The value is
+0 or 1, and 0 for the compression bypass. Besides the usual program (the bit at `value`: load through the decompressor),
+`<top>_access_setup_comp_bypass.json` writes the other value, and the PDL gets a
+`set_controls_comp_bypass` procedure. The `.ofs` names both: `[scan] test_setup` and
+`[compression] bypass_setup`.
+
+`sim --scan` and `sim --scan --bypass` then each start their patterns with their own
+program. A run whose program leaves the bit at the other value, or doesn't set it, is
+refused. `scan-compress` and `scan-compact` check that the head muxes follow the TDR's own
+cell. The bit is test access: `ff.py jtag` grades it, scan doesn't.
+
 ---
 
 ## Boundary scan

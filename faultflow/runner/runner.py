@@ -100,9 +100,16 @@ from faultflow.scan.nonscan import (
     WSP_REASON,
     NonscanSetup,
     analyze_nonscan,
+    nonscan_instances,
     scan_clock_off,
 )
-from faultflow.scan.bypass import BYPASS, bypass_manifest
+from faultflow.scan.bypass import (
+    BYPASS,
+    bypass_manifest,
+    check_select_program,
+    core_select,
+    select_behind_tap,
+)
 from faultflow.scan.setup import SetupCycle, check_setup, load_setup, setup_hash
 from faultflow.scan.sharing import (
     pin_bit,
@@ -1301,6 +1308,21 @@ class Runner:
             else {}
         )
         shared_select = False
+        _, core_module = _json_top_module(generic_json, core_top)
+        try:
+            # A control behind the TAP, an output of the core, can be the bypass.
+            behind_tap = (
+                core_select(
+                    core_module,
+                    _load_json_object(resolve_scan_cell_map(self.cfg)),
+                    bypass_select,
+                    set(nonscan_instances(manifest)),
+                )
+                if bypass_select
+                else None
+            )
+        except ScanError as exc:
+            raise RunnerError(str(exc)) from exc
         if channel_pins:
             wanted = self.cfg.compression.channels
             if bypass_select:
@@ -1313,7 +1335,7 @@ class Runner:
             if bypass_select:
                 # Chain i's plain head is pin i, and the bypass pin may be a pin too.
                 bypass_heads = dict(zip(scan_in_ports, channel_pins))
-                shared_select = self._shared_bypass_pin(
+                shared_select = behind_tap is None and self._shared_bypass_pin(
                     manifest, generic_json, bypass_select, channel_pins
                 )
         if "[" in bypass_select and not shared_select:
@@ -1341,6 +1363,7 @@ class Runner:
                 bypass_heads=bypass_heads,
                 channel_pins=channel_pins,
                 shared_select=shared_select,
+                core_select=behind_tap,
             )
         except (ScanError, ValueError) as exc:
             raise RunnerError(str(exc)) from exc
@@ -3576,11 +3599,15 @@ class Runner:
         )
 
     def _user_test_setup(self) -> tuple[SetupCycle, ...]:
-        """The test setup program [scan] test_setup gives, or none."""
-        if self.cfg.scan.test_setup is None:
+        """The test setup program [scan] test_setup gives, or none -- or, for a run
+        through a compression bypass behind the TAP, [compression] bypass_setup's."""
+        path = self.cfg.scan.test_setup
+        if self.cfg.scan_bypass and self.cfg.compression.bypass_setup is not None:
+            path = self.cfg.compression.bypass_setup
+        if path is None:
             return ()
         try:
-            return load_setup(self.cfg.scan.test_setup)
+            return load_setup(path)
         except ScanError as exc:
             raise RunnerError(str(exc)) from exc
 
@@ -3728,6 +3755,15 @@ class Runner:
                 bypass_manifest(manifest)
             except ScanError as exc:
                 raise RunnerError(str(exc)) from exc
+            if (
+                select_behind_tap(manifest) is not None
+                and self.cfg.compression.bypass_setup is None
+            ):
+                raise RunnerError(
+                    "the compression bypass is behind the TAP: name the test setup "
+                    "program that opens it, [compression] bypass_setup "
+                    "(mbist-insert writes <top>_access_setup_<port>.json)"
+                )
             # The chip as if nothing were composed around the core: its chains, its
             # ports and its ATPG are the plain scan test's.
             cfg = _without_composed_chip(cfg)
@@ -3799,6 +3835,23 @@ class Runner:
         # cfg.blackbox_instances. Non-scan flops and held inputs are tied the
         # same way (scan.nonscan).
         nonscan = self._nonscan_setup(run_manifest, generic_json, extra_holds)
+        if scope != "extest":
+            # A bypass behind the TAP: this run's program must leave it as the run
+            # loads the chains. (EXTEST's chains load through plain ports either way.)
+            try:
+                check_select_program(
+                    manifest,
+                    _json_top_module(generic_json, self.cfg.top)[1],
+                    _load_json_object(resolve_scan_cell_map(self.cfg)),
+                    {
+                        flop.q: flop.value
+                        for flop in (nonscan.programmed if nonscan is not None else ())
+                        if flop.value is not None
+                    },
+                    int(self.cfg.scan_bypass),
+                )
+            except ScanError as exc:
+                raise RunnerError(str(exc)) from exc
         # In bypass too the program must fit the composed chip as its channels reach
         # it: a chip's setup is the same for both.
         setup = self._checked_test_setup(
@@ -3839,6 +3892,11 @@ class Runner:
             port
             for port in _port_names(netlist, self.cfg.top, "output", expand_buses=True)
             if not port.startswith("__ppo_")
+        ]
+        # A bypass behind the TAP is an output of the core, not of the chip.
+        inner = select_behind_tap(manifest)
+        functional_output_order = [
+            port for port in functional_output_order if port != inner
         ]
         if is_serial(run_manifest):
             # WS_EXTEST reads the boundary register at WSO, its scan output: not
