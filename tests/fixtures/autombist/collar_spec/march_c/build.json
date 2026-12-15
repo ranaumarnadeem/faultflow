@@ -1,0 +1,94 @@
+{
+  "format": "autombist-spec-build",
+  "schema_version": 1,
+  "spec": "../mbist.yml",
+  "name": "input_demo_8x16_scn4m",
+  "top": "input_demo_8x16_scn4m.v",
+  "controllers": [
+    {
+      "name": "mbist",
+      "wrapper": "input_demo_8x16_scn4m_mbist",
+      "test": "march-c",
+      "memories": [
+        "input_demo_8x16_scn4m"
+      ],
+      "config": "controllers/mbist/input_demo_8x16_scn4m/config.yml",
+      "sources": [
+        "controllers/mbist/input_demo_8x16_scn4m/input_demo_8x16_scn4m_mbist.v",
+        "controllers/mbist/input_demo_8x16_scn4m/march_c/march_c_algo.sv",
+        "controllers/mbist/input_demo_8x16_scn4m/march_c/march_c_fsm.sv",
+        "controllers/mbist/input_demo_8x16_scn4m/march_c/march_c_top.sv"
+      ],
+      "blackbox": "controllers/mbist/input_demo_8x16_scn4m/input_demo_8x16_scn4m_bbox.v",
+      "pins": [
+        {
+          "top": "clk",
+          "wrapper": "clk",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "rst_n",
+          "wrapper": "rst_n",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "mbist_test_mode",
+          "wrapper": "test_mode",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "mbist_bist_start",
+          "wrapper": "bist_start",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "mbist_bist_done",
+          "wrapper": "bist_done",
+          "direction": "output",
+          "width": 1
+        },
+        {
+          "top": "mbist_bist_fail",
+          "wrapper": "bist_fail",
+          "direction": "output",
+          "width": 1
+        },
+        {
+          "top": "input_demo_8x16_scn4m_csb",
+          "wrapper": "func_csb",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "input_demo_8x16_scn4m_addr",
+          "wrapper": "func_addr",
+          "direction": "input",
+          "width": 4
+        },
+        {
+          "top": "input_demo_8x16_scn4m_din",
+          "wrapper": "func_din",
+          "direction": "input",
+          "width": 8
+        },
+        {
+          "top": "input_demo_8x16_scn4m_we",
+          "wrapper": "func_we",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "input_demo_8x16_scn4m_dout",
+          "wrapper": "func_dout",
+          "direction": "output",
+          "width": 8
+        }
+      ],
+      "area": null
+    }
+  ]
+}

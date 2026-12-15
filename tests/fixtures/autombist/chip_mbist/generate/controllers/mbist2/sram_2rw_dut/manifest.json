@@ -1,0 +1,62 @@
+{
+  "format": "autombist_instance_manifest",
+  "generated_at": "2026-12-14T05:27:35.688603+00:00",
+  "generator": {
+    "command": "generate",
+    "config_path": "../spec_config.yml",
+    "topology": "dedicated"
+  },
+  "instances": [
+    {
+      "category": "memory",
+      "geometry": {
+        "addr_width": 4,
+        "connected_addr_width": 4,
+        "connected_data_width": 8,
+        "data_width": 8,
+        "mem_addr_width": 4,
+        "mem_data_width": 8,
+        "num_diagnosis_entries": 0,
+        "num_spare_cols": 0,
+        "num_spare_rows": 0,
+        "read_latency": 1,
+        "words_per_row": 1
+      },
+      "hierarchical_path": "u_sram",
+      "hierarchy_hint": "blackbox",
+      "instance_name": "u_sram",
+      "module_type": "sram_2rw_dut",
+      "present_because": "always",
+      "sources": [
+        "sram_2rw_dut_bbox.v"
+      ]
+    },
+    {
+      "category": "mbist_controller",
+      "hierarchical_path": "u_algo_top",
+      "hierarchy_hint": "separate",
+      "instance_name": "u_algo_top",
+      "module_type": "march_2rw_top",
+      "parameters": {
+        "ADDR_WIDTH": 4,
+        "DATA_WIDTH": 8,
+        "READ_LATENCY": 1
+      },
+      "present_because": "always",
+      "sources": [
+        "march_2rw/march_2rw_algo.sv",
+        "march_2rw/march_2rw_fsm.sv",
+        "march_2rw/march_2rw_top.sv"
+      ]
+    }
+  ],
+  "module_outdir": ".",
+  "schema_version": "1.1.0",
+  "sources": {
+    "blackbox_stub": "sram_2rw_dut_bbox.v",
+    "wrapper": "sram_2rw_dut_mbist.v"
+  },
+  "test_access": null,
+  "tool_version": "0.8.1",
+  "top_module": "chip_mbist_mbist2"
+}

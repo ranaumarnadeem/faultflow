@@ -682,6 +682,13 @@ proc {name} {{args}} {{
                 )
             kwargs[flag_to_key[flag]] = args[idx + 1]
             idx += 2
+        if "algo" in kwargs:
+            raise ShellError(
+                "autombist_generate: -algo is gone: autoMBIST's spec flow takes each "
+                "controller's test from mbist.yml (controllers.<name>.test)",
+                "CONFIG",
+                "INVALID_OPTION",
+            )
         if "std_cell_library" not in kwargs and not (
             "liberty" in kwargs and "cell_lib" in kwargs
         ):
@@ -739,7 +746,6 @@ proc {name} {{args}} {{
             design=libraries.design,
             test_access=test_access,
             scan_tap=scan_tap,
-            algo=kwargs.get("algo"),
         )
         self.session.load_json(result.composed_json_path, result.top_module)
         for inst in result.blackbox_instances:

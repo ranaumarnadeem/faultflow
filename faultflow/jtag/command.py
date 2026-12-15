@@ -190,12 +190,14 @@ def _on_campaign_engine(
 
 
 def _test_access(cfg: FaultflowConfig) -> AutombistTestAccess | None:
-    """The [autombist] manifest's test_access block, if there is one."""
+    """The [autombist] manifest's test_access block, if there is one and it has a
+    TAP (a spec build synthesized without add_jtag has none)."""
     if cfg.autombist_manifest is None:
         return None
     from faultflow.integrations.autombist import load_autombist_manifest
 
-    return load_autombist_manifest(cfg.autombist_manifest).test_access
+    access = load_autombist_manifest(cfg.autombist_manifest).test_access
+    return access if access is not None and access.has_tap else None
 
 
 def network_access_opcode(access: AutombistTestAccess) -> int | None:
@@ -448,8 +450,9 @@ def _program(
         )
     if access is None:
         raise JtagError(
-            f"{cfg.autombist_manifest} has no test_access block: the design has no TAP "
-            "to build a TCK program for"
+            f"{cfg.autombist_manifest} records no TAP (no test_access block, or a "
+            "spec build synthesized without add_jtag): the design has no TAP to "
+            "build a TCK program for"
         )
     return manifest_program(access, cfg.jtag)
 

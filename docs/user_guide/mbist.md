@@ -14,8 +14,8 @@ python3 ff.py list-memories --top chip_top --spec mbist.yml
 python3 ff.py mbist-insert --top chip_top --spec mbist.yml -c chip.ofs
 ```
 
-Needs autoMBIST (the file's `autombist_cmd`), Yosys on `PATH`, PyYAML for a YAML file,
-and warptap with `jtag`.
+Needs autoMBIST with its spec flow (the file's `autombist_cmd`; mbist-insert runs its
+`convert` and `generate`), Yosys on `PATH`, PyYAML, and warptap with `jtag`.
 
 ---
 
@@ -64,6 +64,15 @@ Paths are relative to the file. A JSON file with the same keys needs nothing ext
   Each is checked against your RTL before anything is generated, then reproduced
   inside the shell. Any other pin, or a mismatch, is refused. Only dedicated,
   single-port collars are supported.
+- **`autombist_config`** is autoMBIST's one-controller config for the memory (its
+  `memory_name`, `wrapper_module_name`, widths and the six port roles), and **`algo`**
+  the test (without it, the config's own, else march-c). autoMBIST builds a controller
+  only from a spec (`mbist.yml`) and names its wrapper `<spec name>_<controller>`, so
+  mbist-insert runs `autombist convert` on the config, names the spec and its one
+  controller so the collar is the config's `wrapper_module_name`, and runs `autombist
+  generate` on it (in `work/gen<k>/`). The name therefore needs an underscore before a
+  letter (`sram_mbist`, not `collar1`). Memories with the same config and `algo` share
+  one collar.
 - **`schedule`**: the BIST program runs one step after another, a step's memories
   together. Sequential (one memory per step) by default, for peak power.
 

@@ -37,12 +37,19 @@ The netlist is refused unless its SHA-256 is the one chip.json records (it was
 changed after ``add_jtag``), and a warptap cell without the attributes
 ``add_jtag`` put on it is refused by name: a synthesis or PnR tool may drop them,
 and a cell's role is never guessed from its instance name.
+
+An MBIST top without a TAP (``generate`` run, ``add_jtag`` not) has no netlist of
+autoMBIST's: :func:`elaborate_build` elaborates it from build.json as add_jtag
+does and records it (a FaultFlow build record, with its SHA-256), and
+:func:`load_autombist_build` reads that into the same plan with access "none":
+the controllers and memories, no TAP.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -65,6 +72,9 @@ from faultflow.integrations.autombist import (
 
 CHIP_FORMAT = "autombist-chip"
 BUILD_FORMAT = "autombist-spec-build"
+# FaultFlow's own record of an MBIST top it elaborated without a TAP
+# (elaborate_build), shaped like chip.json's netlist entry.
+BUILD_RECORD_FORMAT = "faultflow-autombist-build"
 SCHEMA_VERSION = 1
 MISSING_ATTRIBUTES = (
     "the warptap attributes are missing: use the netlist add_jtag wrote"
@@ -169,44 +179,61 @@ def _file(root: Path, files: Mapping[str, Any], kind: str, where: str) -> Path |
     return (path if path.is_absolute() else root / path).resolve()
 
 
-def _check_sha256(netlist: Path, expected: Any, where: str) -> None:
-    """Refuse a netlist that isn't byte for byte the one add_jtag wrote."""
+ADD_JTAG_CHANGED = (
+    "the netlist was changed after add_jtag. Use the netlist add_jtag wrote, or "
+    "rerun add_jtag"
+)
+
+
+def _check_sha256(
+    netlist: Path,
+    expected: Any,
+    where: str,
+    *,
+    recorder: str = "chip.json",
+    changed: str = ADD_JTAG_CHANGED,
+) -> None:
+    """Refuse a netlist that isn't byte for byte the one its record names."""
     if not isinstance(expected, str) or len(expected) != 64:
         raise AutombistChipError(f"{where}.files.verilog.sha256 must be a SHA-256")
     actual = hashlib.sha256(netlist.read_bytes()).hexdigest()
     if actual != expected.lower():
         raise AutombistChipError(
-            f"{netlist}: its SHA-256 is {actual}, not the {expected} chip.json "
-            "records: the netlist was changed after add_jtag. Use the netlist "
-            "add_jtag wrote, or rerun add_jtag"
+            f"{netlist}: its SHA-256 is {actual}, not the {expected} {recorder} "
+            f"records: {changed}"
         )
+
+
+def _yosys(script_lines: list[str], tmp: Path, what: str) -> None:
+    """Run Yosys on a script; AutombistChipError naming `what` if it fails."""
+    yosys = shutil.which("yosys")
+    if yosys is None:
+        raise AutombistChipError(f"{what} needs yosys")
+    script = tmp / "script.ys"
+    script.write_text("\n".join(script_lines) + "\n", encoding="utf-8")
+    proc = subprocess.run(
+        [yosys, "-q", "-s", str(script)], capture_output=True, text=True, check=False
+    )
+    if proc.returncode != 0:
+        log = (proc.stderr or proc.stdout).strip().splitlines()[-5:]
+        raise AutombistChipError(f"yosys failed {what}: " + " / ".join(log))
 
 
 def read_netlist(netlist: Path) -> dict[str, Any]:
     """The netlist's modules as Yosys reads them: `read_verilog -sv`, attributes
     kept, processes lowered (`proc`) for the JSON backend. Module and cell type
     names are spelled as Yosys's JSON spells them."""
-    yosys = shutil.which("yosys")
-    if yosys is None:
-        raise AutombistChipError("reading an autoMBIST chip's netlist needs yosys")
     with tempfile.TemporaryDirectory(prefix="faultflow_chip_") as tmp:
         out = Path(tmp) / "netlist.json"
-        script = Path(tmp) / "read.ys"
-        script.write_text(
-            f"read_verilog -sv {_quote(netlist)}\nproc\nwrite_json {_quote(out)}\n",
-            encoding="utf-8",
+        _yosys(
+            [
+                f"read_verilog -sv {_quote(netlist)}",
+                "proc",
+                f"write_json {_quote(out)}",
+            ],
+            Path(tmp),
+            f"reading {netlist}",
         )
-        proc = subprocess.run(
-            [yosys, "-q", "-s", str(script)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0 or not out.is_file():
-            log = (proc.stderr or proc.stdout).strip().splitlines()[-5:]
-            raise AutombistChipError(
-                f"yosys could not read {netlist}: " + " / ".join(log)
-            )
         data = json.loads(out.read_text(encoding="utf-8"))
     modules = data.get("modules")
     if not isinstance(modules, dict):
@@ -734,6 +761,157 @@ def _network(chip: Mapping[str, Any], build_names: set[str], where: str) -> list
     return network
 
 
+def _read_build(build_path: Path) -> tuple[dict[str, Any], list[Any], dict[str, _Pin]]:
+    """build.json: the record, its controllers and the MBIST top's pins."""
+    build = _record(build_path, BUILD_FORMAT, "build record (build.json)")
+    controllers = _field(build, "controllers", list, str(build_path))
+    return build, controllers, _build_pins(controllers, build_path)
+
+
+def _top(modules: Mapping[str, Any], name: str, netlist: Path) -> dict[str, Any]:
+    top = modules.get(name)
+    if not isinstance(top, dict):
+        raise AutombistChipError(f"the netlist {netlist} defines no {name}")
+    return top
+
+
+def _mbist_instances(
+    modules: Mapping[str, Any],
+    top_name: str,
+    controllers: list[Any],
+    build_path: Path,
+) -> list[AutombistTestAccessInstance]:
+    """Every controller's manifest instances, each wrapper found under `top_name` by
+    its module type."""
+    wrappers = _instances_by_type(
+        modules, top_name, {c["wrapper"] for c in controllers}
+    )
+    instances: list[AutombistTestAccessInstance] = []
+    for ctrl in controllers:
+        paths = wrappers.get(ctrl["wrapper"], [])
+        if ctrl["wrapper"] not in modules or len(paths) != 1:
+            raise AutombistChipError(
+                f"controller {ctrl['name']}: the netlist has {len(paths)} instances "
+                f"of its wrapper {ctrl['wrapper']!r} under {top_name}; one expected"
+            )
+        instances += _controller_instances(modules, ctrl, paths[0], build_path.parent)
+    return instances
+
+
+def elaborate_build(build_json: Path, out_dir: Path) -> Path:
+    """Elaborate the MBIST top an autoMBIST spec build wrote (build.json) the way
+    add_jtag elaborates it, without a TAP: every controller's sources and memory
+    stub, each file once (by content: two controllers copy the same shared RTL),
+    then the top; `hierarchy -check -top <name>; proc; memory_collect`, as
+    warptap's ingest does; written as Verilog, which leaves the memories' blackbox
+    stubs out (<out_dir>/<name>_elaborated.v). The netlist
+    is recorded with its SHA-256 and the build in <out_dir>/build_record.json
+    (BUILD_RECORD_FORMAT), which is returned: load_autombist_build reads it."""
+    build_path = Path(build_json).resolve()
+    where = str(build_path)
+    build, controllers, _ = _read_build(build_path)
+    name = _field(build, "name", str, where)
+    root = build_path.parent
+    files: list[Path] = []
+    digests: set[str] = set()
+    for ctrl in controllers:
+        at = f"{where}: controller {ctrl['name']}"
+        sources = _field(ctrl, "sources", list, at)
+        for rel in [*sources, _field(ctrl, "blackbox", str, at)]:
+            path = root / str(rel)
+            if not path.is_file():
+                raise AutombistChipError(f"{at}: {path} is missing")
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            if digest not in digests:
+                digests.add(digest)
+                files.append(path)
+    top_file = root / _field(build, "top", str, where)
+    if not top_file.is_file():
+        raise AutombistChipError(f"{where}: the MBIST top {top_file} is missing")
+    files.append(top_file)
+
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    netlist = out_dir / f"{name}_elaborated.v"
+    with tempfile.TemporaryDirectory(prefix="faultflow_build_") as tmp:
+        _yosys(
+            [
+                "read_verilog -sv " + " ".join(_quote(p) for p in files),
+                f"hierarchy -check -top {name}",
+                # As warptap's ingest does before add_jtag writes its netlist:
+                # Verilog of unlowered processes isn't always valid Verilog.
+                "proc",
+                "memory_collect",
+                f"write_verilog {_quote(netlist)}",
+            ],
+            Path(tmp),
+            f"elaborating {name} from {build_path}",
+        )
+    record = {
+        "format": BUILD_RECORD_FORMAT,
+        "schema_version": SCHEMA_VERSION,
+        "name": name,
+        "build": os.path.relpath(build_path, out_dir),
+        "files": {
+            "verilog": {
+                "path": netlist.name,
+                "sha256": hashlib.sha256(netlist.read_bytes()).hexdigest(),
+            }
+        },
+    }
+    path = out_dir / "build_record.json"
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def load_autombist_build(path: str | Path) -> AutombistManifest:
+    """Read the MBIST top elaborate_build recorded: an AutombistManifest whose
+    `test_access` is the plan without a TAP (access "none": the controllers'
+    instances and the memories, no instruments), `wrapper` the elaborated netlist,
+    `instances` empty. The netlist is refused unless its SHA-256 is the recorded
+    one."""
+    record_path = Path(path).resolve()
+    where = str(record_path)
+    record = _record(record_path, BUILD_RECORD_FORMAT, "FaultFlow build record")
+    root = record_path.parent
+    name = _field(record, "name", str, where)
+    files = _field(record, "files", dict, where)
+    netlist = _file(root, files, "verilog", where)
+    if netlist is None or not netlist.is_file():
+        raise AutombistChipError(f"{where}: the netlist files.verilog is missing")
+    _check_sha256(
+        netlist,
+        files["verilog"].get("sha256"),
+        where,
+        recorder=record_path.name,
+        changed="the netlist was changed after FaultFlow elaborated it; rerun "
+        "ff.py autombist-generate",
+    )
+    build_path = (root / _field(record, "build", str, where)).resolve()
+    _, controllers, _ = _read_build(build_path)
+    modules = read_netlist(netlist)
+    _top(modules, name, netlist)
+    instances = _mbist_instances(modules, name, controllers, build_path)
+    plan = AutombistTestAccess(
+        top_module=name,
+        output_verilog=netlist,
+        boundary_ports=(),
+        instances=tuple(instances),
+        instruments=(),
+        network_instruction="none",
+        network_opcode=0,
+        access="none",
+    )
+    return AutombistManifest(
+        top_module=name,
+        wrapper=netlist,
+        instances=(),
+        test_access=plan,
+        root=root,
+        path=record_path,
+    )
+
+
 def load_autombist_chip(path: str | Path) -> AutombistManifest:
     """Read the chip that chip.json records (see the module docstring): an
     AutombistManifest whose `test_access` is the synthesis plan, `wrapper` the
@@ -757,15 +935,11 @@ def load_autombist_chip(path: str | Path) -> AutombistManifest:
     _check_sha256(netlist, files["verilog"].get("sha256"), where)
 
     build_path = (root / _field(jtag, "build", str, f"{where}.jtag")).resolve()
-    build = _record(build_path, BUILD_FORMAT, "build record (build.json)")
-    controllers = _field(build, "controllers", list, str(build_path))
-    pins = _build_pins(controllers, build_path)
+    _, controllers, pins = _read_build(build_path)
     network = _network(chip, {c["name"] for c in controllers}, where)
 
     modules = read_netlist(netlist)
-    top = modules.get(top_name)
-    if not isinstance(top, dict):
-        raise AutombistChipError(f"the netlist {netlist} defines no {top_name}")
+    top = _top(modules, top_name, netlist)
     warptap = {
         str(name): cell
         for name, cell in top.get("cells", {}).items()
@@ -803,18 +977,7 @@ def load_autombist_chip(path: str | Path) -> AutombistManifest:
     order = list(branches)
     registers = tuple(sorted(registers, key=lambda r: order.index(r.name)))
 
-    wrappers = _instances_by_type(
-        modules, top_name, {c["wrapper"] for c in controllers}
-    )
-    instances: list[AutombistTestAccessInstance] = []
-    for ctrl in controllers:
-        paths = wrappers.get(ctrl["wrapper"], [])
-        if ctrl["wrapper"] not in modules or len(paths) != 1:
-            raise AutombistChipError(
-                f"controller {ctrl['name']}: the netlist has {len(paths)} instances "
-                f"of its wrapper {ctrl['wrapper']!r} under {top_name}; one expected"
-            )
-        instances += _controller_instances(modules, ctrl, paths[0], build_path.parent)
+    instances = _mbist_instances(modules, top_name, controllers, build_path)
     by_bit = {b.path: b for b in bits}
     instances += [_warptap_instance(p, warptap[p], by_bit) for p in sorted(warptap)]
 

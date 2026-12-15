@@ -1,12 +1,14 @@
 """FaultFlow synthesis generation from autoMBIST instance manifests.
 
 autoMBIST (a separate tool, package ``autombist``) generates MBIST wrapper RTL
-for SRAM macros and, with ``--emit-manifest``, an ``autombist_instance_manifest``
+for SRAM macros and, beside each controller, an ``autombist_instance_manifest``
 JSON describing which RTL instances are memory (always blackboxed, never
 synthesized) versus test-instrument logic (``hierarchy_hint == "separate"``:
 synthesizable standalone, needs ATPG grading). FaultFlow talks to autoMBIST only
-as a subprocess (``invoke_autombist_generate``) and by reading the files it
-writes -- never imports or modifies it.
+as a subprocess (its ``convert``, ``generate`` and ``add_jtag`` commands:
+``invoke_autombist_convert``, ``invoke_autombist_spec_generate``,
+``invoke_autombist_add_jtag``) and by reading the files it writes -- never
+imports or modifies it.
 
 The pipeline mirrors ``faultflow.project.assemble``'s own two-phase design
 (freeze each block standalone, then splice into a glue netlist) but is NOT
@@ -38,6 +40,12 @@ keeps them out of scan ([scan] nonscan_cells) and holds them in reset ([scan]
 hold), one clock domain (clk/rst_n) left for the MBIST logic. With ``scan_tap`` they
 are scan flops on tck/trst_n instead -- a two-clock-domain design -- and the .ofs
 says so ([scan] scan_test_access).
+
+autoMBIST's spec flow (``autombist generate mbist.yml``, ``autombist add_jtag
+jtag.yml``), which ``ff.py autombist-generate --config`` runs, writes no
+``test_access`` block: ``faultflow.integrations.autombist_chip`` reads the chip
+add_jtag records (chip.json), or FaultFlow's own elaboration of an MBIST top
+without a TAP, into the same plan.
 """
 
 from __future__ import annotations
@@ -66,8 +74,8 @@ class AutombistManifestError(ConfigError):
 
 
 class AutombistRunError(RuntimeError):
-    """The `autombist generate` subprocess failed, or its output didn't match
-    the documented <out>/<stem>/manifest.json contract (zero or >1 match)."""
+    """An autoMBIST subprocess failed, or didn't write what it documents
+    (build.json, jtag/chip.json, or mbist-insert's <out>/<stem>/manifest.json)."""
 
 
 @dataclass(frozen=True)
@@ -185,7 +193,10 @@ class AutombistTestAccess:
     whose `branch_sibs` (instance paths) each hold one branch's ports, or "jtag",
     plain JTAG, a data register per branch (`registers`) behind an instruction of
     its own and no network instruction ("none"). `instruction_length` is the
-    TAP's IR width when the record gives it."""
+    TAP's IR width when the record gives it. The MBIST top of an autoMBIST spec
+    build that has no TAP (FaultFlow's elaboration of it, autombist_chip) has the
+    plan with access "none": its controllers and memories, and no TAP
+    (`has_tap`)."""
 
     top_module: str
     output_verilog: Path
@@ -202,17 +213,24 @@ class AutombistTestAccess:
     boundary: AutombistBoundary | None = None
     # The BIST run as a program ff.py jtag grades (mbist-insert writes it).
     bist_program: Path | None = None
-    access: str = "ijtag"  # "ijtag" | "jtag"
+    access: str = "ijtag"  # "ijtag" | "jtag" | "none"
     instruction_length: int | None = None
     branch_sibs: tuple[str, ...] = ()
     registers: tuple[AutombistTdrRegister, ...] = ()
 
+    @property
+    def has_tap(self) -> bool:
+        """False for an autoMBIST spec build synthesized without add_jtag (access
+        "none"): the same plan of the MBIST top, with no TAP and no network."""
+        return self.access != "none"
+
 
 @dataclass(frozen=True)
 class AutombistManifest:
-    """An autoMBIST instance manifest, or a chip (chip.json, autombist_chip):
-    then `wrapper` is the inserted netlist, `instances` is empty and
-    `test_access` is the plan read from the chip."""
+    """An autoMBIST instance manifest, or a chip (chip.json, autombist_chip) or a
+    spec build FaultFlow elaborated (its build record, autombist_chip): then
+    `wrapper` is the netlist, `instances` is empty and `test_access` is the plan
+    read from it."""
 
     top_module: str
     wrapper: Path
@@ -524,10 +542,17 @@ def load_autombist_manifest(path: str | Path) -> AutombistManifest:
     """
     manifest_path = Path(path)
     data = read_json_object(manifest_path, "autoMBIST manifest")
-    from faultflow.integrations.autombist_chip import CHIP_FORMAT, load_autombist_chip
+    from faultflow.integrations.autombist_chip import (
+        BUILD_RECORD_FORMAT,
+        CHIP_FORMAT,
+        load_autombist_build,
+        load_autombist_chip,
+    )
 
     if data.get("format") == CHIP_FORMAT:
         return load_autombist_chip(manifest_path)
+    if data.get("format") == BUILD_RECORD_FORMAT:
+        return load_autombist_build(manifest_path)
     return _instance_manifest(manifest_path, data)
 
 
@@ -688,76 +713,65 @@ def plan_blocks(manifest: AutombistManifest) -> tuple[Block, ...]:
     return tuple(by_module[m] for m in order)
 
 
-def invoke_autombist_generate(
+def _run_autombist(argv: list[str], what: str) -> None:
+    """Run an autoMBIST command line. Every invoke_* takes `cmd`, a command
+    PREFIX (`("autombist",)` or `("python3", "-m", "autombist.cli")`), not a
+    single binary name: the console script can be on PATH where `python -m
+    autombist.cli` can't import the module, or the other way round."""
+    proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise AutombistRunError(
+            f"autombist {what} failed (exit {proc.returncode}): "
+            f"{proc.stderr or proc.stdout}"
+        )
+
+
+def invoke_autombist_convert(
     config: Path,
-    out: Path,
+    spec: Path,
     cmd: Sequence[str] = ("autombist",),
     *,
     algo: str | None = None,
 ) -> Path:
-    """Run `<cmd> generate --config <config> --out <out> --emit-manifest` and
-    return the path to the single manifest.json it writes. `algo` adds
-    `--algo <algo>` (march-c, march-raw, ...); without it autoMBIST uses its
-    default.
-
-    `cmd` is a command PREFIX (e.g. `("autombist",)` or `("python3", "-m",
-    "autombist.cli")`), not a single binary-name string -- the two forms are
-    not interchangeable in every environment (the `autombist` console-script
-    can be on PATH in an environment where `python -m autombist.cli` fails
-    because the module isn't importable under whatever interpreter is
-    running, or vice versa).
-    """
-    proc = subprocess.run(
-        [
-            *cmd,
-            "generate",
-            "--config",
-            str(config),
-            "--out",
-            str(out),
-            "--emit-manifest",
-            *(["--algo", algo] if algo is not None else []),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    """Run `<cmd> convert <config> --out <spec> --force [--algo <algo>]`: an old
+    one-controller config (mbist-insert's collar config) written as an autoMBIST
+    spec (mbist.yml) with one controller, `mbist`, testing it with `algo` (without
+    it, the config's own test, else march-c). `--force`: a rerun into the same
+    directory converts again. Returns `spec`."""
+    _run_autombist(
+        [*cmd, "convert", str(config), "--out", str(spec), "--force"]
+        + (["--algo", algo] if algo is not None else []),
+        "convert",
     )
-    if proc.returncode != 0:
-        raise AutombistRunError(
-            f"autombist generate failed (exit {proc.returncode}): {proc.stderr}"
-        )
-    matches = sorted(out.glob("*/manifest.json"))
-    if not matches:
-        raise AutombistRunError(
-            f"autombist generate produced no */manifest.json under {out}"
-        )
-    if len(matches) > 1:
-        raise AutombistRunError(
-            f"autombist generate produced multiple manifest.json files under "
-            f"{out}: {matches}"
-        )
-    return matches[0]
+    if not spec.is_file():
+        raise AutombistRunError(f"autombist convert wrote no spec: no {spec}")
+    return spec
 
 
-def invoke_autombist_wrap_test_access(
-    module_dir: Path, cmd: Sequence[str] = ("autombist",)
-) -> None:
-    """Run `<cmd> wrap-test-access --manifest <module_dir> --emit-icl`, which
-    wraps the generated design's control/status ports with a JTAG TAP and an
-    IJTAG network and records the result in manifest.json's `test_access`
-    block. autoMBIST needs the warptap package importable, plus Yosys and
-    Icarus Verilog on PATH."""
-    proc = subprocess.run(
-        [*cmd, "wrap-test-access", "--manifest", str(module_dir), "--emit-icl"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise AutombistRunError(
-            f"autombist wrap-test-access failed (exit {proc.returncode}): "
-            f"{proc.stderr or proc.stdout}"
-        )
+def invoke_autombist_spec_generate(
+    spec: Path, out: Path, cmd: Sequence[str] = ("autombist",)
+) -> Path:
+    """Run `<cmd> generate <spec> --out <out>`, autoMBIST's spec flow: every
+    controller the spec (mbist.yml) names, the MBIST top, jtag.yml and build.json
+    under `out`. Returns `out`/build.json."""
+    _run_autombist([*cmd, "generate", str(spec), "--out", str(out)], "generate")
+    build = out / "build.json"
+    if not build.is_file():
+        raise AutombistRunError(f"autombist generate wrote no build.json in {out}")
+    return build
+
+
+def invoke_autombist_add_jtag(
+    jtag_yml: Path, cmd: Sequence[str] = ("autombist",)
+) -> Path:
+    """Run `<cmd> add_jtag <jtag_yml>`: the JTAG TAP (and IJTAG network) inserted
+    into the MBIST top as jtag.yml asks, the chip recorded in jtag/chip.json beside
+    it, which is returned. autoMBIST needs warptap importable and Yosys on PATH."""
+    _run_autombist([*cmd, "add_jtag", str(jtag_yml)], "add_jtag")
+    chip = jtag_yml.parent / "jtag" / "chip.json"
+    if not chip.is_file():
+        raise AutombistRunError(f"autombist add_jtag recorded no chip: no {chip}")
+    return chip
 
 
 def _quote(path: Path) -> str:
@@ -1290,10 +1304,10 @@ def access_nonscan_settings(
         instance_categories,
     )
 
-    if manifest.test_access is None:
+    if manifest.test_access is None or not manifest.test_access.has_tap:
         raise AutombistManifestError(
             "a TAP runs non-scan only in a design wrapped for JTAG access "
-            "(test_access)"
+            "(test_access, or a chip add_jtag built); this one has no TAP"
         )
     globs = tuple(
         sorted(
@@ -1436,12 +1450,15 @@ def synthesize_from_manifest(
     fixture-based integration test). A design wrapped for JTAG access is built
     from its `test_access` block instead of `instances`; its .ofs runs the TAP
     and the IJTAG network, which ff.py jtag tests, non-scan
-    (access_nonscan_settings), unless `scan_tap` makes them scan flops."""
-    if scan_tap and manifest.test_access is None:
+    (access_nonscan_settings), unless `scan_tap` makes them scan flops. A spec
+    build without a TAP is built from its plan too, all of it scan."""
+    access = manifest.test_access
+    has_tap = access is not None and access.has_tap
+    if scan_tap and not has_tap:
         raise ConfigError("scan_tap needs a design wrapped for JTAG access")
     nonscan_cells: tuple[str, ...] = ()
     scan_holds: tuple[tuple[str, int], ...] = ()
-    if manifest.test_access is not None and not scan_tap:
+    if has_tap and not scan_tap:
         nonscan_cells, scan_holds = access_nonscan_settings(manifest)
     workdir = out / "autombist_synth"
     if manifest.test_access is not None:
@@ -1466,7 +1483,8 @@ def synthesize_from_manifest(
     if manifest.test_access is not None:
         # The TAP runs on its own clock, so the design has two clock domains
         # at least, and a scan chain never spans two: one chain per domain.
-        # Non-scan, the TAP's clock clocks no scan flop: one domain.
+        # Non-scan, the TAP's clock clocks no scan flop: one domain. A spec
+        # build's controllers may run on clocks of their own too.
         clock_ports, scan_chains = _clock_domains(
             composed_json_path, composition.top, cell_lib, nonscan_cells
         )
@@ -1508,7 +1526,7 @@ def synthesize_from_manifest(
 
 
 def run_autombist_generate(
-    config: Path,
+    spec: Path,
     out: Path,
     *,
     autombist_cmd: Sequence[str] = ("autombist",),
@@ -1516,27 +1534,32 @@ def run_autombist_generate(
     cell_lib: Path,
     test_access: bool = False,
     scan_tap: bool = False,
-    algo: str | None = None,
     design: Sequence[tuple[str, str]] = (),
 ) -> AutombistSynthesisResult:
-    """Steps 1-6 in full: invoke autoMBIST -> load its manifest ->
-    synthesize_from_manifest. This is what the CLI and Tcl handlers call.
-    With `test_access`, autoMBIST first wraps the generated design for JTAG
-    access, and the wrapped design is what gets synthesized, its TAP and IJTAG
-    network non-scan -- test instruments, tested by ff.py jtag -- unless
-    `scan_tap`. `algo` picks autoMBIST's MBIST algorithm (its default without
-    it)."""
+    """autoMBIST's spec flow, then synthesis: `autombist generate <spec> --out
+    <out>` writes every controller, the MBIST top and jtag.yml. With
+    `test_access`, `autombist add_jtag <out>/jtag.yml` inserts the TAP (and IJTAG
+    network) and records the chip, which is synthesized from chip.json, its TAP
+    and network non-scan -- test instruments, tested by ff.py jtag -- unless
+    `scan_tap`. Without it, FaultFlow elaborates the MBIST top as add_jtag would,
+    without a TAP, records that netlist (<out>/autombist_elaborated) and
+    synthesizes it. This is what the CLI and Tcl handlers call. The spec picks
+    each controller's test: autoMBIST's spec flow has no --algo."""
+    from faultflow.integrations.autombist_chip import (
+        elaborate_build,
+        load_autombist_build,
+        load_autombist_chip,
+    )
+
     if scan_tap and not test_access:
         raise ConfigError("scan_tap needs test access")
-    manifest_path = invoke_autombist_generate(config, out, cmd=autombist_cmd, algo=algo)
+    build = invoke_autombist_spec_generate(spec, out, cmd=autombist_cmd)
     if test_access:
-        invoke_autombist_wrap_test_access(manifest_path.parent, cmd=autombist_cmd)
-    manifest = load_autombist_manifest(manifest_path)
-    if test_access and manifest.test_access is None:
-        raise AutombistRunError(
-            f"autombist wrap-test-access recorded no wrapped test_access block in "
-            f"{manifest_path}"
-        )
+        chip = invoke_autombist_add_jtag(build.parent / "jtag.yml", cmd=autombist_cmd)
+        manifest = load_autombist_chip(chip)
+    else:
+        record = elaborate_build(build, out / "autombist_elaborated")
+        manifest = load_autombist_build(record)
     return synthesize_from_manifest(
         manifest,
         out=out,

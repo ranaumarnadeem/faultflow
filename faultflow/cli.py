@@ -263,12 +263,15 @@ def _parser() -> argparse.ArgumentParser:
 
     autombist_p = sub.add_parser(
         "autombist-generate",
-        help="Generate a FaultFlow synthesis (.ofs) from an autoMBIST manifest, or "
-        "from a chip autoMBIST's add_jtag recorded",
+        help="Run autoMBIST's spec flow and synthesize the MBIST design it builds "
+        "(.ofs), or a chip autoMBIST's add_jtag recorded",
     )
     autombist_source = autombist_p.add_mutually_exclusive_group(required=True)
     autombist_source.add_argument(
-        "--config", type=Path, help="autoMBIST YAML config: run autombist generate"
+        "--config",
+        type=Path,
+        help="The autoMBIST spec (mbist.yml): run autombist generate on it (and "
+        "add_jtag with --test-access), then synthesize the result",
     )
     autombist_source.add_argument(
         "--chip",
@@ -292,9 +295,8 @@ def _parser() -> argparse.ArgumentParser:
     autombist_p.add_argument(
         "--algo",
         default=None,
-        help="MBIST algorithm, passed to autombist generate --algo (march-c, "
-        "march-raw, march-1r1w, march-2rw, march-x, mats-plus, checkerboard); "
-        "autoMBIST's default without it",
+        help="Removed: autoMBIST's spec flow takes each controller's test from "
+        "mbist.yml; refused",
     )
     autombist_p.add_argument(
         "--liberty",
@@ -338,9 +340,9 @@ def _parser() -> argparse.ArgumentParser:
         "--test-access",
         dest="test_access",
         action="store_true",
-        help="Wrap the generated design for JTAG access (autombist "
-        "wrap-test-access, which needs warptap) and synthesize the wrapped "
-        "design",
+        help="Insert the JTAG TAP (and IJTAG network) jtag.yml asks for with "
+        "autombist add_jtag (it needs warptap) and synthesize the chip it records "
+        "(OUT/jtag/chip.json)",
     )
     autombist_p.add_argument(
         "--scan-tap",
@@ -1255,14 +1257,19 @@ def _handle_autombist_generate(args: object) -> int:
     import faultflow.integrations.autombist as autombist
     from faultflow.integrations.autombist import generate_libraries
 
+    if getattr(args, "algo", None) is not None:
+        raise ConfigError(
+            "--algo is gone: autoMBIST's spec flow takes each controller's test "
+            "from mbist.yml (controllers.<name>.test)"
+        )
     chip = getattr(args, "chip", None)
     test_access = bool(getattr(args, "test_access", False))
     scan_tap = _scan_tap(args)
     if chip is not None:
-        if test_access or getattr(args, "algo", None) is not None:
+        if test_access:
             raise ConfigError(
-                "--test-access and --algo are for --config: a chip from --chip is "
-                "built already, its TAP inserted by add_jtag"
+                "--test-access is for --config: a chip from --chip is built "
+                "already, its TAP inserted by add_jtag"
             )
     else:
         config = Path(getattr(args, "config"))
@@ -1304,7 +1311,6 @@ def _handle_autombist_generate(args: object) -> int:
             design=libraries.design,
             test_access=test_access,
             scan_tap=scan_tap,
-            algo=getattr(args, "algo", None),
         )
     counts = ", ".join(f"{k}={v}" for k, v in sorted(result.instance_counts.items()))
     print(
