@@ -25,6 +25,9 @@ from typing import Any, Callable, Iterable, Mapping
 
 from faultflow.config import FaultflowConfig
 from faultflow.control_trace import Netlist, port_bits
+from faultflow.db import campaign_type_of
+from faultflow.mbist.jtag import TAP_PORTS
+from faultflow.mbist.ofs import CHANNEL_PORTS
 from faultflow.pdk.synth import SynthLibrary
 from faultflow.project import tap_access
 from faultflow.project.assemble import assemble_soc
@@ -48,6 +51,7 @@ from faultflow.project.composed_block import (
 from faultflow.project.manifest import BlockSpec, ProjectError, SocProject
 from faultflow.project.soc_wrapper import soc_wrapper
 from faultflow.retarget import retarget_patterns
+from faultflow.scan.bypass import bypass_manifest
 from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.checks import compressed_block_bridges, compressed_block_cells
 from faultflow.scan.clocks import resolve_declared_clocks
@@ -99,11 +103,44 @@ def _static_holds(project: SocProject, base: FaultflowConfig) -> dict[str, int]:
     return hold
 
 
+# The SoC's own channel ports beside a TAP, whose pins have their default names
+# (mbist-insert names a chip's the same: faultflow.mbist.ofs).
+_TAP_CHANNELS = dict(CHANNEL_PORTS)
+
+
+def _clear_of_the_tap(cfg: FaultflowConfig) -> FaultflowConfig:
+    """`cfg`, the channel ports of the SoC's own compression and compaction named
+    apart from the TAP's pins: ``tdi`` and ``tdo``, their default names, are the
+    TAP's. ProjectError for another of its pins."""
+    sections: dict[str, Any] = {}
+    for section, default in (("compression", "tdi"), ("compaction", "tdo")):
+        spec = getattr(cfg, section)
+        if not spec.enabled or spec.channel_port not in TAP_PORTS:
+            continue
+        if spec.channel_port != default:
+            raise ProjectError(
+                f"[{section}] channel_port is {spec.channel_port}, a pin of the TAP "
+                "soc.test_access adds"
+            )
+        sections[section] = dataclasses.replace(
+            spec, channel_port=_TAP_CHANNELS[section]
+        )
+    return dataclasses.replace(cfg, **sections) if sections else cfg
+
+
+def _own_bypass(cfg: FaultflowConfig) -> str | None:
+    """The bypass port of the SoC's own scan compression, or None without one."""
+    compression = cfg.compression
+    bypass = compression.enabled and compression.bypass
+    return compression.bypass_port if bypass else None
+
+
 def soc_scope(project: SocProject, base: FaultflowConfig, out: Path) -> FaultflowConfig:
     """The SoC's scope under `out`: its tests hold the inputs ``soc.hold`` names,
     beside the base config's ``[scan] hold``. With ``soc.test_access`` the inputs
     behind the TAP are no longer the chip's, so no hold names them; the TAP's own
-    holds are added, and its cells run non-scan (faultflow.project.tap_access)."""
+    holds are added, its cells run non-scan (faultflow.project.tap_access), and the
+    SoC's own channels keep clear of its pins."""
     hold = _static_holds(project, base)
     nonscan = base.scan.nonscan_cells
     access = project.soc.test_access
@@ -126,6 +163,8 @@ def soc_scope(project: SocProject, base: FaultflowConfig, out: Path) -> Faultflo
             base.scan, hold=tuple(hold.items()), nonscan_cells=nonscan
         ),
     )
+    if access is not None:
+        cfg = _clear_of_the_tap(cfg)
     return dataclasses.replace(cfg, netlist=cfg.scan_json_path)
 
 
@@ -451,14 +490,15 @@ def _add_test_access(
     access = project.soc.test_access
     assert access is not None
     wrapper = manifest["wrapper"]
+    bypass = _own_bypass(cfg)
     values = tap_access.control_values(
-        access, wrapper["holds"], _static_holds(project, base)
+        access, wrapper["holds"], _static_holds(project, base), bypass
     )
     work = cfg.workspace_dir / "test_access"
     tap, jtag = tap_access.build_tap(
         access, project.soc.top, SynthLibrary.from_config(base), work
     )
-    nets = tap_access.splice_tap(module, tap, access)
+    nets = tap_access.splice_tap(module, tap, access, bypass)
     netlist = Netlist(module, _load(resolve_scan_cell_map(cfg)))
     for name, cell in module["cells"].items():
         if name.startswith(f"{tap_access.PREFIX}__"):
@@ -483,7 +523,7 @@ def _add_test_access(
         for mode, held in wrapper["holds"].items()
     }
     wrapper["access"] = tap_access.access_record(
-        access, jtag, values, nets, project.soc.top, work
+        access, jtag, values, nets, project.soc.top, work, bypass
     )
 
 
@@ -506,11 +546,6 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
             raise ProjectError(
                 "soc.test_access with soc.dft isn't supported yet: the network's "
                 "select stays on pins"
-            )
-        if cfg.compression.enabled or cfg.compaction.enabled:
-            raise ProjectError(
-                "soc.test_access with the SoC's own compression or compaction isn't "
-                "supported yet"
             )
     blocks: dict[str, tuple[str, dict[str, Any]]] = {}
     paths: dict[str, Path] = {}
@@ -568,7 +603,7 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
                 "soc.test_access with wrappers an IEEE 1500 WSP controls isn't "
                 "supported yet: their modes are set through WSI"
             )
-        tap_access.check_soc(access, module)
+        tap_access.check_soc(access, module, _own_bypass(cfg))
     # Every pin's direction on the cell, as the cell map gives the glue's: what
     # drives what, wherever the composed netlist is read.
     trace = Netlist(module, cell_map)
@@ -732,6 +767,7 @@ def run_soc_project(
     target_coverage: float | None = None,
     clean: bool = False,
     soc_patterns: Path | None = None,
+    bypass: bool = False,
     compress: Callable[[FaultflowConfig], Any] | None = None,
     compact: Callable[[FaultflowConfig], Any] | None = None,
 ) -> SocScopes:
@@ -742,12 +778,16 @@ def run_soc_project(
     `compress` and `compact` -- its scan-compress and scan-compact -- serve the SoC's
     own decompressor and compactor, which the base config's ``[compression]`` and
     ``[compaction]`` give the SoC's wrapper chains (the blocks' are their manifests').
-    """
-    if base.scan.test_setup is not None:
-        raise ProjectError(
-            "[scan] test_setup applies to one chip's scan test; a project's blocks "
-            "and SoC each take their own, which a project doesn't set up yet"
-        )
+    `bypass` runs the EXTEST through their bypass, a campaign of its own."""
+    for key, program in (
+        ("[scan] test_setup", base.scan.test_setup),
+        ("[compression] bypass_setup", base.compression.bypass_setup),
+    ):
+        if program is not None:
+            raise ProjectError(
+                f"{key} applies to one chip's scan test; a project's blocks and SoC "
+                "each take their own, which a project doesn't set up yet"
+            )
     build = build_soc(project, base, out)
     check_scan(build.cfg)
     if build.cfg.compression.enabled or build.cfg.compaction.enabled:
@@ -760,6 +800,12 @@ def run_soc_project(
             compress(build.cfg)
         if build.cfg.compaction.enabled and compact is not None:
             compact(build.cfg)
+    if bypass:
+        # Before the blocks' INTEST runs: the SoC must have one.
+        try:
+            bypass_manifest(_load(build.cfg.scan_manifest_path))
+        except ScanError as exc:
+            raise ProjectError(f"SoC {project.soc.top}: {exc}") from exc
     options: dict[str, Any] = {
         "scan": True,
         "clean": clean,
@@ -772,7 +818,7 @@ def run_soc_project(
         _stage_block(cfg, block.generic_json, block.scan_manifest)
         run_atpg(cfg, **options, export_patterns=cfg.output_dir / INTEST_PATTERNS)
         blocks[block.soc_instance] = cfg
-    soc = dataclasses.replace(build.cfg, test_mode="extest")
+    soc = dataclasses.replace(build.cfg, test_mode="extest", scan_bypass=bypass)
     if soc_patterns is not None:
         options["export_patterns"] = soc_patterns
     run_atpg(soc, **options)
@@ -916,7 +962,7 @@ def soc_chip_coverage(project: SocProject, scopes: SocScopes) -> Any:
         Scope(
             "soc",
             soc.db_path,
-            "scan_extest",
+            campaign_type_of(True, "extest", soc.scan_bypass),
             lambda key: identities.get(key, [("soc", key)]),
         )
     )

@@ -228,6 +228,12 @@ def _parser() -> argparse.ArgumentParser:
     project.add_argument(
         "-p", "--project", type=Path, required=True, help="Project manifest JSON"
     )
+    project.add_argument(
+        "--bypass",
+        action="store_true",
+        help="run: the SoC's EXTEST through the bypass of its own scan compression "
+        "([compression] bypass in the base config), a campaign of its own",
+    )
     project.add_argument("--block", help="retarget: the block whose patterns")
     project.add_argument(
         "--patterns",
@@ -931,6 +937,7 @@ def main(argv: list[str] | None = None) -> int:
                     target_coverage=args.target_coverage,
                     clean=args.clean,
                     export_patterns=args.export_patterns,
+                    bypass=args.bypass,
                 )
                 .message
             )
@@ -1247,6 +1254,11 @@ def _handle_check_cells(args: argparse.Namespace, cfg: FaultflowConfig) -> int:
 
 def _handle_project_action(args: Any, parser: argparse.ArgumentParser) -> int:
     """ff.py project retarget / write-patterns: from the project's run."""
+    if args.bypass:
+        parser.error(
+            "--bypass is project run's: its patterns say themselves that they go "
+            "through the bypass"
+        )
     service = FlowService(runner_factory=Runner)
     if args.action == "retarget":
         if args.block is None or args.out is None:

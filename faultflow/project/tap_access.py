@@ -13,6 +13,11 @@ the controls' nets, with warptap's insertion and the frozen, nested synthesis an
 inserted MBIST design gets (:mod:`faultflow.mbist.synth`), and spliced into the
 SoC under ``faultflow_access__``: no synthesis pass ever sees the SoC and the TAP
 together.
+
+One control need not be an input of the SoC: the bypass of the SoC's own scan
+compression (``[compression] bypass_port``), which the decompressor's wrapper reads.
+Its TDR drives an output port of the SoC, 0 in every mode's program; a second program
+per mode leaves it at 1 (``bypass_setups``).
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from faultflow.config import CompressionConfig
 from faultflow.control_trace import port_bits
 from faultflow.integrations.autombist import _quote, _run_yosys
 from faultflow.mbist.access import control_steps
@@ -59,8 +65,11 @@ def scan_holds(spec: AccessSpec) -> tuple[tuple[str, int], ...]:
     return ((spec.reset.port, int(spec.reset.active_low)), ("trst_n", 1), ("tck", 0))
 
 
-def check_soc(spec: AccessSpec, module: Mapping[str, Any]) -> None:
-    """Refuse a SoC (`module`, composed) the TAP can't go into."""
+def check_soc(
+    spec: AccessSpec, module: Mapping[str, Any], bypass: str | None = None
+) -> None:
+    """Refuse a SoC (`module`, composed) the TAP can't go into. `bypass`: the
+    bypass port of the SoC's own scan compression, if it has one."""
     ports = module.get("ports", {})
     taken = [port for port in TAP_PORTS if port in ports]
     if taken:
@@ -71,8 +80,23 @@ def check_soc(spec: AccessSpec, module: Mapping[str, Any]) -> None:
     inputs = {name for name, _ in port_bits(module, "input")}
     for control in spec.controls:
         port = ports.get(control)
+        if control == bypass:
+            if port is not None:
+                raise ProjectError(
+                    f"soc.test_access: {control} is the SoC's compression bypass "
+                    "([compression] bypass_port) and a port of the SoC too"
+                )
+            continue
         if port is None or port.get("direction") != "input":
-            raise ProjectError(f"soc.test_access: {control} isn't an input of the SoC")
+            raise ProjectError(
+                f"soc.test_access: {control} isn't an input of the SoC"
+                + (
+                    "; the bypass of the SoC's own scan compression needs "
+                    "[compression] enabled and bypass = true"
+                    if control == CompressionConfig().bypass_port
+                    else ""
+                )
+            )
         if len(port.get("bits", [])) != 1 or control not in inputs:
             raise ProjectError(
                 f"soc.test_access: {control} is a bus; one-bit controls only"
@@ -87,15 +111,16 @@ def control_values(
     spec: AccessSpec,
     mode_holds: Mapping[str, Mapping[str, int]],
     holds: Mapping[str, int],
+    bypass: str | None = None,
 ) -> dict[str, dict[str, int]]:
     """Each control's value in each test mode: the mode's, for a wrapper's mode pin
-    (`mode_holds`: mode -> input -> value), else the one `holds` (soc.hold and
-    [scan] hold) gives it in every test."""
+    (`mode_holds`: mode -> input -> value), 0 for the compression bypass (`bypass`),
+    else the one `holds` (soc.hold and [scan] hold) gives it in every test."""
     values: dict[str, dict[str, int]] = {}
     for control in spec.controls:
         per_mode: dict[str, int] = {}
         for mode in MODES:
-            wanted = mode_holds.get(mode, {}).get(control)
+            wanted = 0 if control == bypass else mode_holds.get(mode, {}).get(control)
             held = holds.get(control)
             if wanted is not None and held is not None and wanted != held:
                 raise ProjectError(
@@ -167,11 +192,15 @@ def build_tap(
 
 
 def splice_tap(
-    module: dict[str, Any], tap: Mapping[str, Any], spec: AccessSpec
+    module: dict[str, Any],
+    tap: Mapping[str, Any],
+    spec: AccessSpec,
+    bypass: str | None = None,
 ) -> dict[str, list[int]]:
     """Put the host module `tap` into the composed SoC `module`, in place: the
     controls' ports leave it, their nets driven by the TDRs; the TAP's pins join
-    it; its reset is the SoC's. Returns each control's nets."""
+    it; its reset is the SoC's. The compression bypass (`bypass`), no input of the
+    SoC, joins it as an output its TDR drives. Returns each control's nets."""
     ports = module["ports"]
     next_net = _next_net_id(module)
     mapping: dict[int, int] = {}
@@ -195,7 +224,12 @@ def splice_tap(
         return [int(b) for b in soc_bits]
 
     for control in spec.controls:
-        control_nets[control] = bind(control + _OUT, control)
+        if control == bypass:
+            bits = [fresh(int(b)) for b in tap["ports"][control + _OUT]["bits"]]
+            ports[control] = {"direction": "output", "bits": bits}
+            control_nets[control] = bits
+        else:
+            control_nets[control] = bind(control + _OUT, control)
     bind(spec.reset.port, spec.reset.port)
     added = {
         port: {
@@ -222,7 +256,8 @@ def splice_tap(
         copy["bits"] = [fresh(b) for b in copy["bits"]]
         names[f"{PREFIX}__{name}"] = copy
     for control in spec.controls:
-        del ports[control]
+        if control != bypass:
+            del ports[control]
         names.setdefault(
             control, {"hide_name": 0, "bits": control_nets[control], "attributes": {}}
         )
@@ -239,22 +274,36 @@ def access_record(
     control_nets: Mapping[str, list[int]],
     soc_top: str,
     out: Path,
+    bypass: str | None = None,
 ) -> dict[str, Any]:
     """The SoC wrapper record's ``access``: each control's nets and per-mode values,
-    the setup program that loads them in each mode, and the ICL and BSDL."""
-    setups = {}
-    for mode in MODES:
-        steps = control_steps([ControlSpec(c, values[c][mode]) for c in spec.controls])
+    the setup program that loads them in each mode -- and with the compression bypass
+    (`bypass`) among them, the one that also opens it -- and the ICL and BSDL."""
+
+    def program(mode: str, opened: bool) -> list[dict[str, Any]]:
+        steps = control_steps(
+            [
+                ControlSpec(c, 1 if opened and c == bypass else values[c][mode])
+                for c in spec.controls
+            ]
+        )
         vectors = retarget(jtag.graph, jtag.root, steps, opcode=jtag.opcode)
         if any(v.kind != "tck" for v in vectors):
             raise ProjectError("soc.test_access: the program unexpectedly runs a clock")
-        setups[mode] = setup_to_list(
+        return setup_to_list(
             tap_setup(
                 [(v.tms, v.tdi) for v in vectors],
                 reset_port=spec.reset.port,
                 reset_active_low=spec.reset.active_low,
             )
         )
+
+    setups = {mode: program(mode, False) for mode in MODES}
+    opens = (
+        {"bypass_setups": {mode: program(mode, True) for mode in MODES}}
+        if bypass in spec.controls
+        else {}
+    )
     out.mkdir(parents=True, exist_ok=True)
     try:
         icl, bsdl = write_descriptions(jtag, spec.jtag, soc_top, out)
@@ -267,6 +316,7 @@ def access_record(
             for c in spec.controls
         },
         "setups": setups,
+        **opens,
         "icl": str(icl),
         "bsdl": str(bsdl),
     }

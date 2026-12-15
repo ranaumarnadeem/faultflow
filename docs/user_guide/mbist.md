@@ -293,6 +293,9 @@ program. A run whose program leaves the bit at the other value, or doesn't set i
 refused. `scan-compress` and `scan-compact` check that the head muxes follow the TDR's own
 cell. The bit is test access: `ff.py jtag` grades it, scan doesn't.
 
+The bypass of an SoC's own compression goes behind the SoC's TAP the same way: name
+`comp_bypass` among [`soc.test_access`'s controls](running_without_shell.md#project).
+
 ---
 
 ## Boundary scan

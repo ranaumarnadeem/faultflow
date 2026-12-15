@@ -657,8 +657,9 @@ Its exported patterns carry `access: bypass`; `write-patterns` and `shell-covera
 them, and the tester program holds the bypass pin at 1 -- a functional input named by
 `bypass_port` only while the chains shift, with the pattern's own value in the capture.
 A STIL file holds one kind of pattern: write the compressed and the bypass ones
-separately. `ff.py intest --bypass` does the same for a wrapped block. EXTEST needs no
-bypass; a SoC's own decompressor can't be bypassed yet.
+separately. `ff.py intest --bypass` does the same for a wrapped block. A block's EXTEST
+needs no bypass; a SoC's, loaded by the SoC's own decompressor, has one:
+[`ff.py project --bypass`](running_without_shell.md#project).
 
 ### EXTEST of a compressed or compacted block
 

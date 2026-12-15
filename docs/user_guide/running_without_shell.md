@@ -188,7 +188,7 @@ muxes keep them out, so the core costs nothing and none of its faults is graded:
 ## `project`
 
 ```bash
-python3 ff.py project -p project.json [--clean] [--max ROUNDS] [-t PCT] [--export-patterns PATH]
+python3 ff.py project -p project.json [--clean] [--max ROUNDS] [-t PCT] [--export-patterns PATH] [--bypass]
 ```
 
 The hierarchical test of an SoC: each block's INTEST and the SoC's EXTEST, added
@@ -202,6 +202,7 @@ into one chip coverage number in which every fault counts once. This command tak
 | `--max ROUNDS` | no | Maximum progressive ATPG rounds per scope |
 | `-t PCT` | no | Target coverage percent per scope |
 | `--export-patterns PATH` | no | Write the SoC's EXTEST patterns, as the composed SoC takes them (as STIL: `project write-patterns`) |
+| `--bypass` | no | The SoC's EXTEST through the [bypass](configuration.md#bypass) of the SoC's own compression: a campaign of its own, and the chip number with it |
 
 Each block is wrapped and scanned on its own first: `[wrap] enabled = true`, then
 `ff.py scan` and `ff.py scan-check`. The project composes the SoC from those frozen
@@ -257,11 +258,17 @@ TAP; the SoC's patterns (EXTEST and retargeted INTEST) start with it, and the te
 hold `trst_n` at 1, `tck` at 0 and the reset inactive. The ICL and BSDL are written
 in the SoC scope's workspace (`.faultflow/test_access/`).
 
+The SoC's own compression and compaction (below) go with a TAP: their channel ports are
+then named `comp_si` and `comp_so`, since `tdi` and `tdo` are the TAP's, unless
+`channel_port` names them otherwise. With `[compression] bypass = true`, `comp_bypass`
+(`bypass_port`) may be one of the `controls` too, though it is no glue input: the bypass
+is then a TDR and no pin of the chip. Each mode gets a second program that opens it, which
+the patterns of a `--bypass` run start with.
+
 The TAP's faults are JTAG's (`excluded_jtag`), never graded by scan; where a control
 enters a boundary cell, the fault is the cell's and scan grades it, as with a pin.
-Not yet with a TAP: blocks a WSP controls, `soc.dft`, the SoC's own compression, a
-block's test-mode input behind the TAP, and grading the TAP itself with `ff.py jtag`
-at SoC level.
+Not yet with a TAP: blocks a WSP controls, `soc.dft`, a block's test-mode input behind
+the TAP, and grading the TAP itself with `ff.py jtag` at SoC level.
 
 A block with scan compression or compaction is spliced as `scan-compress` and
 `scan-compact` left it: the glue instantiates it by the ports of its composed chip --
@@ -292,9 +299,11 @@ the network is part of the shell.
 The base config's `[compression]` and `[compaction]` are the SoC's own: the project runs
 `scan-compress` (and `scan-compact`) on the SoC's scope after its scan-check, and its
 EXTEST loads the SoC's chains -- the wrapper chains, every one of them -- by channel
-words through that decompressor, with no plain ports (the SoC has no core to bypass).
-The patterns are the composed SoC's (`<soc>_compressed`); they replay on its cells and
-every credit is reproduced in the full protocol and on the composed chip. Blocks run
+words through that decompressor. The patterns are the composed SoC's
+(`<soc>_compressed`, or `<soc>_compacted`); they replay on its cells and every credit is
+reproduced in the full protocol and on the composed chip. With `[compression] bypass =
+true` each chain also has a plain head and tail, and `ff.py project --bypass` runs EXTEST
+through them: the same patterns and verdicts as without the SoC's compression. Blocks run
 INTEST with the decompressor and compactor their own manifests record, not the base
 config's. A SoC whose chains include core chains (blocks scanned without compression,
 their chains brought to pins) can't have its own decompressor yet, and `soc.dft` and the

@@ -3618,7 +3618,9 @@ class Runner:
         (faultflow.wrap.record.mode_setup) -- not both -- or none."""
         user = self._user_test_setup()
         try:
-            own = mode_setup(manifest, str(self.cfg.test_mode))
+            own = mode_setup(
+                manifest, str(self.cfg.test_mode), bypass=self.cfg.scan_bypass
+            )
         except WrapError as exc:
             raise RunnerError(str(exc)) from exc
         if own and user:
@@ -3743,13 +3745,10 @@ class Runner:
                 "scan)"
             )
         if self.cfg.scan_bypass:
-            if mode == "extest" or is_soc_wrapper(wrapper):
+            if mode == "extest" and not is_soc_wrapper(wrapper):
                 raise RunnerError(
                     "EXTEST loads the wrapper chains through plain ports, or a WSP's "
                     "serial path, already: run it without the compression bypass"
-                    if mode == "extest"
-                    else "the compression bypass of a SoC's own decompressor isn't "
-                    "driven yet: run the SoC's scan test through its channels"
                 )
             try:
                 bypass_manifest(manifest)
@@ -3758,6 +3757,8 @@ class Runner:
             if (
                 select_behind_tap(manifest) is not None
                 and self.cfg.compression.bypass_setup is None
+                # A SoC's own TAP (soc.test_access) comes with its programs.
+                and not (wrapper or {}).get("access")
             ):
                 raise RunnerError(
                     "the compression bypass is behind the TAP: name the test setup "
@@ -3807,10 +3808,12 @@ class Runner:
                     "twice"
                 )
             scope = "extest"
+            # Through a SoC's compression bypass, its chains are loaded as if it had
+            # no decompressor (run_manifest has none).
             generic_json, run_manifest, chip_chains, blocking = self._extest_graybox(
-                manifest, generic_json
+                run_manifest if self.cfg.scan_bypass else manifest, generic_json
             )
-            cfg = with_core(self.cfg, blocking)
+            cfg = with_core(cfg, blocking)
             if _is_composed(manifest):
                 cfg = _without_composed_chip(cfg)
             # The core's resets, as the block's own scan test holds them: the
@@ -3835,9 +3838,10 @@ class Runner:
         # cfg.blackbox_instances. Non-scan flops and held inputs are tied the
         # same way (scan.nonscan).
         nonscan = self._nonscan_setup(run_manifest, generic_json, extra_holds)
-        if scope != "extest":
+        if scope != "extest" or _soc_composed(manifest):
             # A bypass behind the TAP: this run's program must leave it as the run
-            # loads the chains. (EXTEST's chains load through plain ports either way.)
+            # loads the chains. (A block's EXTEST loads them through plain ports
+            # either way.)
             try:
                 check_select_program(
                     manifest,
@@ -3942,7 +3946,12 @@ class Runner:
         fp["manifest_hash"] = str(manifest.get("generic_json_hash", ""))
         fp["atpg_view_schema_ver"] = ATPG_VIEW_SCHEMA_VER
         # The real wrapper's EXTEST is a campaign of its own, beside INTEST's.
-        campaign_type = CAMPAIGN_TYPE_SCAN_EXTEST if scope == "extest" else None
+        # (Through a SoC's compression bypass: the bypass's.)
+        campaign_type = (
+            CAMPAIGN_TYPE_SCAN_EXTEST
+            if scope == "extest" and not self.cfg.scan_bypass
+            else None
+        )
         with self._db(scan=True) as conn:
             campaign_id = self._check_fingerprint(
                 conn, fp, scan=True, campaign_type=campaign_type
@@ -3974,7 +3983,7 @@ class Runner:
             and not is_serial(run_manifest)
             # A SoC with its own decompressor loads its chains -- all wrapper chains --
             # by channel words: the patterns are the chip's as they are.
-            and not _soc_composed(manifest)
+            and not (_soc_composed(manifest) and not self.cfg.scan_bypass)
         ):
             # As the whole block takes them: its chains' numbers, and the wrapper
             # chains' length to shift. (WS_EXTEST's patterns shift the chip's own

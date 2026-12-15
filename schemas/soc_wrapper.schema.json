@@ -73,8 +73,17 @@
       "type": "object",
       "additionalProperties": {"enum": [0, 1]}
     },
+    "setups": {
+      "type": "object",
+      "required": ["functional", "intest", "extest"],
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 1,
+        "items": {"type": "object"}
+      }
+    },
     "access": {
-      "description": "The SoC inputs a TAP drives instead (soc.test_access): each control's nets and value per mode, the setup program that loads them in each mode, and the TAP's ICL and BSDL.",
+      "description": "The SoC inputs a TAP drives instead (soc.test_access): each control's nets and value per mode, the setup program that loads them in each mode (bypass_setups: the one that also opens the SoC's compression bypass, when that is a control), and the TAP's ICL and BSDL.",
       "type": "object",
       "required": ["reset", "controls", "setups", "icl", "bsdl"],
       "additionalProperties": false,
@@ -101,15 +110,8 @@
             }
           }
         },
-        "setups": {
-          "type": "object",
-          "required": ["functional", "intest", "extest"],
-          "additionalProperties": {
-            "type": "array",
-            "minItems": 1,
-            "items": {"type": "object"}
-          }
-        },
+        "setups": {"$ref": "#/$defs/setups"},
+        "bypass_setups": {"$ref": "#/$defs/setups"},
         "icl": {"type": "string"},
         "bsdl": {"type": "string"}
       }

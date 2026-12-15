@@ -481,10 +481,12 @@ class FlowService:
         target_coverage: float | None = None,
         clean: bool = False,
         export_patterns: Path | None = None,
+        bypass: bool = False,
     ) -> OperationResult:
         """Build the SoC of a faultflow_project_v2 project, run each block's INTEST
         and the SoC's EXTEST (its patterns exported to `export_patterns` when
-        given), then aggregate the chip number."""
+        given; with `bypass`, through the bypass of the SoC's own scan
+        compression), then aggregate the chip number."""
         from faultflow.config import load_config
         from faultflow.project.manifest import load_soc_project
         from faultflow.project.soc_flow import (
@@ -509,6 +511,7 @@ class FlowService:
             target_coverage=target_coverage,
             clean=clean,
             soc_patterns=export_patterns,
+            bypass=bypass,
         )
         chip = soc_chip_coverage(project, scopes)
         json_path, txt_path = write_soc_report(chip, out_dir)

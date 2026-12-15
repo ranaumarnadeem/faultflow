@@ -106,9 +106,8 @@ Implemented today:
 Hierarchical compression, IJTAG static control and boundary scan are in; these parts are
 not, and are put off until asked for:
 
-- **Setting a generated wrapper's controls through the TAP.** A control that lives in a
-  generated wrapper, such as the compression bypass, is a pin (`sim --scan --bypass` runs
-  patterns through it).
+- **`soc.dft`'s generated channel network beside a TAP** (`soc.test_access`): the
+  network's select bus is pins, so a project that asks for both is refused.
 - **Broadcasting one set of channel pins to several identical blocks** to test them at
   once.
 - **A SoC's own scan compression together with `soc.dft`'s generated channel network**:
