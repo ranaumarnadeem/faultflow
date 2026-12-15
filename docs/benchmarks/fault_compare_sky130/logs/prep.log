@@ -1,0 +1,9 @@
+s27 sha=56ea7cea8399 cells=14 ffs=3 flops_left_after_cut=0 quaigh_rc=0 sites=44 Coverage 86.36364
+s298 sha=3e75804fbf0c cells=73 ffs=14 flops_left_after_cut=0 quaigh_rc=0 sites=238 Coverage 88.2353
+s344 sha=08493fccc7cd cells=92 ffs=15 flops_left_after_cut=0 quaigh_rc=0 sites=302 Coverage 90.06622
+s382 sha=164c584b9dbe cells=107 ffs=21 flops_left_after_cut=0 quaigh_rc=0 sites=333 Coverage 87.38739
+s526 sha=56a4cc607a3a cells=112 ffs=21 flops_left_after_cut=0 quaigh_rc=0 sites=363 Coverage 88.429756
+s820 sha=f9412e6853ed cells=150 ffs=5 flops_left_after_cut=0 quaigh_rc=0 sites=607 Coverage 98.352554
+s1238 sha=3c3926d458ed cells=328 ffs=18 flops_left_after_cut=0 quaigh_rc=0 sites=1244 Coverage 95.53859
+s1423 sha=a631cd23388e cells=442 ffs=74 flops_left_after_cut=0 quaigh_rc=0 sites=1381 Coverage 89.28313
+PREP DONE

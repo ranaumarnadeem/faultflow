@@ -1,0 +1,15 @@
+# Fault SCL config for Sky130 HD (written for the matched FaultFlow-vs-Fault run;
+# Fault 0.9.4 ships OSU035, Nangate and IHP configs only). Same shape as Tech/ihp-sg13g2.
+dffMatches:
+  # Default match should be the last element
+  - name: sky130_fd_sc_hd__dfrtp_*,sky130_fd_sc_hd__dfstp_*,sky130_fd_sc_hd__dfbbp_*,sky130_fd_sc_hd__dfrtn_*,sky130_fd_sc_hd__dfxtp_*
+    d: D
+    q: Q
+    clk: CLK
+muxInfo:
+  name: sky130_fd_sc_hd__mux2_1
+  a: A1 # a when S
+  b: A0 # b when !S
+  s: S
+  "y": "X"
+  invertedOutput: false

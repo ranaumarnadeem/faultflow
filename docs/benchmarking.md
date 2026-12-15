@@ -193,6 +193,14 @@ Fault on 10 threads and FaultFlow on one worker. Setup, per-design table, logs,
 scripts and a rerun harness (three repetitions a point, fixed thread counts; not run
 yet): [docs/benchmarks/fault_compare](https://github.com/ranaumarnadeem/faultflow/tree/dev/docs/benchmarks/fault_compare).
 
+Fault's ATPG grades only a design's combinational cut. On eight ISCAS-89 circuits
+mapped to Sky130, FaultFlow's whole full-scan flow (synthesis, scan insertion, scan
+check, ATPG graded through the scan protocol) took 70.8 s on one worker. On the cut
+of the same netlists, with its default thread pool, Fault's ATPG took 3,186.4 s with
+its default generator and 37.9 s with Quaigh, the latter at 9.8x FaultFlow's CPU
+time. Totals are means of three repetitions; setup, per-design table and records:
+[docs/benchmarks/fault_compare_sky130](https://github.com/ranaumarnadeem/faultflow/tree/dev/docs/benchmarks/fault_compare_sky130).
+
 ## Transition Delay Faults
 
 ### Hybrid ATPG
