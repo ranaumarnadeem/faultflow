@@ -24,6 +24,7 @@ from faultflow.wrap.block import (
 from faultflow.wrap.cell import CELL_ATTR, INDEX_ATTR, ROLE_ATTR, SIDE_ATTR
 from faultflow.wrap.classify import CLOCK, CONTROL, DATA, EXCLUDED, classify
 from faultflow.wrap.errors import WrapError
+from faultflow.yosys import run_yosys
 
 ROOT = Path(__file__).resolve().parents[3]
 CELL_MAP_PATH = ROOT / "cells/sky130/sky130_fd_sc_hd.json"
@@ -290,10 +291,9 @@ def test_the_wrapped_block_in_the_functional_mode_is_the_block(
     modules = {"blk": original, "blk_wrapped": wrapped}
     netlist.write_text(json.dumps({"modules": modules}), encoding="utf-8")
     verilog = tmp_path / "both.v"
-    subprocess.run(
-        ["yosys", "-q", "-p", f"read_json {netlist}; write_verilog -noattr {verilog}"],
-        check=True,
-    )
+    run_yosys(
+        ["yosys", "-q", "-p", f"read_json {netlist}; write_verilog -noattr {verilog}"]
+    ).check_returncode()
     rng = random.Random(1500)
     lines = [
         "`timescale 1ns/1ps",

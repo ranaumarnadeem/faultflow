@@ -39,6 +39,7 @@ from faultflow.integrations.autombist import (
 )
 from faultflow.integrations.autombist_jtag import rebuild_network
 from faultflow.project.assemble import AssembleError
+from faultflow.yosys import run_yosys
 from warptap_helpers import skip_unless_warptap
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -163,7 +164,7 @@ def _simulate(
     """(bist_done, bist_fail) that `testbench` reports for the composed
     netlist, simulated with the PDK cell models and the behavioral memory."""
     gate = work / "gate.v"
-    written = _run(
+    written = run_yosys(
         [
             "yosys",
             "-q",
@@ -172,7 +173,7 @@ def _simulate(
             f"write_verilog -noattr {gate}",
         ]
     )
-    assert written.returncode == 0, written.stdout + written.stderr
+    assert written.returncode == 0, written.stdout
     memory = work / "memory.v"
     memory.write_text(MEMORY_MODEL, encoding="utf-8")
     tb = work / "tb.v"

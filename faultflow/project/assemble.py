@@ -34,12 +34,12 @@ from __future__ import annotations
 
 import itertools
 import shutil
-import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from faultflow.pdk.synth import DELETE_LIBERTY_CELLS, LibraryArg, SynthLibrary
+from faultflow.yosys import run_yosys
 
 _TOP_ATTRS = ("1", "00000000000000000000000000000001", 1, True)
 
@@ -719,13 +719,7 @@ def assemble_soc(
     )
     script_path.write_text("\n".join(script_lines) + "\n", encoding="utf-8")
 
-    proc = subprocess.run(
-        [yosys, "-Q", "-s", str(script_path)],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
+    proc = run_yosys([yosys, "-Q", "-s", str(script_path)])
     log_path.write_text(proc.stdout, encoding="utf-8")
     if proc.returncode != 0:
         raise AssembleError(f"SoC glue synthesis failed; see {log_path}")

@@ -15,6 +15,10 @@ faultflow grades. When the input is Verilog, faultflow renders the locked
 netlist (for verification). Yosys is also used to techmap generic scan cells onto Sky130
 scan flip-flops.
 
+faultflow starts Yosys with `COLUMNS=10000`. Without it, Yosys hangs in ABC when there is no
+terminal (`TERM` unset or `dumb`, as in a service or CI) and `TMPDIR` is longer than 35
+characters. Set it too when you run a generated script by hand in such a place.
+
 Configured with `[design] netlist`, `cell_lib`, `liberty`, and `yosys_ver`.
 
 ### CaDiCaL — SAT solving

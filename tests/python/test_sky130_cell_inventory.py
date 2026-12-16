@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import json
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 
 from faultflow.cell_map import is_supported_or_deferred, load_cell_map
+from faultflow.yosys import run_yosys
 
 ROOT = Path(__file__).resolve().parents[2]
 CELL_MAP = ROOT / "cells/sky130/sky130_fd_sc_hd.json"
@@ -62,13 +62,7 @@ def _synth_sky130_json(
         ),
         encoding="utf-8",
     )
-    proc = subprocess.run(
-        ["yosys", "-q", "-s", str(script_path)],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
+    proc = run_yosys(["yosys", "-q", "-s", str(script_path)])
     log_path.write_text(proc.stdout, encoding="utf-8")
     if proc.returncode != 0:
         raise RuntimeError(f"yosys synth failed for {top}; see {log_path}")

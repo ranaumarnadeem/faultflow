@@ -51,7 +51,6 @@ import hashlib
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -69,6 +68,7 @@ from faultflow.integrations.autombist import (
     load_instance_manifest,
     read_json_object,
 )
+from faultflow.yosys import run_yosys
 
 CHIP_FORMAT = "autombist-chip"
 BUILD_FORMAT = "autombist-spec-build"
@@ -211,11 +211,9 @@ def _yosys(script_lines: list[str], tmp: Path, what: str) -> None:
         raise AutombistChipError(f"{what} needs yosys")
     script = tmp / "script.ys"
     script.write_text("\n".join(script_lines) + "\n", encoding="utf-8")
-    proc = subprocess.run(
-        [yosys, "-q", "-s", str(script)], capture_output=True, text=True, check=False
-    )
+    proc = run_yosys([yosys, "-q", "-s", str(script)])
     if proc.returncode != 0:
-        log = (proc.stderr or proc.stdout).strip().splitlines()[-5:]
+        log = proc.stdout.strip().splitlines()[-5:]
         raise AutombistChipError(f"yosys failed {what}: " + " / ".join(log))
 
 

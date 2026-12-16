@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from faultflow.yosys import run_yosys
+
 ROOT = Path(__file__).resolve().parents[2]
 CHIP = ROOT / "tests/fixtures/mbist_chip"
 COLLARS = ROOT / "tests/fixtures/autombist/collar_spec"
@@ -264,16 +266,13 @@ def gate_verilog(composed_json: Path, work: Path) -> Path:
     """A synthesized (composed) chip netlist as gate-level Verilog, in `work`."""
     gate = work / "gate.v"
     work.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
+    run_yosys(
         [
             "yosys",
             "-q",
             "-p",
             f"read_liberty -lib {LIBERTY}; read_json {composed_json}; "
             f"write_verilog -noattr {gate}",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+        ]
+    ).check_returncode()
     return gate

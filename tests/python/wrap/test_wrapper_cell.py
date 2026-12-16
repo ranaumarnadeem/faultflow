@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from faultflow.wrap.cell import INPUT, SIDES, CellNets, add_cell, spec
+from faultflow.yosys import run_yosys
 
 ROOT = Path(__file__).resolve().parents[3]
 CELL_MAP = ROOT / "cells/sky130/sky130_fd_sc_hd.json"
@@ -90,10 +91,9 @@ def _iverilog(modules: dict[str, Any], work: Path) -> list[list[str]]:
     netlist = work / "cells.json"
     netlist.write_text(json.dumps({"modules": modules}), encoding="utf-8")
     verilog = work / "cells.v"
-    subprocess.run(
-        ["yosys", "-q", "-p", f"read_json {netlist}; write_verilog -noattr {verilog}"],
-        check=True,
-    )
+    run_yosys(
+        ["yosys", "-q", "-p", f"read_json {netlist}; write_verilog -noattr {verilog}"]
+    ).check_returncode()
     steps = [_steps(row) for row in ROWS]
     return _simulate(verilog, list(modules), INPUTS, steps, work)
 

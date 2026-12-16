@@ -152,6 +152,7 @@ from faultflow.wrap.serial import (
     serial_extest,
     serial_manifest,
 )
+from faultflow.yosys import run_yosys
 
 log = logging.getLogger(__name__)
 
@@ -910,13 +911,7 @@ class Runner:
                 latch_techmap(latch_cells, tristate), encoding="utf-8"
             )
         script.write_text(self._rendered_yosys_script(source), encoding="utf-8")
-        proc = subprocess.run(
-            ["yosys", "-s", str(script)],
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            check=False,
-        )
+        proc = run_yosys(["yosys", "-s", str(script)])
         (self.cfg.logs_dir / "yosys.log").write_text(proc.stdout, encoding="utf-8")
         if proc.returncode != 0:
             raise RunnerError(f"Yosys failed; see {self.cfg.logs_dir / 'yosys.log'}")
@@ -932,13 +927,7 @@ class Runner:
             and self.cfg.liberty.exists()
             else "stat"
         )
-        proc = subprocess.run(
-            ["yosys", "-Q", "-p", f"{read_cmd}; {stat_cmd}"],
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            check=False,
-        )
+        proc = run_yosys(["yosys", "-Q", "-p", f"{read_cmd}; {stat_cmd}"])
         cells = area = None
         for line in proc.stdout.splitlines():
             # Plain stat (no liberty): "   Number of cells:             47"

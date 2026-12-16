@@ -63,6 +63,7 @@ from faultflow.config import ConfigError, JtagConfig
 from faultflow.pdk.synth import DELETE_LIBERTY_CELLS, LibraryArg, SynthLibrary
 from faultflow.project.assemble import AssembleError, block_stub_verilog, compose_soc
 from faultflow.scan.stitch import scan_clock_domains, scan_domain_count
+from faultflow.yosys import run_yosys, yosys_env
 
 MANIFEST_FORMAT = "autombist_instance_manifest"
 
@@ -717,8 +718,11 @@ def _run_autombist(argv: list[str], what: str) -> None:
     """Run an autoMBIST command line. Every invoke_* takes `cmd`, a command
     PREFIX (`("autombist",)` or `("python3", "-m", "autombist.cli")`), not a
     single binary name: the console script can be on PATH where `python -m
-    autombist.cli` can't import the module, or the other way round."""
-    proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+    autombist.cli` can't import the module, or the other way round. autoMBIST
+    synthesizes a controller for its area, hence Yosys's environment."""
+    proc = subprocess.run(
+        argv, capture_output=True, text=True, check=False, env=yosys_env()
+    )
     if proc.returncode != 0:
         raise AutombistRunError(
             f"autombist {what} failed (exit {proc.returncode}): "
@@ -811,13 +815,7 @@ def _run_yosys(
         raise AssembleError("autoMBIST synthesis requires yosys on PATH")
     script_path.parent.mkdir(parents=True, exist_ok=True)
     script_path.write_text("\n".join(script_lines) + "\n", encoding="utf-8")
-    proc = subprocess.run(
-        [yosys, "-Q", "-s", str(script_path)],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
+    proc = run_yosys([yosys, "-Q", "-s", str(script_path)])
     log_path.write_text(proc.stdout, encoding="utf-8")
     if proc.returncode != 0:
         raise AssembleError(f"{error_message}; see {log_path}")

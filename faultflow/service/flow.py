@@ -6,7 +6,6 @@ import logging
 import os
 from pathlib import Path
 import shutil
-import subprocess
 from typing import Any, Callable
 
 from faultflow.config import FaultflowConfig
@@ -37,6 +36,7 @@ from faultflow.service.models import (
     Scalar,
     SynthesisResult,
 )
+from faultflow.yosys import run_yosys
 
 log = logging.getLogger(__name__)
 
@@ -626,13 +626,7 @@ class FlowService:
             f"read_json {_quote(source)}\nwrite_verilog {_quote(temporary)}\n",
             encoding="utf-8",
         )
-        proc = subprocess.run(
-            [yosys, "-Q", "-s", str(script)],
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            check=False,
-        )
+        proc = run_yosys([yosys, "-Q", "-s", str(script)])
         (cfg.logs_dir / "yosys_write_netlist.log").write_text(
             proc.stdout, encoding="utf-8"
         )

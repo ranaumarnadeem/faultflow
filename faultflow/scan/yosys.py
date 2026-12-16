@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import shutil
-import subprocess
 from pathlib import Path
 
 from faultflow.scan.errors import ScanError
+from faultflow.yosys import run_yosys
 
 
 def _quote(path: Path) -> str:
@@ -42,13 +42,7 @@ def run_scan_techmap(
         + "\n",
         encoding="utf-8",
     )
-    proc = subprocess.run(
-        [yosys, "-Q", "-s", str(script_path)],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
+    proc = run_yosys([yosys, "-Q", "-s", str(script_path)])
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(proc.stdout, encoding="utf-8")
     if proc.returncode != 0:
@@ -86,13 +80,7 @@ def run_scan_techmap_json(
         + "\n",
         encoding="utf-8",
     )
-    proc = subprocess.run(
-        [yosys, "-Q", "-s", str(script_path)],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
+    proc = run_yosys([yosys, "-Q", "-s", str(script_path)])
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(proc.stdout, encoding="utf-8")
     if proc.returncode != 0:
@@ -119,13 +107,7 @@ def json_to_verilog(
         f"write_verilog -noattr {_quote(output_verilog)}",
     ]
     script_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    proc = subprocess.run(
-        [yosys, "-Q", "-s", str(script_path)],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
+    proc = run_yosys([yosys, "-Q", "-s", str(script_path)])
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(proc.stdout, encoding="utf-8")
     if proc.returncode != 0:
@@ -168,13 +150,7 @@ def verilog_to_json(
         f"write_json {_quote(output_json)}",
     ]
     script_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    proc = subprocess.run(
-        [yosys, "-Q", "-s", str(script_path)],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
+    proc = run_yosys([yosys, "-Q", "-s", str(script_path)])
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(proc.stdout, encoding="utf-8")
     if proc.returncode != 0:
