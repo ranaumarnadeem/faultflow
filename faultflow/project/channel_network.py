@@ -7,7 +7,8 @@ channel bus out of it. A SoC doesn't give every block pins of its own: ``soc.dft
 - fans ``dft_ci`` out to every block's channel inputs (a block of fewer channels reads
   its low bits), and
 - puts the compacted channels of the block ``dft_sel`` names on ``dft_co`` (its low
-  bits, the rest 0; a value no block has gives 0).
+  bits, the rest 0; a value no block has gives 0), or, for a value past the blocks',
+  those of each copy in a broadcast group side by side (faultflow.project.broadcast).
 
 The glue leaves the blocks' channel ports unconnected; FaultFlow punches them to ports
 of the SoC (``<instance>__<port>``, :func:`punch_ports`) and wraps it
@@ -34,6 +35,7 @@ from typing import Any, Iterable, Mapping
 from faultflow.control_trace import Netlist, one_net
 from faultflow.pdk.synth import LibraryArg
 from faultflow.project.assemble import assemble_soc
+from faultflow.project.broadcast import BroadcastGroup
 from faultflow.project.manifest import ProjectError
 
 CI_PORT = "dft_ci"
@@ -72,12 +74,15 @@ class BlockChannels:
 class ChannelNetwork:
     """The budget and the blocks it serves, in select order: block ``k`` is selected
     by ``dft_sel`` = k -- pins of the chip, or (``select_behind_tap``) the SoC's output
-    of that name, a register of its TAP."""
+    of that name, a register of its TAP. Broadcast group ``g`` (``groups``) is
+    selected by the value after the blocks' and the groups' before it: its copies'
+    compacted channels side by side on ``dft_co``, the first copy's lowest."""
 
     channels_in: int
     channels_out: int
     blocks: tuple[BlockChannels, ...]
     select_behind_tap: bool = False
+    groups: tuple[BroadcastGroup, ...] = ()
 
     def __post_init__(self) -> None:
         for block in self.blocks:
@@ -91,16 +96,54 @@ class ChannelNetwork:
                     f"block {block.instance} has {block.co_width} output channels, "
                     f"soc.dft.channels_out is {self.channels_out}"
                 )
+        by = {block.instance: block for block in self.blocks}
+        for group in self.groups:
+            for member in group.members:
+                found = by.get(member)
+                if found is None or found.co_port is None:
+                    raise ProjectError(
+                        f"broadcast group {group.name}: {member} is no block with a "
+                        "compactor"
+                    )
+                if found.co_width != group.co_width:
+                    raise ProjectError(
+                        f"broadcast group {group.name}: {member} has "
+                        f"{found.co_width} output channels, not {group.co_width}"
+                    )
+            if len(group.members) * group.co_width > self.channels_out:
+                raise ProjectError(
+                    f"broadcast group {group.name}: {len(group.members)} copies of "
+                    f"{group.co_width} output channels, soc.dft.channels_out is "
+                    f"{self.channels_out}"
+                )
 
     @property
     def select_width(self) -> int:
-        return select_width(len(self.blocks))
+        return select_width(len(self.blocks) + len(self.groups))
 
     def select_value(self, instance: str) -> int:
         for index, block in enumerate(self.blocks):
             if block.instance == instance:
                 return index
         raise ProjectError(f"the network has no block {instance}")
+
+    def group_value(self, name: str) -> int:
+        for index, group in enumerate(self.groups):
+            if group.name == name:
+                return len(self.blocks) + index
+        raise ProjectError(f"the network has no broadcast group {name}")
+
+    def routes(self, value: int) -> list[tuple[int, int]]:
+        """What ``dft_sel`` = `value` puts on ``dft_co``: (block index, the bit its
+        compacted channels start at), for each block it shows."""
+        if value < len(self.blocks):
+            return [(value, 0)] if self.blocks[value].co_port else []
+        index = value - len(self.blocks)
+        if index >= len(self.groups):
+            return []
+        group = self.groups[index]
+        order = {block.instance: k for k, block in enumerate(self.blocks)}
+        return [(order[m], j * group.co_width) for j, m in enumerate(group.members)]
 
     def select_pins(self) -> list[str]:
         """The chip's select pins; none with the select behind the TAP."""
@@ -166,6 +209,13 @@ def network_wrapper_verilog(
             pad = network.channels_out - block.co_width
             value = f"{{{{{pad}{{1'b0}}}}, co_{k}}}" if pad else f"co_{k}"
             cases.append(f"      {network.select_width}'d{k}: co_r = {value};")
+    for g, group in enumerate(network.groups):
+        code = len(network.blocks) + g
+        cases.append(f"      {network.select_width}'d{code}: begin")
+        for k, start in network.routes(code):
+            top = start + group.co_width - 1
+            cases.append(f"        co_r[{top}:{start}] = co_{k};")
+        cases.append("      end")
     lines += [
         "  always @* begin",
         f"    co_r = {network.channels_out}'d0;",
@@ -316,7 +366,8 @@ def check_network(
     if behind and SEL_PORT in ports:
         return [f"the chip shows {SEL_PORT}, which its TAP sets, as a port"]
     ci = [int(b) for b in ports[CI_PORT]["bits"]]
-    co = [int(b) for b in ports[CO_PORT]["bits"]]
+    # An output bit no block ever shows is tied: a constant, "0", not net 0.
+    co = [b if isinstance(b, str) else int(b) for b in ports[CO_PORT]["bits"]]
     if behind:
         register = [remap.get(n) for n in channel_nets[SEL_PORT]]
         sel = [bit for bit in register if isinstance(bit, int)]
@@ -360,13 +411,13 @@ def check_network(
             for k, net in enumerate(sel):
                 free[net] = bool((value >> k) & 1)
             cache: dict[int, bool] = {}
-            for j, net in enumerate(co):
-                got = _eval(netlist, core, net, free, cache, prefix)
-                want = (
-                    free[outs[value][j]]
-                    if value in outs and j < len(outs[value])
-                    else False
-                )
+            shown: dict[int, int] = {}  # dft_co bit -> the block output net on it
+            for k, start in network.routes(value):
+                for j, out in enumerate(outs.get(k, [])):
+                    shown[start + j] = out
+            for j, bit in enumerate(co):
+                got = _eval(netlist, core, bit, free, cache, prefix)
+                want = free[shown[j]] if j in shown else False
                 if got != want:
                     errors.append(
                         f"{CO_PORT}[{j}] with {SEL_PORT} = {value} is {int(got)}, "

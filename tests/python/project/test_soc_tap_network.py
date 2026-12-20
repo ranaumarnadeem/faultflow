@@ -34,7 +34,7 @@ from faultflow.project.soc_flow import (
 )
 from scan_credit import soc_compressed_credit_not_reproduced
 from scan_replay import replay_on_cells
-from soc_v2_fixtures import write_soc_v2
+from soc_v2_fixtures import add_alu_copy, write_soc_v2
 from warptap_helpers import skip_unless_warptap
 from wrap_flow import manifest_validator
 
@@ -69,30 +69,7 @@ def _tools() -> None:
 def _project(root: Path, **soc: Any) -> Path:
     """write_soc_v2()'s SoC of compressed, compacted blocks with a third one: the
     first block again, its wrapper chain the last of the SoC's one chain."""
-    path = write_soc_v2(root, compressed=True, compact=True, **soc)
-    glue = root / "soc_glue.v"
-    text = glue.read_text(encoding="utf-8")
-    for old, new in (
-        ("output chip_out);", "output chip_out, output [3:0] acc_c, output carry_c);"),
-        ("wire w_mid;", "wire w_mid; wire w_c;"),
-        (".wbr_so_ext(wso)", ".wbr_so_ext(w_c)"),
-        (
-            "  assign chip_out",
-            "  alu_acc u_c(.clk(clk), .rst(rst_b), .add_sub(add_sub), .b(count_o),\n"
-            "              .acc(acc_c), .carry(carry_c), .scan_en(scan_en),\n"
-            "              .wbr_si_ext(w_c), .wbr_so_ext(wso),\n"
-            "              .wbr_intest(t_intest), .wbr_extest(t_extest));\n"
-            "  assign chip_out",
-        ),
-    ):
-        assert text.count(old) == 1, old
-        text = text.replace(old, new)
-    glue.write_text(text, encoding="utf-8")
-    data = json.loads(path.read_text(encoding="utf-8"))
-    first = data["blocks"][0]
-    data["blocks"].append({**first, "name": "blkC", "soc_instance": "u_c"})
-    path.write_text(json.dumps(data), encoding="utf-8")
-    return path
+    return add_alu_copy(root, write_soc_v2(root, compressed=True, compact=True, **soc))
 
 
 class Soc:

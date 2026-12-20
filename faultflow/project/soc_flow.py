@@ -31,6 +31,7 @@ from faultflow.mbist.ofs import CHANNEL_PORTS
 from faultflow.pdk.synth import SynthLibrary
 from faultflow.project import tap_access
 from faultflow.project.assemble import assemble_soc
+from faultflow.project.broadcast import BroadcastPlan, plan_groups
 from faultflow.project.chip import chip_manifest
 from faultflow.project.channel_network import (
     CI_PORT,
@@ -52,7 +53,7 @@ from faultflow.project.composed_block import (
 )
 from faultflow.project.manifest import BlockSpec, ProjectError, SocProject
 from faultflow.project.soc_wrapper import soc_wrapper
-from faultflow.retarget import retarget_patterns
+from faultflow.retarget import retarget_group_patterns, retarget_patterns
 from faultflow.scan.bypass import bypass_manifest
 from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.checks import compressed_block_bridges, compressed_block_cells
@@ -78,6 +79,7 @@ class SocBuild:
     cfg: FaultflowConfig
     blocks: dict[str, tuple[str, dict[str, Any]]]
     remaps: dict[str, dict[int, int | str]]
+    plan: BroadcastPlan = BroadcastPlan((), ())
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -130,18 +132,31 @@ def _clear_of_the_tap(cfg: FaultflowConfig) -> FaultflowConfig:
     return dataclasses.replace(cfg, **sections) if sections else cfg
 
 
+def _broadcast(
+    project: SocProject, blocks: Mapping[str, tuple[str, dict[str, Any]]]
+) -> BroadcastPlan:
+    """soc.dft.broadcast's groups of the SoC's `blocks` (faultflow.project.broadcast);
+    none without it."""
+    dft = project.soc.dft
+    if dft is None or not dft.broadcast:
+        return BroadcastPlan((), ())
+    manifests = {instance: manifest for instance, (_, manifest) in blocks.items()}
+    return plan_groups(project.blocks, manifests, dft.channels_out)
+
+
 def _exported_controls(
-    project: SocProject, cfg: FaultflowConfig, compressed: int
+    project: SocProject, cfg: FaultflowConfig, compressed: int, groups: int = 0
 ) -> dict[str, int]:
     """The controls of soc.test_access that a wrapper FaultFlow generates around the
     SoC reads, no inputs of its glue, and their bits: the bypass of the SoC's own scan
-    compression, and the select of the channel network of its `compressed` blocks."""
+    compression, and the select of the channel network of its `compressed` blocks and
+    its broadcast `groups`."""
     access = project.soc.test_access
     found: dict[str, int] = {}
     if cfg.compression.enabled and cfg.compression.bypass:
         found[cfg.compression.bypass_port] = 1
     if project.soc.dft is not None:
-        found[SEL_PORT] = select_width(compressed)
+        found[SEL_PORT] = select_width(compressed + groups)
     controls = access.controls if access is not None else ()
     return {control: found[control] for control in controls if control in found}
 
@@ -399,6 +414,7 @@ def _build_dft(
     normalised: dict[str, NormalisedBlock],
     remaps: dict[str, dict[int, int | str]],
     techmap: Path,
+    plan: BroadcastPlan,
 ) -> dict[str, Any]:
     """The chip a tester connects to when the project has ``soc.dft``: the SoC wrapped
     in the network FaultFlow generates from the pin budget
@@ -406,7 +422,8 @@ def _build_dft(
     ports unconnected; they are punched to ports of a copy of the SoC (the graded SoC
     is untouched), which ``<soc>_dft`` wraps. Each compressed block's record in the
     SoC manifest then names the ``dft_ci``/``dft_co`` pins and the ``dft_sel`` value
-    that reach it. Returns the manifest's ``dft`` entry."""
+    that reach it, and each of `plan`'s broadcast groups gets a record of its own
+    (``broadcast_groups``). Returns the manifest's ``dft`` entry."""
     spec = project.soc.dft
     assert spec is not None
     records = manifest.get("compressed_blocks", [])
@@ -453,7 +470,7 @@ def _build_dft(
     if behind_tap:
         channel_nets[SEL_PORT] = [int(b) for b in access["controls"][SEL_PORT]["nets"]]
     network = ChannelNetwork(
-        spec.channels_in, spec.channels_out, tuple(channels), behind_tap
+        spec.channels_in, spec.channels_out, tuple(channels), behind_tap, plan.groups
     )
     soc_with_ports = work / f"{project.soc.top}_ports.json"
     punch_ports(soc_json, project.soc.top, punched)
@@ -502,6 +519,8 @@ def _build_dft(
             "value": value,
         }
         record["chip"] = "dft"
+    if plan.groups:
+        manifest["broadcast_groups"] = _group_records(network, records, behind_tap)
     return {
         "top": dft_top,
         "json": str(dft_json),
@@ -511,7 +530,67 @@ def _build_dft(
         "select_pins": network.select_pins(),
         **({"select_control": SEL_PORT} if behind_tap else {}),
         "blocks": [b.instance for b in channels],
+        **(
+            {
+                "broadcast": {
+                    "groups": [g.name for g in plan.groups],
+                    "alone": {instance: why for instance, why in plan.alone},
+                }
+            }
+            if spec.broadcast
+            else {}
+        ),
     }
+
+
+def _group_records(
+    network: ChannelNetwork, records: Sequence[dict[str, Any]], behind_tap: bool
+) -> list[dict[str, Any]]:
+    """Each broadcast group's record in the SoC manifest: its first copy's, as a
+    tester reaches the copies at once -- the group's select value, and each copy's
+    compacted channels on its own ``dft_co`` bits, read with the compactor's fanout
+    (one row per bit, the copies' rows the same). The copies must take their clock
+    from the same SoC pin."""
+    by = {str(r["instance"]): r for r in records}
+    found: list[dict[str, Any]] = []
+    for group in network.groups:
+        leader = by[group.leader]
+        clocks = {str(by[m].get("clock_pin", "")) for m in group.members}
+        if len(clocks) != 1:
+            raise ProjectError(
+                f"broadcast group {group.name}: its copies' decompressors are clocked "
+                f"from different SoC pins ({', '.join(sorted(clocks))}); clock them "
+                "from one"
+            )
+        outs = bit_names(CO_PORT, network.channels_out)
+        width = group.co_width
+        value = network.group_value(group.name)
+        found.append(
+            {
+                **{
+                    k: v
+                    for k, v in leader.items()
+                    if k not in ("core_cells", "bridges")
+                },
+                "instance": group.access,
+                "name": group.name,
+                "members": list(group.members),
+                "channel_outs": outs[: width * len(group.members)],
+                "member_outs": {
+                    m: outs[j * width : (j + 1) * width]
+                    for j, m in enumerate(group.members)
+                },
+                "fanout": [
+                    list(row) for _ in group.members for row in leader["fanout"]
+                ],
+                "select": {
+                    "pins": network.select_pins(),
+                    **({"control": SEL_PORT} if behind_tap else {}),
+                    "value": value,
+                },
+            }
+        )
+    return found
 
 
 def _add_test_access(
@@ -521,6 +600,7 @@ def _add_test_access(
     data: dict[str, Any],
     module: dict[str, Any],
     manifest: dict[str, Any],
+    plan: BroadcastPlan,
 ) -> None:
     """Put soc.test_access's TAP into the composed SoC (`module`, in place) and
     record in the SoC's wrapper how each mode is set: the controls' values leave
@@ -529,7 +609,11 @@ def _add_test_access(
     assert access is not None
     wrapper = manifest["wrapper"]
     compressed = [str(r["instance"]) for r in manifest.get("compressed_blocks", [])]
-    exports = _exported_controls(project, cfg, len(compressed))
+    exports = _exported_controls(project, cfg, len(compressed), len(plan.groups))
+    # As the network numbers them (_build_dft): the blocks, then the groups.
+    selects = {instance: number for number, instance in enumerate(compressed)}
+    for g, group in enumerate(plan.groups):
+        selects[group.access] = len(compressed) + g
     values = tap_access.control_values(
         access, wrapper["holds"], _static_holds(project, base), exports
     )
@@ -569,8 +653,7 @@ def _add_test_access(
         project.soc.top,
         work,
         exports,
-        # As the network numbers them (_build_dft).
-        {instance: number for number, instance in enumerate(compressed)},
+        selects,
         cfg.jtag,
     )
 
@@ -639,13 +722,14 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
     data = _load(composed)
     module = data["modules"][project.soc.top]
     cell_map = _load(resolve_scan_cell_map(cfg))
+    plan = _broadcast(project, blocks)
     if access is not None:
         if any(str(m["wrapper"].get("control")) == "wsp" for _, m in blocks.values()):
             raise ProjectError(
                 "soc.test_access with wrappers an IEEE 1500 WSP controls isn't "
                 "supported yet: their modes are set through WSI"
             )
-        exports = _exported_controls(project, cfg, len(normalised))
+        exports = _exported_controls(project, cfg, len(normalised), len(plan.groups))
         tap_access.check_soc(access, module, exports)
     # Every pin's direction on the cell, as the cell map gives the glue's: what
     # drives what, wherever the composed netlist is read.
@@ -732,7 +816,7 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
     if cfg.clocks:
         manifest["clock_off_states"] = list(off_states)
     if access is not None:
-        _add_test_access(project, base, cfg, data, module, manifest)
+        _add_test_access(project, base, cfg, data, module, manifest, plan)
         composed.write_text(json.dumps(data, indent=2), encoding="utf-8")
     techmap = write_scan_techmap(
         cfg.generated_scripts_dir / "faultflow_scanff_map.v",
@@ -748,7 +832,16 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
     )
     if project.soc.dft is not None:
         manifest["dft"] = _build_dft(
-            project, base, cfg, composed, manifest, blocks, normalised, remaps, techmap
+            project,
+            base,
+            cfg,
+            composed,
+            manifest,
+            blocks,
+            normalised,
+            remaps,
+            techmap,
+            plan,
         )
     manifest.update(
         {
@@ -761,17 +854,25 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
     cfg.scan_manifest_path.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
-    return SocBuild(composed, cfg, blocks, remaps)
+    return SocBuild(composed, cfg, blocks, remaps, plan)
 
 
 @dataclass(frozen=True)
 class SocScopes:
     """A finished project's scopes: each block's INTEST (by instance) and the SoC's
-    EXTEST, and the SoC as built."""
+    EXTEST, and the SoC as built. A copy in a broadcast group (`credited_by`) runs no
+    INTEST of its own: its group's first copy's campaign stands for it, its patterns
+    proven on every copy of the SoC (`broadcast`: each group's run)."""
 
     blocks: dict[str, FaultflowConfig]
     soc: FaultflowConfig
     build: SocBuild
+    credited_by: dict[str, str] = dataclasses.field(default_factory=dict)
+    broadcast: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+
+    def campaign_of(self, instance: str) -> FaultflowConfig:
+        """The scope whose INTEST campaign grades block `instance`."""
+        return self.blocks[self.credited_by.get(instance, instance)]
 
 
 def _stage_block(cfg: FaultflowConfig, generic_json: Path, manifest_path: Path) -> None:
@@ -857,16 +958,85 @@ def run_soc_project(
         "target_coverage": target_coverage,
     }
     blocks: dict[str, FaultflowConfig] = {}
+    # A broadcast group's copies are the same block: its first copy's INTEST grades
+    # them all, once its patterns replay on every copy of the SoC (below).
+    credited_by = {
+        member: group.leader
+        for group in build.plan.groups
+        for member in group.members[1:]
+    }
     for block in project.blocks:
         cfg = block_scope(base, out, block)
         _stage_block(cfg, block.generic_json, block.scan_manifest)
-        run_atpg(cfg, **options, export_patterns=cfg.output_dir / INTEST_PATTERNS)
+        if block.soc_instance not in credited_by:
+            run_atpg(cfg, **options, export_patterns=cfg.output_dir / INTEST_PATTERNS)
         blocks[block.soc_instance] = cfg
+    broadcast = [
+        _run_group(project, base, out, group.name, blocks[group.leader])
+        for group in build.plan.groups
+    ]
     soc = dataclasses.replace(build.cfg, test_mode="extest", scan_bypass=bypass)
     if soc_patterns is not None:
         options["export_patterns"] = soc_patterns
     run_atpg(soc, **options)
-    return SocScopes(blocks, soc, build)
+    return SocScopes(blocks, soc, build, credited_by, broadcast)
+
+
+def broadcast_patterns_path(leader: FaultflowConfig, group: str) -> Path:
+    """Where a broadcast group's patterns, retargeted onto the SoC, are written: its
+    first copy's scope's output directory."""
+    return leader.output_dir / f"broadcast_{group}.json"
+
+
+def _run_group(
+    project: SocProject,
+    base: FaultflowConfig,
+    out: Path,
+    group: str,
+    leader: FaultflowConfig,
+) -> dict[str, Any]:
+    """Broadcast group `group`'s INTEST: its first copy's patterns retargeted onto the
+    SoC for every copy at once, and proven there (the replay gate) -- written beside
+    its campaign. Returns what the report says of it: its copies, its patterns, and
+    the tester cycles they take, against the same patterns applied to one copy after
+    another."""
+    from faultflow.scan.tester_program import chip_of, cycles
+    from faultflow.wrap.serial import block_access_manifest, for_patterns
+
+    dest = broadcast_patterns_path(leader, group)
+    retarget_block(project, base, out, group, dest)
+    soc = soc_scope(project, base, out)
+    manifest = _load(soc.scan_manifest_path)
+    record = next(g for g in manifest["broadcast_groups"] if g["name"] == group)
+    patterns = json.loads(dest.read_text(encoding="utf-8"))
+    cell_map = _load(resolve_scan_cell_map(soc))
+    together = len(
+        cycles(
+            chip_of(for_patterns(manifest, patterns, cell_map)), patterns, overlap=True
+        )
+    )
+    # One copy alone takes as many cycles as the group: the same loads and unloads.
+    alone = len(
+        cycles(
+            chip_of(block_access_manifest(manifest, str(record["members"][0]))),
+            patterns,
+            overlap=True,
+        )
+    )
+    members = [str(m) for m in record["members"]]
+    return {
+        "name": group,
+        "members": members,
+        "names": [dict(_names(project))[m] for m in members],
+        "patterns": len(patterns),
+        "tester_cycles": together,
+        "tester_cycles_one_at_a_time": alone * len(members),
+        "replayed": True,
+    }
+
+
+def _names(project: SocProject) -> list[tuple[str, str]]:
+    return [(block.soc_instance, block.name) for block in project.blocks]
 
 
 def _core() -> Any:
@@ -988,7 +1158,10 @@ def soc_chip_coverage(project: SocProject, scopes: SocScopes) -> Any:
         def own(key: str, name: str = site.name) -> list[tuple[str, str]]:
             return [(name, key)]
 
-        scope_list.append(Scope(site.name, cfg.db_path, "scan", own))
+        # A copy in a broadcast group: its group's first copy's campaign, the same
+        # block's faults under its own name.
+        graded = scopes.campaign_of(instance)
+        scope_list.append(Scope(site.name, graded.db_path, "scan", own))
     # A compressed block's shell cells are in the graybox's glue: their faults are
     # the shell's -- accounted for, not the chip's logic (the shell's own accounting
     # is stage S). So are the constants' stems: the view ties the cores' outputs, the
@@ -1013,7 +1186,9 @@ def soc_chip_coverage(project: SocProject, scopes: SocScopes) -> Any:
     # A block input port's stem the SoC splits into branches, and a block bit the
     # glue ties to a constant: no fault of the chip.
     accounted = [*tied, *merged_inputs(sites, identities, soc_rows), *shell_identities]
-    return aggregate_soc(project.name, scope_list, tied=accounted)
+    chip = aggregate_soc(project.name, scope_list, tied=accounted)
+    chip.broadcast = list(scopes.broadcast)
+    return chip
 
 
 def retarget_block(
@@ -1021,35 +1196,63 @@ def retarget_block(
 ) -> int:
     """Block `name`'s INTEST patterns, which the project's run under `out`
     exported, as the SoC takes them (faultflow.retarget), written to `dest`: how
-    many."""
-    block = next((b for b in project.blocks if b.name == name), None)
-    if block is None:
-        names = ", ".join(b.name for b in project.blocks)
-        raise ProjectError(f"project {project.name} has no block {name!r} ({names})")
-    cfg = block_scope(base, out, block)
+    many. `name` may be a broadcast group's (``bcast0``): its first copy's patterns,
+    for every copy at once. A copy in a group exported none of its own; its group's
+    first copy's patterns, retargeted onto it alone, are its."""
     soc = soc_scope(project, base, out)
-    patterns = cfg.output_dir / INTEST_PATTERNS
-    for path in (patterns, soc.scan_manifest_path):
-        if not path.exists():
-            raise ProjectError(f"run the project first: no {path}")
+    if not soc.scan_manifest_path.exists():
+        if name not in {b.name for b in project.blocks}:
+            names = ", ".join(b.name for b in project.blocks)
+            raise ProjectError(
+                f"project {project.name} has no block {name!r} ({names})"
+            )
+        raise ProjectError(f"run the project first: no {soc.scan_manifest_path}")
     soc_manifest = _load(soc.scan_manifest_path)
+    groups = {str(g["name"]): g for g in soc_manifest.get("broadcast_groups", [])}
+    group = groups.get(name)
+    by_instance = {b.soc_instance: b for b in project.blocks}
+    if group is not None:
+        block = by_instance[str(group["members"][0])]
+    else:
+        found = next((b for b in project.blocks if b.name == name), None)
+        if found is None:
+            names = ", ".join([*(b.name for b in project.blocks), *groups])
+            raise ProjectError(
+                f"project {project.name} has no block {name!r} ({names})"
+            )
+        block = found
+    # The block whose campaign exported the patterns: a group's first copy.
+    source = block
+    for record in groups.values():
+        members = [str(m) for m in record["members"]]
+        if block.soc_instance in members[1:]:
+            source = by_instance[members[0]]
+    cfg = block_scope(base, out, source)
+    patterns = cfg.output_dir / INTEST_PATTERNS
+    if not patterns.exists():
+        raise ProjectError(f"run the project first: no {patterns}")
     holds = dict(soc.scan.hold)
     for port, value in mode_holds(soc_manifest, "intest").items():
         if holds.setdefault(port, value) != value:
             raise ProjectError(
                 f"[scan] hold holds {port} at {holds[port]}, INTEST at {value}"
             )
-    retargeted = retarget_patterns(
-        json.loads(patterns.read_text(encoding="utf-8")),
-        instance=block.soc_instance,
-        block_manifest=_load(cfg.scan_manifest_path),
-        block_module=_load(cfg.scan_json_path)["modules"][block.top],
-        soc_manifest=soc_manifest,
-        soc_module=_load(soc.scan_json_path)["modules"][project.soc.top],
-        cell_map=_load(resolve_scan_cell_map(soc)),
-        holds=holds,
-    )
-    if any(
+    arguments: dict[str, Any] = {
+        "block_manifest": _load(cfg.scan_manifest_path),
+        "block_module": _load(cfg.scan_json_path)["modules"][block.top],
+        "soc_manifest": soc_manifest,
+        "soc_module": _load(soc.scan_json_path)["modules"][project.soc.top],
+        "cell_map": _load(resolve_scan_cell_map(soc)),
+        "holds": holds,
+    }
+    exported = json.loads(patterns.read_text(encoding="utf-8"))
+    if group is not None:
+        retargeted = retarget_group_patterns(exported, group=group, **arguments)
+    else:
+        retargeted = retarget_patterns(
+            exported, instance=block.soc_instance, **arguments
+        )
+    if group is not None or any(
         record.get("instance") == block.soc_instance
         for record in soc_manifest.get("compressed_blocks", [])
     ):

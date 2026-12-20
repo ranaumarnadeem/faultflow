@@ -243,6 +243,36 @@ def compressed_block(
     return Path(manifest["generic_json"]).resolve(), cfg.scan_manifest_path.resolve()
 
 
+def add_alu_copy(root: Path, path: Path) -> Path:
+    """Add to write_soc_v2()'s SoC of compressed, compacted blocks (its glue
+    leaving the channels to the generated network) a third block: the first one
+    again, ``alu_acc u_c`` (blkC, the same scan JSON and manifest), its wrapper chain
+    the last of the SoC's one chain. Returns the project manifest's path."""
+    glue = root / "soc_glue.v"
+    text = glue.read_text(encoding="utf-8")
+    for old, new in (
+        ("output chip_out);", "output chip_out, output [3:0] acc_c, output carry_c);"),
+        ("wire w_mid;", "wire w_mid; wire w_c;"),
+        (".wbr_so_ext(wso)", ".wbr_so_ext(w_c)"),
+        (
+            "  assign chip_out",
+            "  alu_acc u_c(.clk(clk), .rst(rst_b), .add_sub(add_sub), .b(count_o),\n"
+            "              .acc(acc_c), .carry(carry_c), .scan_en(scan_en),\n"
+            "              .wbr_si_ext(w_c), .wbr_so_ext(wso),\n"
+            "              .wbr_intest(t_intest), .wbr_extest(t_extest));\n"
+            "  assign chip_out",
+        ),
+    ):
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    glue.write_text(text, encoding="utf-8")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    first = data["blocks"][0]
+    data["blocks"].append({**first, "name": "blkC", "soc_instance": "u_c"})
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
 def write_soc_v2(
     root: Path,
     name: str = "soc2",

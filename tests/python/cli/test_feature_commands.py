@@ -268,6 +268,10 @@ def test_a_project_built_by_commands(
         b.generic_json.is_file() and b.scan_manifest.is_file() for b in project.blocks
     )
     assert project.soc.dft is not None and project.soc.dft.channels_out == 3
+    assert not project.soc.dft.broadcast
+    run("project-channels", "--in", "2", "--out", "4", "--broadcast")
+    dft = load_soc_project(tmp_path / "soc.json").soc.dft
+    assert dft is not None and dft.broadcast and dft.channels_out == 4
     assert project.soc.test_access is not None
     assert project.soc.test_access.controls == ("wbr_intest", "wbr_extest")
     assert not project.soc.test_access.reset.active_low

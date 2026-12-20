@@ -388,8 +388,9 @@ COMMAND_HELP = {
         "Share SoC pins between compressed blocks",
         "The network from the SoC's pins to the blocks' channels is generated: -in "
         "pins reach every decompressor, and a select bus picks the block whose "
-        "compactor drives the -out pins. -remove goes back to pins of each block's "
-        "own.",
+        "compactor drives the -out pins. -broadcast also tests copies of one block "
+        "at once, each copy's compacted channels on -out pins of its own. -remove "
+        "goes back to pins of each block's own.",
         "Blocks with scan compression and compaction.",
         "project_channels -project soc.json -in 4 -out 4",
     ),

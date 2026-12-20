@@ -14,6 +14,7 @@ from faultflow.retarget.transform import (
     Segment,
     block_inputs,
     block_segments,
+    retarget_group_patterns,
     retarget_pattern,
     retarget_patterns,
 )
@@ -23,6 +24,7 @@ __all__ = [
     "Segment",
     "block_inputs",
     "block_segments",
+    "retarget_group_patterns",
     "retarget_pattern",
     "retarget_patterns",
 ]

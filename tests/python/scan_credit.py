@@ -601,6 +601,7 @@ def soc_compressed_credit_not_reproduced(
     soc_sites: Mapping[str, Collection[str]] | None,
     environment: Collection[str],
     campaign_type: str = "scan",
+    observe: Collection[str] | None = None,
 ) -> list[tuple[str, str]]:
     """For a compressed block's INTEST patterns retargeted onto its SoC
     (`patterns_path`, access ``block:<instance>``): the (block site key, fault type)
@@ -611,7 +612,8 @@ def soc_compressed_credit_not_reproduced(
     site keys that stand for it). The fault is active from the launch on (the
     setup, preamble and load are fault-free, as the block's grade runs them), and
     each cycle compares what the pattern compares there. A credit with no SoC site is
-    listed. `soc_sites` None: the block is the SoC, its own sites."""
+    listed. `soc_sites` None: the block is the SoC, its own sites. `observe`: only
+    those outputs compared (a broadcast group's copy's own pins), not every one."""
     from faultflow.scan.chip_replay import sim_rows
     from faultflow.scan.tester_program import chip_of, cycles
     from faultflow.wrap.serial import for_patterns
@@ -664,7 +666,11 @@ def soc_compressed_credit_not_reproduced(
     compared: list[frozenset[str]] = []
     for cycle in program:
         live = cycle.phase in ("launch", "capture", "unload")
-        seen = frozenset(p for p, v in cycle.expect.items() if v is not None)
+        seen = frozenset(
+            p
+            for p, v in cycle.expect.items()
+            if v is not None and (observe is None or p in observe)
+        )
         active += [live] * (2 if cycle.pulse else 1)
         compared += [seen] + ([frozenset()] if cycle.pulse else [])
     groups: dict[frozenset[str], list[int]] = {}

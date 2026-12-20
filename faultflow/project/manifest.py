@@ -59,10 +59,14 @@ class DftSpec:
     generates the network between them and the blocks' channels
     (faultflow.project.channel_network) -- ``channels_in`` input pins every block's
     decompressor channels share, ``channels_out`` output pins one block's compacted
-    channels reach, chosen by a select bus."""
+    channels reach, chosen by a select bus. With ``broadcast`` the blocks that are
+    copies of one block are also tested together (faultflow.project.broadcast): one
+    select value puts each copy's compacted channels side by side on the output
+    pins."""
 
     channels_in: int
     channels_out: int
+    broadcast: bool = False
 
 
 @dataclass(frozen=True)
@@ -181,9 +185,13 @@ def load_soc_project(path: str | Path) -> SocProject:
     if raw_dft is not None:
         if not isinstance(raw_dft, dict):
             raise ProjectError("project.soc.dft must be an object")
+        broadcast = raw_dft.get("broadcast", False)
+        if not isinstance(broadcast, bool):
+            raise ProjectError("project.soc.dft.broadcast must be true or false")
         dft = DftSpec(
             channels_in=_positive(raw_dft, "channels_in"),
             channels_out=_positive(raw_dft, "channels_out"),
+            broadcast=broadcast,
         )
     raw_access = raw_soc.get("test_access")
     access = None if raw_access is None else _access(raw_access)

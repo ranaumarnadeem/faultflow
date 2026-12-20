@@ -83,6 +83,8 @@ class ChipCoverage:
     scopes: list[ScopeCoverage] = field(default_factory=list)
     guards: dict[str, Any] = field(default_factory=dict)
     tap: TapCoverage | None = None
+    # soc.dft.broadcast's groups, as faultflow.project.soc_flow ran them.
+    broadcast: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def chip_coverage_percent(self) -> float | None:

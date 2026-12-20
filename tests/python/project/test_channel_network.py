@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from faultflow.config import load_config
+from faultflow.project.broadcast import BroadcastGroup
 from faultflow.project.channel_network import (
     BlockChannels,
     ChannelNetwork,
@@ -87,6 +88,84 @@ def test_the_wrapper_fans_the_inputs_out_and_selects_the_outputs() -> None:
     assert ".u_a__tdi(ci_0)" in rtl and ".u_b__tdo" not in rtl
     # The block pins are the wrapper's ports no more.
     assert "u_a__tdi" not in header
+
+
+COPIES = (
+    BlockChannels("u_a", "u_a__tdi", 2, "u_a__tdo", 2),
+    BlockChannels("u_b", "u_b__tdi", 1, None, 0),
+    BlockChannels("u_c", "u_c__tdi", 2, "u_c__tdo", 2),
+)
+
+
+def _copies_soc() -> dict[str, Any]:
+    soc = _soc()
+    soc["modules"]["soc"]["ports"]["u_c__tdo"]["bits"] = [11, 12]
+    return soc
+
+
+@pytest.mark.unit
+def test_a_broadcast_group_takes_the_select_value_after_the_blocks() -> None:
+    group = BroadcastGroup("bcast0", ("u_a", "u_c"), 2)
+    network = ChannelNetwork(2, 4, COPIES, groups=(group,))
+    # Three blocks and a group: four values, two select bits.
+    assert network.select_width == 2
+    assert network.select_value("u_c") == 2
+    assert network.group_value("bcast0") == 3
+    with pytest.raises(ProjectError, match="no broadcast group"):
+        network.group_value("bcast1")
+    assert network.routes(0) == [(0, 0)]
+    assert network.routes(1) == []  # u_b has no compactor
+    assert network.routes(3) == [(0, 0), (2, 2)]
+    # A fourth block would need a third bit with the group.
+    more = (*COPIES, BlockChannels("u_d", "u_d__tdi", 1, None, 0))
+    assert ChannelNetwork(2, 4, more).select_width == 2
+    assert ChannelNetwork(2, 4, more, groups=(group,)).select_width == 3
+
+
+@pytest.mark.unit
+def test_a_group_the_network_cant_show_is_refused() -> None:
+    def network(*groups: BroadcastGroup, out: int = 4) -> ChannelNetwork:
+        return ChannelNetwork(2, out, COPIES, groups=groups)
+
+    with pytest.raises(ProjectError, match="u_b is no block with a compactor"):
+        network(BroadcastGroup("g", ("u_a", "u_b"), 2))
+    with pytest.raises(ProjectError, match="u_x is no block"):
+        network(BroadcastGroup("g", ("u_a", "u_x"), 2))
+    with pytest.raises(ProjectError, match="u_a has 2 output channels, not 1"):
+        network(BroadcastGroup("g", ("u_a", "u_c"), 1))
+    with pytest.raises(ProjectError, match="2 copies of 2 output channels"):
+        network(BroadcastGroup("g", ("u_a", "u_c"), 2), out=3)
+
+
+@pytest.mark.unit
+def test_the_wrapper_puts_a_groups_copies_side_by_side() -> None:
+    group = BroadcastGroup("bcast0", ("u_a", "u_c"), 2)
+    rtl = network_wrapper_verilog(
+        _copies_soc(), "soc", ChannelNetwork(2, 5, COPIES, groups=(group,)), "soc_dft"
+    )
+    body = rtl.split("case")[1].split("endcase")[0]
+    # Each copy alone, as without broadcast...
+    assert "2'd0: co_r = {{3{1'b0}}, co_0};" in body
+    assert "2'd2: co_r = {{3{1'b0}}, co_2};" in body
+    # ...and both at once, the first copy lowest; the bit past them stays 0.
+    assert (
+        "2'd3: begin\n        co_r[1:0] = co_0;\n        co_r[3:2] = co_2;\n      end"
+        in body
+    )
+    # Every block still reads the same low dft_ci bits.
+    assert "assign ci_0 = dft_ci[1:0];" in rtl and "assign ci_2 = dft_ci[1:0];" in rtl
+
+
+@pytest.mark.unit
+def test_without_groups_the_wrapper_is_as_before() -> None:
+    """No broadcast, no change: the RTL is the one dev writes."""
+    rtl = network_wrapper_verilog(
+        _soc(), "soc", ChannelNetwork(2, 3, BLOCKS), "soc_dft"
+    )
+    body = rtl.split("case")[1].split("endcase")[0]
+    assert "begin" not in body
+    # The two blocks with a compactor, and the default.
+    assert body.count(": co_r = ") == 3 and "default: co_r" in body
 
 
 @pytest.mark.unit
@@ -179,3 +258,24 @@ def test_the_synthesized_network_is_checked_against_its_budget(
     monkeypatch.setattr(network_module, "network_wrapper_verilog", swapped)
     with pytest.raises(ProjectError, match="channel network is wrong"):
         build_soc(project, base, tmp_path / "wrong")
+
+
+@pytest.mark.integration
+def test_output_pins_no_block_drives_are_checked_as_tied(
+    tmp_path: Path, flow_tools: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A budget wider than every block: the bits past them are 0 for every select, a
+    constant in the synthesized chip, which the check reads as one (it once took the
+    constant "0" for net 0 and refused the network)."""
+    from faultflow.project.soc_flow import build_soc
+
+    monkeypatch.chdir(tmp_path)
+    path = write_soc_v2(tmp_path, compressed=True, compact=True, dft=(2, 3))
+    project = load_soc_project(path)
+    build = build_soc(
+        project, load_config(project.base_config, project.soc.top), tmp_path / "out"
+    )
+    manifest = json.loads(build.cfg.scan_manifest_path.read_text("utf-8"))
+    chip = json.loads(Path(manifest["dft"]["json"]).read_text("utf-8"))
+    bits = chip["modules"]["soc_top_dft"]["ports"]["dft_co"]["bits"]
+    assert len(bits) == 3 and bits[2] == "0"

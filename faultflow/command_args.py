@@ -167,7 +167,10 @@ FLAGS: dict[str, tuple[Flag, ...]] = {
         Flag("max", "run: ATPG rounds per scope at most", int),
         Flag("target", "run: coverage percent per scope to stop at", float),
         Flag("export-patterns", "run: write the SoC's EXTEST patterns there", Path),
-        Flag("block", "retarget: the block whose INTEST patterns"),
+        Flag(
+            "block",
+            "retarget: the block whose INTEST patterns, or a broadcast group (bcast0)",
+        ),
         Flag("patterns", "write_patterns: the SoC's patterns", Path),
         Flag("out", "retarget, write_patterns: the file to write", Path),
         Flag("no-overlap", "write_patterns: each pattern alone", switch=True),
@@ -197,6 +200,11 @@ FLAGS: dict[str, tuple[Flag, ...]] = {
         _PROJECT,
         Flag("in", "Input pins every block's decompressor shares", int),
         Flag("out", "Output pins the selected block's compactor drives", int),
+        Flag(
+            "broadcast",
+            "Also test copies of one block at once, side by side on the output pins",
+            switch=True,
+        ),
         Flag("remove", "Back to channel pins of each block's own", switch=True),
     ),
     "project-test-access": (

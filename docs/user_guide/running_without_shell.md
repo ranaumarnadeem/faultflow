@@ -223,7 +223,8 @@ The manifest (paths resolve against its directory):
   glue), and what `ff.py scan` wrote for it (`generic_json`, `scan_manifest`).
 - `soc`: the glue's `top` and `rtl`; `hold` (optional), SoC inputs the SoC's tests
   hold, beside `[scan] hold`; `dft` (optional), `{"channels_in": N, "channels_out": M}`:
-  the pin budget for the channels of blocks with scan compression (below);
+  the pin budget for the channels of blocks with scan compression (below), and
+  `"broadcast": true` to test copies of one block at once (below);
   `test_access` (optional), SoC inputs put behind a JTAG TAP instead of pins
   (below).
 
@@ -330,6 +331,31 @@ and each load unloading the one before, and the command stops if one output diff
 compaction every chain the pattern compares must end at a SoC output pin; a wrapper
 chain that ends at the next block's plain head port doesn't, and the patterns are not
 retargeted: compact the block, or bring the chain to a pin.
+
+**Copies of one block, tested at once.** With `"broadcast": true` in `soc.dft`
+(`project-channels --broadcast`), blocks that are copies of one block share a select
+value too. `dft_ci` already reaches every block, so one load tests every copy, and in
+that value each copy's compacted channels come out side by side on `dft_co`: the first
+copy on the lowest bits, each on pins of its own, so a failing copy is still told apart.
+Copies must be provably the same: the same `top`, the same scanned netlist, and scan
+manifests that differ only in where their files are (each file they name compared by
+content); each needs scan compression and a compactor, and the copies' decompressors
+must take their clock from one SoC pin. A group holds as many copies as `channels_out`
+fits side by side (`channels_out` / the compactor's channels); a copy left over, or one
+that differs, is tested alone, and the SoC manifest's `dft.broadcast.alone` says why.
+The groups (`bcast0`, `bcast1`, ...) take the select values after the blocks', which
+keep their own, so the select may need a bit more.
+
+The group's INTEST runs once, on its first copy, and its campaign stands for every copy
+in the chip number, each copy's faults under its own name. That holds because the
+project then retargets the patterns onto every copy at once (`broadcast_<group>.json` in
+the first copy's output directory, `access: group:<name>`) and replays them on the chip,
+alone and overlapped, before anything is reported; the run stops if one output differs.
+Behind a TAP each group gets an INTEST program of its own, setting `dft_sel` to the
+group's value. `project retarget --block bcast0` writes a group's patterns again;
+`--block` with a copy's name gives the first copy's patterns on that copy alone. The
+report's `broadcast` entries give each group's patterns and tester cycles against the
+same patterns applied to one copy after another.
 
 The run:
 1. **Compose.** The glue is synthesized with each block as a blackbox, and each

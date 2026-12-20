@@ -51,6 +51,7 @@ def soc_report_dict(chip: ChipCoverage) -> dict[str, object]:
         ],
         "guards": chip.guards,
         **_tap_blocks(chip),
+        **({"broadcast": chip.broadcast} if chip.broadcast else {}),
     }
 
 
@@ -148,6 +149,14 @@ def write_soc_report(chip: ChipCoverage, out_dir: Path) -> tuple[Path, Path]:
             f"  detected:         {detected}",
             f"  coverage_percent: {_percent(100.0 * detected / denominator)}",
         ]
+    if chip.broadcast:
+        lines += ["", "broadcast (copies tested at once; patterns, tester cycles):"]
+        for group in chip.broadcast:
+            lines.append(
+                f"  {group['name']}: {', '.join(group['names'])}: "
+                f"{group['patterns']} patterns, {group['tester_cycles']} cycles "
+                f"(one copy at a time: {group['tester_cycles_one_at_a_time']})"
+            )
     lines += ["", "guards:"]
     lines += [f"  {key}: {value}" for key, value in chip.guards.items()]
     txt_path = out_dir / "soc_coverage.rpt"

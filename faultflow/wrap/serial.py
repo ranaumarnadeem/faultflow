@@ -401,6 +401,19 @@ def block_access_manifest(manifest: Mapping[str, Any], instance: str) -> dict[st
     raise WrapError(f"the SoC records no compressed block {instance}")
 
 
+GROUP_PREFIX = "group:"  # a broadcast group's patterns' access: + the group's name
+
+
+def group_access_manifest(manifest: Mapping[str, Any], name: str) -> dict[str, Any]:
+    """The SoC manifest a broadcast group's patterns are applied with: the SoC's, and
+    beside it the group's record (faultflow.project.broadcast), which reaches every
+    copy at once, as a compressed block's record reaches one."""
+    for record in manifest.get("broadcast_groups", []):
+        if record.get("name") == name:
+            return {**manifest, BLOCK_ACCESS: dict(record)}
+    raise WrapError(f"the SoC records no broadcast group {name}")
+
+
 def for_patterns(
     manifest: Mapping[str, Any],
     patterns: Sequence[Mapping[str, Any]],
@@ -425,6 +438,10 @@ def for_patterns(
     if blocks and blocks == accesses:
         (access,) = blocks
         return block_access_manifest(manifest, access[len(BLOCK_PREFIX) :])
+    groups = {a for a in accesses if a.startswith(GROUP_PREFIX)}
+    if groups and groups == accesses:
+        (access,) = groups
+        return group_access_manifest(manifest, access[len(GROUP_PREFIX) :])
     if accesses - {""}:
         raise WrapError(f"no pattern access {sorted(accesses)}")
     return dict(manifest)

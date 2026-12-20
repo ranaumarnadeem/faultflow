@@ -540,3 +540,108 @@ def retarget_patterns(
         )
         for number, raw in enumerate(patterns)
     ]
+
+
+def _merged(
+    given: Sequence[Mapping[str, bool]], members: Sequence[str], where: str
+) -> dict[str, bool]:
+    """The SoC input values each copy's pattern sets, together; RetargetError where
+    two copies need one input at different values."""
+    merged: dict[str, bool] = {}
+    owner: dict[str, str] = {}
+    for member, values in zip(members, given):
+        for port, value in values.items():
+            if merged.setdefault(port, value) != value:
+                raise RetargetError(
+                    f"{where}: copies {owner[port]} and {member} need SoC input "
+                    f"{port} at different values: drive their inputs from the same "
+                    "SoC inputs to test them together"
+                )
+            owner.setdefault(port, member)
+    return merged
+
+
+def retarget_group_patterns(
+    patterns: Sequence[Mapping[str, Any]],
+    *,
+    group: Mapping[str, Any],
+    block_manifest: Mapping[str, Any],
+    block_module: Mapping[str, Any],
+    soc_manifest: Mapping[str, Any],
+    soc_module: Mapping[str, Any],
+    cell_map: Mapping[str, Any],
+    holds: Mapping[str, int],
+) -> list[dict[str, Any]]:
+    """The exported INTEST patterns of a block whose copies a broadcast group tests
+    together (`group`, the SoC manifest's ``broadcast_groups`` entry): each pattern
+    retargeted for every copy as retarget_patterns() does, the SoC inputs each sets
+    merged (one input two copies need at different values is refused), the group's
+    select held, and ``access: group:<name>``. The channel words reach every copy;
+    the unload is compared on each copy's own pins (faultflow.scan.tester_program
+    reads the group's channel_outs with the fanout repeated per copy)."""
+    members = [str(m) for m in group["members"]]
+    wrapper = block_manifest.get("wrapper")
+    if not isinstance(wrapper, dict) or wrapper.get("control") == "wsp":
+        raise RetargetError(
+            f"broadcast group {group['name']}: its block needs a wrapper with mode pins"
+        )
+    tap = (soc_manifest.get("wrapper") or {}).get("access") or {}
+    controls = tap.get("controls", {})
+    statics = {port: int(c["values"]["intest"]) for port, c in controls.items()}
+    behind = {int(net): port for port, c in controls.items() for net in c["nets"]}
+    access = str(group["instance"])
+    tap_setup: tuple[SetupCycle, ...] = ()
+    if tap:
+        try:
+            tap_setup = mode_setup(soc_manifest, "intest", block=access)
+        except WrapError as exc:
+            raise RetargetError(str(exc)) from exc
+    mode_pins = {
+        str(wrapper["intest"]["port"]): 1,
+        str(wrapper["extest"]["port"]): 0,
+    }
+    scan_pins = frozenset(
+        {
+            str(block_manifest["scan_enable"]),
+            *(str(port) for port in block_manifest.get("scan_inputs", [])),
+            *scan_clock_off(block_module, block_manifest),
+        }
+    )
+    outputs = {label for label, _ in port_bits(block_module, "output")}
+    inputs = {
+        m: block_inputs(block_module, soc_module, cell_map, m, behind) for m in members
+    }
+    found: list[dict[str, Any]] = []
+    for number, raw in enumerate(patterns):
+        pattern = scan_pattern_from_dict(dict(raw))
+        each = [
+            retarget_compressed_pattern(
+                pattern,
+                number,
+                record=group,
+                inputs=inputs[m],
+                outputs=outputs,
+                mode_pins=mode_pins,
+                holds=holds,
+                dropped=scan_pins,
+                setup=tap_setup,
+                statics=statics,
+            )
+            for m in members
+        ]
+        where = f"block pattern {number}"
+        clocks = {p.capture_clocks for p in each}
+        if len(clocks) != 1:
+            seen = sorted(map(str, clocks))
+            raise RetargetError(
+                f"{where}: the copies capture on different SoC clocks {seen}"
+            )
+        merged = dataclasses.replace(
+            each[0],
+            capture_pi_values=_merged(
+                [p.capture_pi_values for p in each], members, where
+            ),
+            shift_pi_values=_merged([p.shift_pi_values for p in each], members, where),
+        )
+        found.append({**scan_pattern_to_dict(merged), "access": access})
+    return found

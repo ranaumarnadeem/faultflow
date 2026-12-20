@@ -41,6 +41,9 @@ Implemented today:
   XOR-tree space compactor behind the scan outputs, each structurally self-checked. SAT
   ATPG solves through the decompressor, so every compressed pattern is a load it can
   make, and the composed chip is written as sky130 Verilog.
+- **Broadcast to copies of one block** in a SoC (`soc.dft.broadcast`): the channel
+  network tests every copy with one load, each copy's compacted channels on pins of its
+  own; INTEST runs once per group and is replayed on every copy before it counts.
 - **Scan pattern export**: JSON (`sim --scan --export-patterns`) and STIL (IEEE 1450,
   `write-patterns`), with each load overlapping the previous unload by default. Every
   exported flow is replayed on the sky130 cell models in the test suite.
@@ -106,8 +109,6 @@ Implemented today:
 Hierarchical compression, IJTAG static control and boundary scan are in; these parts are
 not, and are put off until asked for:
 
-- **Broadcasting one set of channel pins to several identical blocks** to test them at
-  once.
 - **A SoC's own scan compression together with `soc.dft`'s generated channel network**:
   both want the SoC's channel pins, so a project that asks for both is refused.
 - **A `[scan] test_setup` program of your own in a project**: refused, since the blocks

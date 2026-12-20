@@ -34,6 +34,32 @@
         "also_detected": { "type": "integer", "minimum": 0 }
       }
     },
+    "broadcast": {
+      "description": "soc.dft.broadcast's groups: copies of one block whose INTEST runs once, on every copy at once; the first copy's campaign stands for each copy's scope, its patterns replayed on the SoC. tester_cycles: the group's overlapped program; tester_cycles_one_at_a_time: the same patterns applied to each copy in turn.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "members",
+          "names",
+          "patterns",
+          "tester_cycles",
+          "tester_cycles_one_at_a_time",
+          "replayed"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string" },
+          "members": { "type": "array", "items": { "type": "string" }, "minItems": 2 },
+          "names": { "type": "array", "items": { "type": "string" }, "minItems": 2 },
+          "patterns": { "type": "integer", "minimum": 0 },
+          "tester_cycles": { "type": "integer", "minimum": 0 },
+          "tester_cycles_one_at_a_time": { "type": "integer", "minimum": 0 },
+          "replayed": { "const": true }
+        }
+      }
+    },
     "combined": {
       "description": "Scan and the TAP's program together.",
       "type": "object",

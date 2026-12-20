@@ -129,9 +129,15 @@ def _set_soc(path: Path, key: str, value: Any | None) -> None:
 
 
 def set_channels(
-    path: Path, *, channels_in: int | None, channels_out: int | None, remove: bool
+    path: Path,
+    *,
+    channels_in: int | None,
+    channels_out: int | None,
+    remove: bool,
+    broadcast: bool = False,
 ) -> str:
-    """The SoC's pins for its compressed blocks' channels (soc.dft)."""
+    """The SoC's pins for its compressed blocks' channels (soc.dft); `broadcast`:
+    copies of one block tested at once too (faultflow.project.broadcast)."""
     if remove:
         _set_soc(path, "dft", None)
         return f"{path}: each block's channels on pins of its own"
@@ -140,10 +146,13 @@ def set_channels(
     for count in (channels_in, channels_out):
         if count < 1:
             raise ProjectError(f"a pin count is a positive number, not {count}")
-    _set_soc(path, "dft", {"channels_in": channels_in, "channels_out": channels_out})
+    dft: dict[str, Any] = {"channels_in": channels_in, "channels_out": channels_out}
+    if broadcast:
+        dft["broadcast"] = True
+    _set_soc(path, "dft", dft)
     return (
         f"{path}: {channels_in} input and {channels_out} output pins shared by the "
-        "blocks' channels"
+        "blocks' channels" + (", copies of a block tested at once" if broadcast else "")
     )
 
 
@@ -182,6 +191,7 @@ def edit_project(command: str, args: argparse.Namespace) -> str:
                 channels_in=getattr(args, "in"),
                 channels_out=args.out,
                 remove=args.remove,
+                broadcast=bool(getattr(args, "broadcast", False)),
             )
         access = None if args.remove else {"controls": args.control, **tap_spec(args)}
         return set_test_access(args.project, access)
