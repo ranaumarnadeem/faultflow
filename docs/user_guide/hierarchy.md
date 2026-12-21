@@ -23,7 +23,7 @@ python3 ff.py scan-compact  --top alu -c alu.ofs --channels 4
 | Each block of an SoC | The same commands on each block, with `[wrap] enabled = true`, before the block joins the project |
 | SoC pins shared by the blocks' channels | `project-channels --in N --out M` |
 | Copies of one block tested at once on those pins | `project-channels --in N --out M --broadcast` |
-| The SoC's own wrapper chains | `[compression]` and `[compaction]` in the project's config. Not together with shared pins yet |
+| The SoC's own wrapper chains | `[compression]` and `[compaction]` in the project's config; with `project-channels`, on the same shared pins |
 
 ## TAP, JTAG and IJTAG
 

@@ -44,6 +44,9 @@ Implemented today:
 - **Broadcast to copies of one block** in a SoC (`soc.dft.broadcast`): the channel
   network tests every copy with one load, each copy's compacted channels on pins of its
   own; INTEST runs once per group and is replayed on every copy before it counts.
+- **A SoC's own compression on the blocks' channel network**: the SoC's decompressor
+  and compactor share `dft_ci`/`dft_co` with its compressed blocks, the network's first
+  entry, so EXTEST and every block's INTEST run on one chip and one set of pins.
 - **Scan pattern export**: JSON (`sim --scan --export-patterns`) and STIL (IEEE 1450,
   `write-patterns`), with each load overlapping the previous unload by default. Every
   exported flow is replayed on the sky130 cell models in the test suite.
@@ -109,8 +112,6 @@ Implemented today:
 Hierarchical compression, IJTAG static control and boundary scan are in; these parts are
 not, and are put off until asked for:
 
-- **A SoC's own scan compression together with `soc.dft`'s generated channel network**:
-  both want the SoC's channel pins, so a project that asks for both is refused.
 - **A `[scan] test_setup` program of your own in a project**: refused, since the blocks
   and the SoC would each need their own.
 

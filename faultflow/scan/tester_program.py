@@ -156,6 +156,18 @@ def _whole_chip(manifest: Mapping[str, Any], scanned: Mapping[str, Any]) -> _Net
         )
     composed, dft = compaction or compression, manifest.get("dft")
     around: Mapping[str, Any]
+    if composed is not None and isinstance(dft, dict):
+        # A SoC's network around its own composed chip: the design two levels in.
+        verilog = dft.get("sky130_verilog")
+        path = Path(str(dft["json"]))
+        module = json.loads(path.read_text("utf-8"))["modules"][str(dft["top"])]
+        return _Netlist(
+            str(dft["top"]),
+            module,
+            f"{CORE_INSTANCE}__{CORE_INSTANCE}__",
+            Path(str(verilog)) if verilog else None,
+            path,
+        )
     if composed is not None:
         around, top, path = (
             composed,
@@ -314,6 +326,21 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
                 shift_low.append(str(compression["bypass"]["select"]))
         warmup = int(compression["warmup"])
         reseed_clock = str(compression.get("clock_port", ""))
+    shared = (manifest.get("dft") or {}).get("soc")
+    held: dict[str, int] = {}
+    if (compression or compaction) and isinstance(shared, dict):
+        # The SoC's own channels on soc.dft's network: dft_ci's bits in, and its
+        # compactor's on dft_co, the network's first entry, its select pins held at
+        # its value in every cycle (none with the select behind the TAP).
+        if compression:
+            channel_ins = tuple(str(p) for p in shared["channel_ins"])
+        if compaction:
+            channel_bits = tuple(str(p) for p in shared["channel_outs"])
+        select = shared["select"]
+        held = {
+            str(pin): (int(select["value"]) >> k) & 1
+            for k, pin in enumerate(select.get("pins", []))
+        }
     return Chip(
         top=top,
         module=module,
@@ -336,6 +363,7 @@ def chip_of(manifest: Mapping[str, Any]) -> Chip:
         json_path=json_path,
         functional_ins=tuple(functional_ins),
         shift_low=tuple(shift_low),
+        held=held,
     )
 
 

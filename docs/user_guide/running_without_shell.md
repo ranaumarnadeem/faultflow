@@ -318,8 +318,20 @@ true` each chain also has a plain head and tail, and `ff.py project --bypass` ru
 through them: the same patterns and verdicts as without the SoC's compression. Blocks run
 INTEST with the decompressor and compactor their own manifests record, not the base
 config's. A SoC whose chains include core chains (blocks scanned without compression,
-their chains brought to pins) can't have its own decompressor yet, and `soc.dft` and the
-SoC's own compression are exclusive for now: both want the SoC's channel pins.
+their chains brought to pins) can't have its own decompressor yet.
+
+With `soc.dft` too, the SoC's own channels share the network's pins: its decompressor
+reads `dft_ci` as the blocks' do, and its compactor is the network's first entry,
+`dft_sel` = 0, so the blocks take the values after it. Every pin idles at 0 and every TAP
+mode program leaves `dft_sel` at 0, so EXTEST's patterns set no select. The SoC's
+decompressor and compactor are composed around a copy of the SoC with its blocks'
+channel ports punched (the scan manifest's `compose_json`; ATPG still grades the SoC
+itself), and the network wraps that composed chip: `<soc>_dft` is the one chip a tester
+connects to, the SoC's cells two levels in (`core_inst__core_inst__`). The budget must
+cover the SoC's own channels as it covers a block's, the SoC's `[compaction]` needs its
+`[compression]`, and their `channel_port`s can't be `dft_ci`, `dft_co` or `dft_sel`.
+The bypass pins pass through the network, so `--bypass` and a bypass behind the TAP work
+on the same chip.
 
 `project retarget` of a compressed block keeps its INTEST patterns channel data: the
 words the tester drives on the block's channel bits -- the SoC pins the glue brought

@@ -272,12 +272,14 @@ def build_dft_chip(
     liberty: LibraryArg,
     output_json: Path,
     workdir: Path,
+    wrapper_top: str | None = None,
 ) -> tuple[Path, dict[int, int | str]]:
     """The SoC (`soc_json_path`, its channel ports punched) wrapped in its network:
-    ``<soc>_dft`` at `output_json`, the SoC's cells there ``core_inst__<cell>``. Returns
-    the path and the SoC's net remap into the wrapper's."""
+    ``<soc>_dft`` (`wrapper_top`) at `output_json`, the SoC's cells there
+    ``core_inst__<cell>``. Returns the path and the SoC's net remap into the
+    wrapper's. `soc_top` may be the SoC's own composed chip around it."""
     soc_json = json.loads(soc_json_path.read_text(encoding="utf-8"))
-    wrapper_top = f"{soc_top}_dft"
+    wrapper_top = wrapper_top or f"{soc_top}_dft"
     workdir.mkdir(parents=True, exist_ok=True)
     rtl = workdir / f"{wrapper_top}.v"
     rtl.write_text(

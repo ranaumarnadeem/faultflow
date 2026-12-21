@@ -1335,7 +1335,7 @@ class Runner:
             )
         try:
             _, decompressor = insert_continuous_compression(
-                generic_json,
+                self._compose_source(manifest),
                 core_top,
                 scan_in_ports,
                 self.cfg.compression.channels,
@@ -1423,6 +1423,32 @@ class Runner:
             + compacted
         )
 
+    def _compose_source(self, manifest: Mapping[str, Any]) -> Path:
+        """The netlist scan-compress and scan-compact compose their chip around:
+        ``generic_json``, or ``compose_json`` when the manifest names one -- a SoC's
+        own netlist with its blocks' channel ports punched to ports, for the channel
+        network that wraps the composed chip (faultflow.project.soc_flow). Its cells
+        and ``generic_json``'s ports must be ``generic_json``'s; ATPG keeps grading
+        ``generic_json``."""
+        generic = Path(str(manifest["generic_json"]))
+        raw = manifest.get("compose_json")
+        if not raw:
+            return generic
+        path = Path(str(raw))
+        if _hash_file(path) != str(manifest.get("compose_json_hash", "")):
+            raise RunnerError("compose JSON hash does not match manifest")
+        top = str(manifest["top"])
+        _, graded = _json_top_module(generic, top)
+        _, wide = _json_top_module(path, top)
+        ports = wide.get("ports", {})
+        if graded.get("cells") != wide.get("cells") or any(
+            ports.get(name) != port for name, port in graded.get("ports", {}).items()
+        ):
+            raise RunnerError(
+                f"{path} isn't {generic} with ports added: its cells or ports differ"
+            )
+        return path
+
     def _shared_bypass_pin(
         self,
         manifest: dict[str, Any],
@@ -1502,7 +1528,6 @@ class Runner:
         liberty = self.cfg.liberty
         if liberty is None or not liberty.exists():
             raise RunnerError(f"liberty file not found: {liberty}")
-        generic_json = Path(str(manifest["generic_json"]))
         raw_shared = manifest.get("shared")
         shared: dict[str, Any] = raw_shared if isinstance(raw_shared, dict) else {}
         if shared.get("scan_outputs"):
@@ -1558,7 +1583,7 @@ class Runner:
             bypass_tails = {}
         try:
             _, compaction_map = insert_compaction(
-                generic_json,
+                self._compose_source(manifest),
                 core_top,
                 scan_out_ports,
                 channels,

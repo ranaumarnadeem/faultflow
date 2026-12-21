@@ -260,10 +260,13 @@ CORE_INSTANCE = "core_inst"
 
 
 def _core_to_composed_nets(
-    core_module: dict[str, Any], composed_module: dict[str, Any]
+    core_module: dict[str, Any],
+    composed_module: dict[str, Any],
+    prefix: str = f"{CORE_INSTANCE}__",
 ) -> dict[int, int]:
     """Core net id -> composed net id, through every cell pin and port bit the
-    two share."""
+    two share. `prefix`: the core cells' name prefix in the composed netlist (two
+    levels deep in a SoC's network around its own composed chip)."""
     nets: dict[int, int] = {}
 
     def pair(core_bits: list[Any], composed_bits: list[Any]) -> None:
@@ -272,7 +275,7 @@ def _core_to_composed_nets(
                 nets.setdefault(core_bit, composed_bit)
 
     for name, cell in core_module["cells"].items():
-        composed = composed_module["cells"][f"{CORE_INSTANCE}__{name}"]
+        composed = composed_module["cells"][f"{prefix}{name}"]
         for pin, bits in cell["connections"].items():
             pair(bits, composed["connections"][pin])
     for name, port in core_module["ports"].items():
@@ -281,8 +284,11 @@ def _core_to_composed_nets(
     return nets
 
 
-def _composed_site_key(key: str, nets: dict[int, int]) -> str:
-    """A core fault site's key in the composed netlist."""
+def _composed_site_key(
+    key: str, nets: dict[int, int], cells: str = f"{CORE_INSTANCE}__"
+) -> str:
+    """A core fault site's key in the composed netlist, its cells named `cells` +
+    the core's name."""
     prefix, net, rest = key.split(":", 2)
     assert prefix == "net", key
     if rest == "stem":
@@ -290,7 +296,7 @@ def _composed_site_key(key: str, nets: dict[int, int]) -> str:
     kind, consumer = rest.split(":", 1)
     assert kind == "branch", key
     cell, pin = consumer.rsplit(":", 1)
-    return f"net:{nets[int(net)]}:branch:{CORE_INSTANCE}__{cell}:{pin}"
+    return f"net:{nets[int(net)]}:branch:{cells}{cell}:{pin}"
 
 
 def compressed_credit_not_reproduced(
@@ -651,12 +657,18 @@ def soc_compressed_credit_not_reproduced(
         soc_module = json.loads(Path(str(manifest["generic_json"])).read_text("utf-8"))[
             "modules"
         ][str(manifest["top"])]
-        renumber = _core_to_composed_nets(soc_module, dict(chip.module))
+        renumber = _core_to_composed_nets(
+            soc_module, dict(chip.module), chip.instance_prefix
+        )
     specs: list[tuple[Any, Any]] = []
     owners: list[int] = []
     for number, (key, fault_type) in enumerate(credited):
         for site in sorted((key,) if soc_sites is None else soc_sites.get(key, ())):
-            chip_site = _composed_site_key(site, renumber) if renumber else site
+            chip_site = (
+                _composed_site_key(site, renumber, chip.instance_prefix)
+                if renumber
+                else site
+            )
             specs.append((index[chip_site], fault_type_to_sa_code(fault_type)))
             owners.append(number)
     program = cycles(chip, raw)
