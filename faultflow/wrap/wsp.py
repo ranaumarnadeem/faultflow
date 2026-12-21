@@ -6,8 +6,10 @@ behaviour, the reference the netlist is checked against.
 :func:`add_wsp` (with the boundary cells, before scan) adds the WSP's ports -- WRCK,
 WRSTN, SelectWIR, ShiftWR, CaptureWR, UpdateWR, WSI in; WSO out -- and as sky130 cells:
 
-- the WIR: a 3-bit shift stage (``dfxtp_1`` on WRCK, WSI into bit 0) that shifts while
-  SelectWIR and ShiftWR are 1, else keeps its value through a mux; and an update stage
+- the WIR: a 3-bit shift stage (``dfxtp_1`` on WRCK, WSI into bit 0; with
+  ``wir_reset`` a ``dfrtp_1`` WRSTN clears, for a WSP behind a SoC's TAP) that shifts
+  while SelectWIR and ShiftWR are 1, else keeps its value through a mux; and an update
+  stage
   (``dfrtn_1``: the falling edge of WRCK, cleared by WRSTN to WS_BYPASS) that takes the
   shift stage while SelectWIR and UpdateWR are 1, else keeps its value.
 - the WBY: a ``dfrtp_1`` on WRCK cleared by WRSTN, shifting WSI while ShiftWR is 1 and
@@ -116,6 +118,7 @@ def add_wsp(
     net: Callable[[str], int],
     ports: WspPorts = WspPorts(),
     roles: LibraryRoles | None = None,
+    wir_reset: bool = False,
 ) -> WspNets:
     """Add the WSP, the WIR, WBY and the decode to a module's ``cells``, of the
     library ``roles`` gives (Sky130 HD by default): its inputs with ``add_input``
@@ -144,10 +147,17 @@ def add_wsp(
     for k in range(WIR_BITS):
         before = wsi if k == 0 else shift_q[k - 1]
         d = gate(f"wir_sd{k}", "mux2", "wir", a0=shift_q[k], a1=before, s=shift_en)
-        add(
-            f"__wsp_wir_s{k}",
-            _cell(roles, "ff", "wir", {"clk": wrck, "d": d}, {"q": shift_q[k]}),
-        )
+        if wir_reset:
+            shift = _cell(
+                roles,
+                "ff_reset",
+                "wir",
+                {"clk": wrck, "d": d, "reset_n": wrstn},
+                {"q": shift_q[k]},
+            )
+        else:
+            shift = _cell(roles, "ff", "wir", {"clk": wrck, "d": d}, {"q": shift_q[k]})
+        add(f"__wsp_wir_s{k}", shift)
         d = gate(
             f"wir_ud{k}", "mux2", "wir", a0=update_q[k], a1=shift_q[k], s=update_en
         )

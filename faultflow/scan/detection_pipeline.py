@@ -3237,6 +3237,14 @@ def run_progressive_scan_atpg(
             decoupled_faults = frozenset(
                 fault for fault in decoupled_faults if fault[0] not in jtag_keys
             )
+    if (
+        wsp_keys
+        and isinstance(manifest_wrapper, dict)
+        and isinstance(manifest_wrapper.get("access"), dict)
+    ):
+        # The WSPs behind a SoC's TAP: the TAP's program tests their logic.
+        jtag_keys |= wsp_keys
+        wsp_keys = frozenset()
     # Clock paths and settled flops have no test at all, so no other fault may
     # collapse into theirs and go ungraded with them: the collapser must know them.
     # A fault left to another test (JTAG, a WSP, the other wrapper mode) can stand

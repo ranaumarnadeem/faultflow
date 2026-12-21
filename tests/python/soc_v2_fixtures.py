@@ -185,7 +185,7 @@ def base_ofs(path: Path, netlist: Path, extra: str = "") -> Path:
 
 
 def scanned_block(
-    work: Path, rtl: str, top: str, control: str = "pins"
+    work: Path, rtl: str, top: str, control: str = "pins", wir_reset: bool = False
 ) -> tuple[Path, Path]:
     """`top` synthesized, wrapped (its mode set by `control`: mode pins or a WSP)
     and scanned on its own (one core chain, one wrapper chain), its scan-check
@@ -198,8 +198,9 @@ def scanned_block(
     ofs = base_ofs(
         work / f"{top}.ofs",
         source,
-        f"[wrap]\nenabled = true\ncontrol = {control}\n\n"
-        "[scan]\nchains = 1\nwrapper_chains = 1\n",
+        f"[wrap]\nenabled = true\ncontrol = {control}\n"
+        + ("wir_reset = true\n" if wir_reset else "")
+        + "\n[scan]\nchains = 1\nwrapper_chains = 1\n",
     )
     for step in ("init", "scan", "scan-check"):
         assert main([step, "--top", top, "-c", str(ofs)]) == 0, step
@@ -284,6 +285,7 @@ def write_soc_v2(
     compact: bool = False,
     dft: tuple[int, int] | None = None,
     test_access: dict[str, Any] | None = None,
+    wir_reset: bool = False,
 ) -> Path:
     """The two blocks built under `root`, the glue and the base config written
     there (`base`: its sections beyond [design]), and the project manifest naming
@@ -305,8 +307,12 @@ def write_soc_v2(
             root / "blkB", CTR_RTL, "ctr_fsm", compact=compact
         )
     else:
-        a_json, a_manifest = scanned_block(root / "blkA", ALU_RTL, "alu_acc", control)
-        b_json, b_manifest = scanned_block(root / "blkB", CTR_RTL, "ctr_fsm", control)
+        a_json, a_manifest = scanned_block(
+            root / "blkA", ALU_RTL, "alu_acc", control, wir_reset
+        )
+        b_json, b_manifest = scanned_block(
+            root / "blkB", CTR_RTL, "ctr_fsm", control, wir_reset
+        )
     glue = root / "soc_glue.v"
     rtl = (
         glue_compressed(compact, dft is not None)

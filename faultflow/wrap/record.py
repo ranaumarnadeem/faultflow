@@ -189,6 +189,9 @@ def mode_holds(manifest: Mapping[str, Any], mode: str) -> dict[str, int]:
         # chains' own scan inputs held, CaptureWR at its capture value.
         return {str(port): int(value) for port, value in serial["holds"].items()}
     if wrapper.get("control") == "wsp":
+        # Behind a SoC's TAP its pins are gone: the TAP's network holds them.
+        if isinstance(wrapper.get("access"), dict):
+            return {}
         return holds(access_of(wrapper))
     if "holds" in wrapper:
         return {str(port): int(value) for port, value in wrapper["holds"][mode].items()}

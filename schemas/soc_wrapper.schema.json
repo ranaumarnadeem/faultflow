@@ -39,13 +39,19 @@
   "if": {"properties": {"control": {"const": "wsp"}}},
   "then": {
     "required": ["wsp"],
-    "not": {"anyOf": [{"required": ["holds"]}, {"required": ["access"]}]},
-    "properties": {"blocks": {"items": {"$ref": "#/$defs/wsp_block"}}}
+    "not": {"required": ["holds"]},
+    "properties": {
+      "blocks": {"items": {"$ref": "#/$defs/wsp_block"}},
+      "access": {"required": ["wsp"]}
+    }
   },
   "else": {
     "required": ["holds"],
     "not": {"required": ["wsp"]},
-    "properties": {"blocks": {"items": {"$ref": "#/$defs/block"}}}
+    "properties": {
+      "blocks": {"items": {"$ref": "#/$defs/block"}},
+      "access": {"not": {"required": ["wsp"]}}
+    }
   },
   "$defs": {
     "pin": {
@@ -83,7 +89,7 @@
       }
     },
     "access": {
-      "description": "The SoC inputs a TAP drives instead (soc.test_access): each control's nets and value per mode, the setup program that loads them in each mode (bypass_setups: the one that also opens the SoC's compression bypass, when that is a control; block_setups: per block, the INTEST one that selects it on the SoC's channel network, when its select is), the controls a generated wrapper reads, which the SoC shows as outputs and the chip doesn't (exports), the TCK program that tests the TAP itself (program), and the TAP's ICL and BSDL.",
+      "description": "The SoC inputs a TAP drives instead (soc.test_access): each control's nets and value per mode, the setup program that loads them in each mode (bypass_setups: the one that also opens the SoC's compression bypass, when that is a control; block_setups: per block, the INTEST one that selects it on the SoC's channel network, when its select is), the controls a generated wrapper reads, which the SoC shows as outputs and the chip doesn't (exports), the TCK program that tests the TAP itself (program), and the TAP's ICL and BSDL. With the blocks' IEEE 1500 WSPs behind it (wsp): their chain, WSI side first, and the instruction each mode's program writes into every block's WIR.",
       "type": "object",
       "required": ["reset", "controls", "setups", "icl", "bsdl"],
       "additionalProperties": false,
@@ -99,7 +105,6 @@
         },
         "controls": {
           "type": "object",
-          "minProperties": 1,
           "additionalProperties": {
             "type": "object",
             "required": ["nets", "values"],
@@ -129,7 +134,29 @@
         },
         "program": {"type": "string"},
         "icl": {"type": "string"},
-        "bsdl": {"type": "string"}
+        "bsdl": {"type": "string"},
+        "wsp": {
+          "type": "object",
+          "required": ["chain", "instructions"],
+          "additionalProperties": false,
+          "properties": {
+            "chain": {
+              "type": "array",
+              "minItems": 1,
+              "items": {"type": "string", "minLength": 1}
+            },
+            "instructions": {
+              "type": "object",
+              "required": ["functional", "intest", "extest"],
+              "additionalProperties": false,
+              "properties": {
+                "functional": {"type": "integer", "minimum": 0},
+                "intest": {"type": "integer", "minimum": 0},
+                "extest": {"type": "integer", "minimum": 0}
+              }
+            }
+          }
+        }
       }
     },
     "wsp_block": {

@@ -74,7 +74,9 @@ class AccessSpec:
     """The SoC's static test inputs behind a TAP (``soc.test_access``): each glue
     input in ``controls`` becomes a WRITE TDR of a TAP FaultFlow puts into the
     composed SoC (faultflow.project.test_access), which also clears on the chip
-    reset ``reset``, and a setup program per test mode loads the mode's values."""
+    reset ``reset``, and a setup program per test mode loads the mode's values.
+    Blocks an IEEE 1500 WSP controls go behind it too, their WSP chain a segment
+    of its network; ``controls`` may then be empty."""
 
     controls: tuple[str, ...]
     reset: ResetSpec
@@ -219,9 +221,9 @@ def _access(raw: Any) -> AccessSpec:
     except ConfigError as exc:
         raise ProjectError(f"{where}: {exc}") from exc
     controls = table.get("controls")
+    # Empty: a SoC of blocks a WSP controls, the TAP there for their WSPs alone.
     if (
         not isinstance(controls, list)
-        or not controls
         or not all(isinstance(name, str) and name for name in controls)
         or len(set(controls)) != len(controls)
     ):

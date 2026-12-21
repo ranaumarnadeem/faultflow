@@ -615,6 +615,11 @@ def run_wsp(
             "the scanned design has no IEEE 1500 WSP: wrap it with [wrap] control = "
             "wsp"
         )
+    if isinstance(wrapper.get("access"), dict):
+        raise WspGradeError(
+            "the SoC's WSPs are behind its TAP (soc.test_access), their pins no longer "
+            "the chip's: ff.py project grades them with the TAP's program"
+        )
     netlist = Path(str(manifest["generic_json"]))
     data = json.loads(netlist.read_text(encoding="utf-8"))
     module = data["modules"][str(manifest["top"])]

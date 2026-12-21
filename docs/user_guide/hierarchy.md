@@ -38,6 +38,7 @@ behind it.
 | Static test inputs of an SoC | `project-test-access --control PORT` |
 | Which block the shared channel pins show | `project-test-access --control dft_sel`, with `project-channels` |
 | The bypass of the SoC's own compression | `project-test-access --control comp_bypass`, with `[compression] bypass = true` in the project's config |
+| Blocks' IEEE 1500 WSPs (their instructions) | `soc.test_access` on a SoC of WSP blocks built with `[wrap] wir_reset = true` |
 
 ```bash
 python3 ff.py insert-tap --top chip --source rtl/chip.v -c chip.ofs \

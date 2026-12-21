@@ -49,6 +49,7 @@ class WrapOptions:
     exclude: tuple[str, ...] = ()
     control: str = "pins"
     wsp: WspPorts = WspPorts()
+    wir_reset: bool = False  # WRSTN clears the WIR's shift stage too
 
 
 @dataclass(frozen=True)
@@ -184,7 +185,9 @@ def wrap_block(
     original = list(cells)
     # The nets each side's cells read: (hold, safe).
     if wsp:
-        found_wsp = add_wsp(cells, add_input, add_output, net, options.wsp, roles)
+        found_wsp = add_wsp(
+            cells, add_input, add_output, net, options.wsp, roles, options.wir_reset
+        )
         controls = {
             INPUT: (found_wsp.in_hold, found_wsp.in_safe),
             OUTPUT: (found_wsp.out_hold, found_wsp.out_safe),

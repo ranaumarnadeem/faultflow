@@ -1863,6 +1863,7 @@ class Runner:
             extest_pin=self.cfg.wrap.extest_pin,
             exclude=self.cfg.wrap.exclude,
             control=self.cfg.wrap.control,
+            wir_reset=self.cfg.wrap.wir_reset,
         )
         try:
             return wrap_block(
@@ -2728,10 +2729,18 @@ class Runner:
         """Refuse a scan chain that holds a JTAG TAP's or the IJTAG network's flop
         unless [scan] scan_test_access says it should (scan.instrument_guard)."""
         _, module = _json_top_module(Path(str(manifest["generic_json"])), self.cfg.top)
+        # Blocks' WSPs behind a SoC's TAP: WRCK is TCK, and their boundary cells are
+        # the wrapper chains' flops, no instruments.
+        wrapper = manifest.get("wrapper")
+        boundary: set[str] = set()
+        if isinstance(wrapper, dict) and isinstance(
+            (wrapper.get("access") or {}).get("wsp"), dict
+        ):
+            boundary = {str(cell["ff"]) for cell in wrapper.get("cells", [])}
         cells = [
             (str(row["instance"]), int(row["clock_net"]))
             for row in manifest.get("cells", [])
-            if isinstance(row, dict)
+            if isinstance(row, dict) and str(row["instance"]) not in boundary
         ]
         check_test_instruments(
             cells,

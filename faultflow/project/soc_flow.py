@@ -64,6 +64,7 @@ from faultflow.scan.reports import hash_file
 from faultflow.scan.techmap import scan_techmap_config, write_scan_techmap
 from faultflow.scan.yosys import run_scan_techmap
 from faultflow.wrap.record import mode_holds, serial_nets, wrapper_clock
+from faultflow.wrap.serial import serial_extest
 
 # Where each block's INTEST patterns are exported, in its scope's output directory:
 # what retargeting onto the SoC reads.
@@ -92,6 +93,15 @@ def _load(path: Path) -> dict[str, Any]:
 def project_output(project: SocProject) -> Path:
     """Where ``ff.py project`` puts `project`'s scopes and its report."""
     return (project.root / "output" / project.name).resolve()
+
+
+def _wsp_blocks(project: SocProject) -> bool:
+    """Whether the SoC's blocks are wrapped with an IEEE 1500 WSP."""
+    for block in project.blocks:
+        wrapper = _load(block.scan_manifest).get("wrapper")
+        if isinstance(wrapper, dict) and wrapper.get("control") == "wsp":
+            return True
+    return False
 
 
 def _static_holds(project: SocProject, base: FaultflowConfig) -> dict[str, int]:
@@ -197,7 +207,7 @@ def soc_scope(project: SocProject, base: FaultflowConfig, out: Path) -> Faultflo
     if access is not None:
         for port in access.controls:
             hold.pop(port, None)
-        for port, value in tap_access.scan_holds(access):
+        for port, value in tap_access.scan_holds(access, _wsp_blocks(project)):
             if hold.setdefault(port, value) != value:
                 raise ProjectError(
                     f"{port} is held at {hold[port]}; the TAP of soc.test_access "
@@ -743,13 +753,25 @@ def _add_test_access(
     for g, group in enumerate(plan.groups):
         selects[group.access] = first + len(compressed) + g
     values = tap_access.control_values(
-        access, wrapper["holds"], _static_holds(project, base), exports
+        access, wrapper.get("holds", {}), _static_holds(project, base), exports
     )
+    wsp = tap_access.WspChain.of(wrapper)
+    if wsp is not None:
+        tap_access.check_wsp(access, wsp)
+        trace = Netlist(module, _load(resolve_scan_cell_map(cfg)))
+        for instance in wsp.chain:
+            shift = trace.entry(f"{instance}____wsp_wir_s0") or {}
+            if "clear" not in shift.get("ff", {}):
+                raise ProjectError(
+                    f"soc.test_access: block {instance}'s WIR shift stage has no "
+                    "reset, so the TAP would read it unknown: build the blocks with "
+                    "[wrap] wir_reset = true"
+                )
     work = cfg.workspace_dir / "test_access"
     tap, jtag = tap_access.build_tap(
-        access, project.soc.top, SynthLibrary.from_config(base), work, exports
+        access, project.soc.top, SynthLibrary.from_config(base), work, exports, wsp
     )
-    nets = tap_access.splice_tap(module, tap, access, exports)
+    nets = tap_access.splice_tap(module, tap, access, exports, wsp)
     netlist = Netlist(module, _load(resolve_scan_cell_map(cfg)))
     for name, cell in module["cells"].items():
         if name.startswith(f"{tap_access.PREFIX}__"):
@@ -769,10 +791,18 @@ def _add_test_access(
         if name.startswith(f"{tap_access.PREFIX}__")
         and (netlist.entry(name) or {}).get("node_type") == "FF"
     ]
-    wrapper["holds"] = {
-        mode: {p: v for p, v in held.items() if p not in access.controls}
-        for mode, held in wrapper["holds"].items()
-    }
+    if "holds" in wrapper:
+        wrapper["holds"] = {
+            mode: {p: v for p, v in held.items() if p not in access.controls}
+            for mode, held in wrapper["holds"].items()
+        }
+    if wsp is not None:
+        # TCK is the WSPs' WRCK now, the wrapper cells' clock.
+        wrapper["wsp"]["wrck"] = cfg.jtag.tck
+        manifest["clock_ports"] = [
+            cfg.jtag.tck if port == wsp.wrck else port
+            for port in manifest.get("clock_ports", [])
+        ]
     wrapper["access"] = tap_access.access_record(
         access,
         jtag,
@@ -783,6 +813,7 @@ def _add_test_access(
         exports,
         selects,
         cfg.jtag,
+        wsp,
     )
 
 
@@ -852,10 +883,14 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
     cell_map = _load(resolve_scan_cell_map(cfg))
     plan = _broadcast(project, blocks)
     if access is not None:
-        if any(str(m["wrapper"].get("control")) == "wsp" for _, m in blocks.values()):
+        wsp_blocks = any(
+            str(m["wrapper"].get("control")) == "wsp" for _, m in blocks.values()
+        )
+        if wsp_blocks and serial_extest(base):
             raise ProjectError(
-                "soc.test_access with wrappers an IEEE 1500 WSP controls isn't "
-                "supported yet: their modes are set through WSI"
+                "soc.test_access puts the blocks' WSPs behind the TAP, which loads "
+                "only their parallel instructions: WS_EXTEST ([wrap] "
+                "extest_instruction) puts the boundary register on WSO; use WP_EXTEST"
             )
         exports = _exported_controls(
             project,
@@ -863,7 +898,7 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
             int(_own_network(project, cfg)) + len(normalised),
             len(plan.groups),
         )
-        tap_access.check_soc(access, module, exports)
+        tap_access.check_soc(access, module, exports, wsp=wsp_blocks)
     # Every pin's direction on the cell, as the cell map gives the glue's: what
     # drives what, wherever the composed netlist is read.
     trace = Netlist(module, cell_map)

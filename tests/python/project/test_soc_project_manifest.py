@@ -87,7 +87,6 @@ def test_the_soc_may_put_its_static_inputs_behind_a_tap(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"controls": []}, "controls"),
         ({"controls": ["a", "a"]}, "controls"),
         ({"controls": "t_intest"}, "controls"),
         ({"controls": ["rst_n"]}, "reset"),

@@ -20,12 +20,21 @@ generates reading them instead: the bypass of the SoC's own scan compression
 ``dft_sel``, as wide as the blocks need). Their TDRs drive output ports of the SoC, 0 in
 every mode's program. A second program per mode opens the bypass (``bypass_setups``),
 and an INTEST program per block selects it (``block_setups``).
+
+Blocks an IEEE 1500 WSP controls go behind the TAP the IEEE 1687 way
+(:class:`WspChain`, warptap.wsp_tap): their WSP chain is a segment of the network behind
+a SIB after the TDRs', its select register SelectWIR, and the SoC's WSP pins leave the
+chip, driven by the network (WRCK from TCK) -- WSO read by it. Each mode's program then
+also writes the mode's parallel instruction into every block's WIR (``iWrite
+u_a.WIR``). TCK is the wrapper cells' clock: a scan test pulses it, TMS held at 0 so the
+TAP stays in Run-Test/Idle, where the network holds still.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +51,7 @@ from faultflow.mbist.jtag import (
     write_descriptions,
 )
 from faultflow.mbist.netlist import InsertError
-from faultflow.mbist.program import retarget
+from faultflow.mbist.program import Step, retarget
 from faultflow.mbist.spec import ControlSpec, DesignSources
 from faultflow.mbist.synth import synthesize_inserted
 from faultflow.mbist.yosys import elaborate
@@ -53,6 +62,8 @@ from faultflow.project.manifest import AccessSpec, ProjectError
 from faultflow.scan.access_setup import tap_setup
 from faultflow.scan.setup import setup_to_list
 from faultflow.wrap.record import MODES
+from faultflow.wrap.wsp_setup import MODE_INSTRUCTIONS
+from faultflow.wrap.wsp_model import OPCODES, SERIAL, WIR_BITS
 
 # The TAP's cells in the composed SoC, and the [scan] nonscan_cells glob that
 # selects them: test instruments, tested by their own program, never by scan.
@@ -70,19 +81,96 @@ _NEEDS = {
 }
 
 
-def scan_holds(spec: AccessSpec) -> tuple[tuple[str, int], ...]:
+def scan_holds(spec: AccessSpec, wsp: bool = False) -> tuple[tuple[str, int], ...]:
     """The inputs every scan test of the SoC holds for the TAP: the chip reset
     inactive, TRST inactive and TCK at 0, so the TDRs keep what the setup program
-    wrote."""
-    return ((spec.reset.port, int(spec.reset.active_low)), ("trst_n", 1), ("tck", 0))
+    wrote. With the blocks' WSPs behind it (`wsp`) TCK is their wrapper cells' clock
+    instead, and TMS at 0 keeps the TAP in Run-Test/Idle while it pulses."""
+    clock = ("tms", 0) if wsp else ("tck", 0)
+    return ((spec.reset.port, int(spec.reset.active_low)), ("trst_n", 1), clock)
+
+
+# The WSP inputs a SoC's blocks share, by role (warptap's Wsp1500Link field names).
+_WSP_ROLES = ("wsi", "wrstn", "selectwir", "shiftwr", "capturewr", "updatewr")
+
+
+@dataclass(frozen=True)
+class WspChain:
+    """The WSP chain of a SoC's blocks (faultflow.project.soc_wrapper's record):
+    the blocks WSI side first, each WSP input's SoC pin and whether it reaches the
+    WSPs inverted, WRCK's pin and WSO's."""
+
+    chain: tuple[str, ...]
+    pins: tuple[tuple[str, str, bool], ...]  # (role, SoC input, inverted)
+    wrck: str
+    wso: str
+
+    @classmethod
+    def of(cls, wrapper: Mapping[str, Any]) -> "WspChain | None":
+        if wrapper.get("control") != "wsp" or "blocks" not in wrapper:
+            return None
+        wsp = wrapper["wsp"]
+        pins = tuple(
+            (role, str(wsp["pins"][role]["port"]), bool(wsp["pins"][role]["inverted"]))
+            for role in _WSP_ROLES
+        )
+        chain = cls(
+            tuple(str(i) for i in wsp["chain"]), pins, str(wsp["wrck"]), str(wsp["wso"])
+        )
+        driven = chain.driven()
+        if len(set(driven)) != len(driven):
+            raise ProjectError(
+                "soc.test_access: one SoC input drives two of the blocks' WSP inputs; "
+                "behind the TAP each needs its own"
+            )
+        return chain
+
+    def driven(self) -> list[str]:
+        """The SoC inputs the network drives: WRCK's and the other WSP inputs'."""
+        return [self.wrck, *(port for _, port, _ in self.pins)]
+
+    def segment(self) -> tuple[Any, tuple[Any, ...]]:
+        """warptap's SIB of the chain (warptap.wsp_tap) on these pins, and the
+        instance tree under it: ``<block>.WIR``, ``<block>.WBY``."""
+        from warptap.icl_model import Wsp1500Link  # type: ignore[import-not-found]
+        from warptap.wsp1500_model import (  # type: ignore[import-not-found]
+            Instruction,
+            Wrapper1500,
+        )
+        from warptap.wsp_tap import wsp_segment  # type: ignore[import-not-found]
+
+        instructions = tuple(
+            Instruction(name, code, name in SERIAL, (0, 0))
+            for name, code in OPCODES.items()
+        )
+        wrappers = [
+            Wrapper1500(block, (), ir_bits=WIR_BITS, instructions=instructions)
+            for block in self.chain
+        ]
+        link = Wsp1500Link(
+            wso=self.wso,
+            wrck=self.wrck,
+            inverted=frozenset(role for role, _, inverted in self.pins if inverted),
+            **{role: port for role, port, _ in self.pins},
+        )
+        return wsp_segment("faultflow_wsp", wrappers, link)
 
 
 def check_soc(
-    spec: AccessSpec, module: Mapping[str, Any], exports: Mapping[str, int]
+    spec: AccessSpec,
+    module: Mapping[str, Any],
+    exports: Mapping[str, int],
+    wsp: bool = False,
 ) -> None:
     """Refuse a SoC (`module`, composed) the TAP can't go into. `exports`: the
-    controls a generated wrapper reads, and their bits."""
+    controls a generated wrapper reads, and their bits; `wsp`: the blocks have WSPs
+    the TAP reaches too."""
     ports = module.get("ports", {})
+    if not spec.controls and not wsp:
+        raise ProjectError(
+            "soc.test_access names no control and the blocks have no WSP: the TAP "
+            "would have nothing to set"
+        )
     taken = [port for port in TAP_PORTS if port in ports]
     if taken:
         raise ProjectError(
@@ -111,6 +199,17 @@ def check_soc(
     if spec.reset.port not in inputs:
         raise ProjectError(
             f"soc.test_access: the reset {spec.reset.port} isn't an input of the SoC"
+        )
+
+
+def check_wsp(spec: AccessSpec, wsp: WspChain) -> None:
+    """Refuse a control that is one of the blocks' WSP pins: the TAP drives those
+    already."""
+    taken = sorted(set(spec.controls) & {*wsp.driven(), wsp.wso})
+    if taken:
+        raise ProjectError(
+            f"soc.test_access: {', '.join(taken)} is a pin of the blocks' WSP, which "
+            "the TAP drives already"
         )
 
 
@@ -146,16 +245,26 @@ def control_values(
     return values
 
 
-def _host_verilog(name: str, spec: AccessSpec, exports: Mapping[str, int]) -> str:
+def _host_verilog(
+    name: str,
+    spec: AccessSpec,
+    exports: Mapping[str, int],
+    wsp: "WspChain | None" = None,
+) -> str:
     def wire(port: str, control: str = "") -> str:
         width = exports.get(control, 1)
         bus = f"[{width - 1}:0] " if width > 1 else ""
         return f"wire {bus}{_escaped(port)}"
 
+    # The WSP inputs the network drives pass through like the controls; WSO is an
+    # input it reads.
+    through = [*spec.controls, *(wsp.driven() if wsp is not None else ())]
     ports = [f"input {wire(spec.reset.port)}"]
-    ports += [f"input {wire(c, c)}" for c in spec.controls]
-    ports += [f"output {wire(c + _OUT, c)}" for c in spec.controls]
-    body = [f"  assign {_escaped(c + _OUT)} = {_escaped(c)};" for c in spec.controls]
+    ports += [f"input {wire(c, c)}" for c in through]
+    ports += [f"output {wire(c + _OUT, c)}" for c in through]
+    if wsp is not None:
+        ports.append(f"input {wire(wsp.wso)}")
+    body = [f"  assign {_escaped(c + _OUT)} = {_escaped(c)};" for c in through]
     return "\n".join(
         [f"module {name} (", "  " + ",\n  ".join(ports), ");", *body, "endmodule", ""]
     )
@@ -171,19 +280,27 @@ def build_tap(
     liberty: SynthLibrary,
     workdir: Path,
     exports: Mapping[str, int],
+    wsp: "WspChain | None" = None,
 ) -> tuple[dict[str, Any], JtagInsertion]:
     """The TAP and its network in a host module, synthesized: the module (Yosys
     JSON) and what warptap inserted. `exports`: the bits of each control a generated
-    wrapper reads; any other has one."""
+    wrapper reads; any other has one. `wsp`: the blocks' WSP chain, a segment of the
+    network after the controls' TDRs."""
     workdir.mkdir(parents=True, exist_ok=True)
     host = f"{soc_top}_test_access"
     source = workdir / f"{host}.v"
-    source.write_text(_host_verilog(host, spec, exports), encoding="utf-8")
+    source.write_text(_host_verilog(host, spec, exports, wsp), encoding="utf-8")
     try:
         design = elaborate(DesignSources((source,)), host, workdir=workdir / "design")
         ports = [TestPort(c, "control", exports.get(c, 1)) for c in spec.controls]
         jtag = insert_network(
-            design.netlist, host, ports, reset=spec.reset, jtag=spec.jtag
+            design.netlist,
+            host,
+            ports,
+            reset=spec.reset,
+            jtag=spec.jtag,
+            segments=[wsp.segment()] if wsp is not None else (),
+            removed=wsp.driven() if wsp is not None else (),
         )
         merged = workdir / f"{host}.json"
         merged.write_text(json.dumps(design.netlist), encoding="utf-8")
@@ -214,12 +331,14 @@ def splice_tap(
     tap: Mapping[str, Any],
     spec: AccessSpec,
     exports: Mapping[str, int],
+    wsp: "WspChain | None" = None,
 ) -> dict[str, list[int]]:
     """Put the host module `tap` into the composed SoC `module`, in place: the
     controls' ports leave it, their nets driven by the TDRs; the TAP's pins join
     it; its reset is the SoC's. A control a generated wrapper reads (`exports`), no
-    input of the SoC, joins it as an output its TDR drives. Returns each control's
-    nets."""
+    input of the SoC, joins it as an output its TDR drives. The blocks' WSP pins
+    (`wsp`) leave it too, the network driving their nets and reading WSO's.
+    Returns each control's nets."""
     ports = module["ports"]
     next_net = _next_net_id(module)
     mapping: dict[int, int] = {}
@@ -250,6 +369,11 @@ def splice_tap(
         else:
             control_nets[control] = bind(control + _OUT, control)
     bind(spec.reset.port, spec.reset.port)
+    wsp_ports = [*wsp.driven(), wsp.wso] if wsp is not None else []
+    if wsp is not None:
+        for port in wsp.driven():
+            bind(port + _OUT, port)
+        bind(wsp.wso, wsp.wso)
     added = {
         port: {
             "direction": tap["ports"][port]["direction"],
@@ -280,6 +404,9 @@ def splice_tap(
         names.setdefault(
             control, {"hide_name": 0, "bits": control_nets[control], "attributes": {}}
         )
+    for port in wsp_ports:
+        bits = ports.pop(port)["bits"]
+        names.setdefault(port, {"hide_name": 0, "bits": bits, "attributes": {}})
     for port, info in added.items():
         ports[port] = info
         names[port] = {"hide_name": 0, "bits": info["bits"], "attributes": {}}
@@ -296,6 +423,7 @@ def access_record(
     exports: Mapping[str, int],
     selects: Mapping[str, int],
     grading: JtagConfig,
+    wsp: "WspChain | None" = None,
 ) -> dict[str, Any]:
     """The SoC wrapper record's ``access``: each control's nets and per-mode values,
     the setup program that loads them in each mode, and the ICL and BSDL. With the
@@ -305,7 +433,11 @@ def access_record(
 
     Beside them the program that tests the TAP and its network themselves, warptap's for
     the very network inserted (``program``, which ``ff.py project`` grades them with;
-    `grading`: its options, [jtag] margin and exhaustive_opcodes)."""
+    `grading`: its options, [jtag] margin and exhaustive_opcodes).
+
+    With the blocks' WSP chain behind the TAP (`wsp`), each program also writes the
+    mode's instruction into every block's WIR (``wsp``: the chain and the
+    instructions)."""
 
     def program(mode: str, control: str = "", value: int = 0) -> list[dict[str, Any]]:
         steps = control_steps(
@@ -314,6 +446,10 @@ def access_record(
                 for c in spec.controls
             ]
         )
+        if wsp is not None:
+            code = OPCODES[MODE_INSTRUCTIONS[mode]]
+            for block in wsp.chain:
+                steps += [Step("write", f"{block}.WIR", code), Step("apply")]
         vectors = retarget(jtag.graph, jtag.root, steps, opcode=jtag.opcode)
         if any(v.kind != "tck" for v in vectors):
             raise ProjectError("soc.test_access: the program unexpectedly runs a clock")
@@ -322,10 +458,16 @@ def access_record(
                 [(v.tms, v.tdi) for v in vectors],
                 reset_port=spec.reset.port,
                 reset_active_low=spec.reset.active_low,
+                pulse_tck=wsp is not None,
             )
         )
 
     record: dict[str, Any] = {"setups": {mode: program(mode) for mode in MODES}}
+    if wsp is not None:
+        record["wsp"] = {
+            "chain": list(wsp.chain),
+            "instructions": {m: OPCODES[MODE_INSTRUCTIONS[m]] for m in MODES},
+        }
     if exports:
         record["exports"] = list(exports)
     for control in exports:

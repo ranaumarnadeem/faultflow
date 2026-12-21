@@ -678,7 +678,9 @@ class WrapConfig:
     runs on its WRCK, so ``clock`` stays empty). ``extest_instruction``, with a
     WSP: the instruction EXTEST runs in -- WP_EXTEST, the wrapper chains shifted on
     their own ports, or WS_EXTEST, the boundary register shifted from WSI to WSO
-    (faultflow.wrap.serial)."""
+    (faultflow.wrap.serial). ``wir_reset``, with a WSP: WRSTN clears the WIR's shift
+    stage too, not only its update stage -- what a WSP behind a SoC's TAP needs, its
+    WIR then read through TDO from a known state."""
 
     enabled: bool = False
     clock: str = ""
@@ -687,6 +689,7 @@ class WrapConfig:
     exclude: tuple[str, ...] = ()
     control: str = "pins"
     extest_instruction: str = "WP_EXTEST"
+    wir_reset: bool = False
 
 
 @dataclass(frozen=True)
@@ -1045,6 +1048,7 @@ def _parse_wrap(parser: ConfigParser) -> WrapConfig:
         exclude=exclude,
         control=control,
         extest_instruction=instruction,
+        wir_reset=_bool(parser, "wrap", "wir_reset", False),
     )
 
 
@@ -1319,7 +1323,7 @@ CONFIG_KEYS: dict[str, frozenset[str]] = {
         "testpoint": "opentest metric threshold max_points",
         "testmode": "mode",
         "wrap": "enabled clock intest_pin extest_pin exclude control "
-        "extest_instruction",
+        "extest_instruction wir_reset",
         "autombist": "manifest",
         "jtag": "tck tms tdi trst_n tdo hold program mbist_program ir_width idcode "
         "margin exhaustive_opcodes",

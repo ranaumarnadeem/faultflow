@@ -278,7 +278,20 @@ then reads a TDR as wide as the select, and the chip has no select pins. The mod
 programs leave it at 0, and each compressed block gets an INTEST program of its own with
 its number, which its retargeted patterns start with.
 
-Not yet with a TAP: blocks a WSP controls, and a block's test-mode input behind the TAP.
+Blocks a WSP controls go behind the TAP too, as IEEE 1687 has it: their WSP chain
+becomes a segment of the TAP's IJTAG network behind a SIB, and the SoC's WSP pins
+(`wrck`, `wrstn`, `selectwir`, `shiftwr`, `capturewr`, `updatewr`, `wsi`, `wso`) leave
+the chip. `controls` may then be empty. Each mode's program writes the mode's
+instruction into every block's WIR through the TAP (PDL `iWrite u_a.WIR`), WRCK is TCK,
+and a scan test pulses TCK as the wrapper cells' clock with TMS held at 0, so the TAP
+stays in Run-Test/Idle. Build the blocks with `[wrap] wir_reset = true` (the TAP reads
+the WIR, which must start known); the TAP's program then tests the WIRs and WBYs at TDO
+and owns the WSPs' faults. Its program can't see the instruction decode, which only
+steers the boundary cells, so those faults count as the TAP's, undetected.
+WS_EXTEST, which puts the boundary register on WSO, and `ff.py wsp` (no WSP pins left)
+are refused.
+
+Not yet with a TAP: a block's test-mode input behind the TAP.
 
 A block with scan compression or compaction is spliced as `scan-compress` and
 `scan-compact` left it: the glue instantiates it by the ports of its composed chip --

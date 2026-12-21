@@ -91,9 +91,11 @@ def test_the_tap_goes_into_the_composed_soc(
             "reset nope isn't an input",
             False,
         ),
-        (ACCESS, "IEEE 1500 WSP", True),
+        # Blocks a WSP controls go behind the TAP (test_soc_tap_wsp.py); without
+        # them and without controls it has nothing to set.
+        ({**ACCESS, "controls": []}, "names no control", False),
     ],
-    ids=["unknown-control", "unheld-control", "unknown-reset", "wsp"],
+    ids=["unknown-control", "unheld-control", "unknown-reset", "no-control"],
 )
 def test_a_soc_that_cannot_take_the_tap_is_refused(
     tmp_path: Path,

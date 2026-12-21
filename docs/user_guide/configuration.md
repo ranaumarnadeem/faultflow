@@ -490,6 +490,7 @@ The IEEE 1500 wrapper `ff.py wrap` puts on the design's ports (see
 | `exclude` | comma list of globs on `port` or `port[bit]` | empty | Port bits left unwrapped; `*` and `?` are wildcards, brackets match themselves (`b[1]`, `b[*]`) |
 | `control` | `pins`, `wsp` | `pins` | How the mode is set: the two mode pins, or an IEEE 1500 wrapper serial port's instruction (below) |
 | `extest_instruction` | `WP_EXTEST`, `WS_EXTEST` | `WP_EXTEST` | With a WSP: the instruction EXTEST runs in -- the wrapper chains shifted on their own ports, or the boundary register shifted through the WSP alone (below). Set it in a project's config for its SoC's EXTEST |
+| `wir_reset` | boolean | `false` | With a WSP: WRSTN clears the WIR's shift stage too, not only the instruction in force. A block whose WSP goes behind a SoC's TAP (`soc.test_access`) needs it |
 
 `wbr_model` went with the abstract `$wbc_*` wrapper; a config that sets it is
 refused.
@@ -579,7 +580,9 @@ to every block from one SoC input, through buffers and inverters (`wrck` through
 buffers alone), and chains their `wsi` and `wso` through buffers, from a SoC input
 through every block to a SoC output. The SoC's program loads the mode's instruction
 into every block's WIR along that chain, and a block's retargeted INTEST patterns
-start with it. A project's blocks are wrapped all one way.
+start with it. A project's blocks are wrapped all one way. With `soc.test_access` the
+chain goes behind the SoC's TAP instead and its pins leave the chip (see Running
+without the shell).
 
 ## `[autombist]`
 

@@ -47,6 +47,10 @@ Implemented today:
 - **A SoC's own compression on the blocks' channel network**: the SoC's decompressor
   and compactor share `dft_ci`/`dft_co` with its compressed blocks, the network's first
   entry, so EXTEST and every block's INTEST run on one chip and one set of pins.
+- **Blocks' IEEE 1500 WSPs behind the SoC's TAP** (`soc.test_access`), the IEEE 1687
+  way: their WSP chain is a segment of the IJTAG network behind a SIB, each mode's
+  program writes every block's WIR through the TAP, and the TAP's program tests the
+  WIRs and WBYs at TDO. Parallel instructions only (WS_EXTEST stays on WSP pins).
 - **Scan pattern export**: JSON (`sim --scan --export-patterns`) and STIL (IEEE 1450,
   `write-patterns`), with each load overlapping the previous unload by default. Every
   exported flow is replayed on the sky130 cell models in the test suite.

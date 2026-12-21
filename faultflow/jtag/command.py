@@ -155,6 +155,9 @@ class _SocTap(NamedTuple):
 
     program: Path
     reset: ChipReset
+    # The blocks' IEEE 1500 WSPs are behind it: their boundary cells run on TCK
+    # with nothing resetting them, unknown until a test loads them.
+    wsp: bool = False
 
 
 def _soc_tap(manifest: Mapping[str, Any]) -> _SocTap | None:
@@ -171,6 +174,7 @@ def _soc_tap(manifest: Mapping[str, Any]) -> _SocTap | None:
     return _SocTap(
         Path(str(access["program"])),
         ChipReset(str(reset["port"]), 0 if reset["active_low"] else 1),
+        isinstance(access.get("wsp"), dict),
     )
 
 
@@ -400,9 +404,17 @@ def _build_setup(
         drive=drive,
         observe=observe,
         clocks=_clock_pins(access, drive),
-        allow_unknown=cfg.simulation.engine == "x",
+        allow_unknown=cfg.simulation.engine == "x" or _wsp_tap(soc_tap),
         inouts=inouts,
+        unforced_tap=_wsp_tap(soc_tap),
     )
+
+
+def _wsp_tap(soc_tap: _SocTap | None) -> bool:
+    """Whether the SoC's TAP reaches its blocks' WSPs: their boundary cells, on TCK,
+    are unknown until loaded, and the grade allows unknowns (it credits nothing
+    where the fault-free machine is unknown)."""
+    return soc_tap is not None and soc_tap.wsp
 
 
 def _in_graph(
@@ -588,7 +600,7 @@ def run_jtag(
     start = time.perf_counter()
     # The X engine grades a chip with unknown values; the two-valued one doesn't
     # (the setup proof refuses it).
-    unknowns = cfg.simulation.engine == "x"
+    unknowns = cfg.simulation.engine == "x" or _wsp_tap(soc_tap)
     unknown_nets = _unknown_nets(cfg, netlist, str(manifest["top"]))
     mbist, mbist_left_out = _mbist_program(cfg, access, unknowns)
     if mbist is not None and mbist.digest() == program.digest():

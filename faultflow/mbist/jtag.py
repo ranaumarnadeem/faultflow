@@ -76,7 +76,7 @@ class JtagInsertion:
 
     @property
     def has_network(self) -> bool:
-        return bool(self.ports)
+        return bool(self.ports) or bool(getattr(self.graph, "chain", ()))
 
     def instances(self) -> dict[str, str]:
         """The cells that instantiate warptap's modules -> the module: the TAP,
@@ -131,9 +131,14 @@ def insert_network(
     *,
     reset: ResetSpec,
     jtag: JtagSpec,
+    segments: Sequence[tuple[Any, Sequence[Any]]] = (),
+    removed: Sequence[str] = (),
 ) -> JtagInsertion:
     """Put a TAP and an IJTAG network into `top` (Yosys JSON, edited in place)
-    for `ports`, then remove those ports from the top."""
+    for `ports`, then remove those ports from the top. `segments`: more of the
+    network after the ports' SIBs, each a warptap slot and the instance tree under
+    it (an IEEE 1500 wrapper chain, warptap.wsp_tap); `removed`: the top's ports
+    they drive, removed too."""
     _require_warptap()
     # warptap is optional: without it, mypy finds no module to check against.
     from warptap.netlist import Netlist  # type: ignore[import-not-found]
@@ -150,6 +155,11 @@ def insert_network(
     from faultflow.integrations.autombist_jtag import instrument_specs
 
     graph, root = build_sib_plan(instrument_specs(ports), top_name=top)
+    if segments:
+        graph = graph._replace(chain=(*graph.chain, *(s for s, _ in segments)))
+        root = root._replace(
+            children=(*root.children, *(n for _, tree in segments for n in tree))
+        )
     idcode = jtag.idcode if jtag.idcode is not None else IDCODE_VALUE
     top_module = netlist["modules"][top]
     before = set(top_module.get("cells", {}))
@@ -172,6 +182,7 @@ def insert_network(
         if name not in before
     }
     _remove_ports(top_module, ports)
+    _remove_ports(top_module, [TestPort(name, "control", 1) for name in removed])
     return JtagInsertion(
         ports=tuple(ports),
         graph=graph,

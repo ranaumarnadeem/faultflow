@@ -8,7 +8,9 @@ OR-type gate an input holds at its controlling value.
 
 - A *TAP flop* is clocked from ``tck`` (through buffers and inverters). Each must be
   forced by ``trst_n`` at 0 -- its clear or preset held active by ``trst_n`` at 0
-  alone -- so the program's TRST lead-in sets it.
+  alone -- so the program's TRST lead-in sets it. With ``unforced_tap`` (IEEE 1500
+  wrappers behind a SoC's TAP, their boundary cells clocked by WRCK, which is TCK) one
+  that isn't is an X source instead: the grade then runs with unknowns allowed.
 - Every other flop whose clock the holds keep still is *frozen*. One is a known
   constant when its clear or preset is held active by a held input, a constant, the
   chip reset (below), or the output of a flop already known -- the reset synchronizer
@@ -159,6 +161,7 @@ def analyze(
     clocks: Sequence[str] = (),
     allow_unknown: bool = False,
     inouts: Sequence[tuple[str, str]] = (),
+    unforced_tap: bool = False,
 ) -> JtagSetup:
     """Classify every flop, settle the holds, and prove TDO (and every observed
     output) X-free -- or raise :class:`JtagSetupError` naming what breaks it.
@@ -279,6 +282,7 @@ def analyze(
     # trst_n alone: a TAP flop a held input keeps in reset never runs.
     reset_faults: set[tuple[str, str]] = set()
     in_trst = {ports.trst_n: 0}
+    unforced: list[Flop] = []
     for flop in tap:
         forcing = [
             found
@@ -286,6 +290,9 @@ def analyze(
             if (found := net.forced(flop.instance, control.pin, in_trst)) is not None
             and found.value == control.active
         ]
+        if not forcing and unforced_tap:
+            unforced.append(flop)
+            continue
         if not forcing:
             raise JtagSetupError(
                 f"TAP flop {flop.instance} isn't forced by {ports.trst_n}=0 (through "
@@ -319,6 +326,7 @@ def analyze(
             break
 
     x_sources = {flop.q for flop in pending} | {flop.q for flop in unclocked}
+    x_sources |= {flop.q for flop in unforced}
     memories: dict[str, set[int]] = {}  # blackbox instance -> its output nets
     for instance in sorted(set(blackbox_instances) & set(net.cells)):
         for pin, bits in net.cells[instance].get("connections", {}).items():

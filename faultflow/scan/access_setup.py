@@ -8,6 +8,11 @@ from a known state whatever the chip powered up in; it releases both and walks t
 to Run-Test/Idle, where the periods of a retargeted IJTAG program (warptap) begin; and
 it ends with TCK low and the TAP's inputs at 0, as the scan test holds them -- no edge
 between the program and the test.
+
+Where TCK is a scan clock (``pulse_tck``: IEEE 1500 wrappers behind a SoC's TAP, WRCK
+their TCK) each period is one cycle that pulses it instead, TMS and TDI applied first.
+The TAP's state moves on the rising edge only, so a falling-edge flop sees the same
+state as with the two cycles.
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ def tap_setup(
     reset_port: str,
     reset_active_low: bool,
     pins: TapPins = TapPins(),
+    pulse_tck: bool = False,
 ) -> tuple[SetupCycle, ...]:
     """The program for ``periods`` ((TMS, TDI) of each TCK period, from
     Run-Test/Idle): reset, release, one period to Run-Test/Idle, the periods, and a
@@ -48,9 +54,13 @@ def tap_setup(
             pins.trst_n: trst_n,
             reset_port: level,
         }
+        if pulse_tck:  # a scan clock: 0 unless pulsed
+            del values[pins.tck]
         return SetupCycle(tuple(sorted(values.items())))
 
-    def period(tms: int, tdi: int) -> tuple[SetupCycle, SetupCycle]:
+    def period(tms: int, tdi: int) -> tuple[SetupCycle, ...]:
+        if pulse_tck:
+            return (SetupCycle(cycle(0, tms, tdi).inputs, (pins.tck,)),)
         return cycle(0, tms, tdi), cycle(1, tms, tdi)
 
     cycles = [cycle(0, tms=1, trst_n=0), cycle(0, tms=1, trst_n=0)]
