@@ -134,6 +134,13 @@ def compactor_wrapper_verilog(
                     f"fanout references chain index {chain}, out of range "
                     f"for {len(scan_out_ports)} scan_out_ports"
                 )
+    dead = [o for o, row in enumerate(fanout) if not row]
+    if dead:
+        raise ValueError(
+            f"compaction channel(s) {dead} would read no scan chain: "
+            f"{len(fanout)} channels need at least {1 << (len(fanout) - 1)} chains, "
+            f"the design has {len(scan_out_ports)}; lower [compaction] channels"
+        )
 
     modules = core_json.get("modules")
     if not isinstance(modules, dict) or core_module not in modules:

@@ -169,6 +169,20 @@ def test_compactor_wrapper_verilog_rejects_fanout_out_of_range_chain() -> None:
         )
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("channels", [2, 3])
+def test_compactor_wrapper_verilog_refuses_a_channel_no_chain_reaches(
+    channels: int,
+) -> None:
+    """More channels than the chains can reach (1 chain for 2, 2 for 3) is refused
+    by name, not written as ``assign tdo[1] = ;``."""
+    core_json = _tiny_two_chain_core_json()
+    scan_out = ["scan_out_0", "scan_out_1"][: channels - 1]
+    fanout = build_compactor_fanout(channels, len(scan_out))
+    with pytest.raises(ValueError, match=r"\[compaction\] channels"):
+        compactor_wrapper_verilog(core_json, "core_top", scan_out, fanout, "wrap")
+
+
 def _scan_ff_cell(clk: int, d: int, sdi: int, se: int, q: int) -> dict:
     """A synthetic $scanff_faultflow cell -- see test_compression.py's
     identically-named helper for the full rationale; duplicated here to keep
