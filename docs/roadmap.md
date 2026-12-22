@@ -107,6 +107,50 @@ Implemented today:
 
 ## Planned
 
+Each item links to its GitHub issue; contributions are welcome there. First, every
+feature on `dev` gets benchmark numbers so `dev` can be merged into `main`
+([#31](https://github.com/ranaumarnadeem/faultflow/issues/31)).
+
+Then one test set graded and topped up across several fault models. Today a campaign
+targets one model (`[fault_model] model`, stuck-at or transition); no open tool grades
+one pattern set against several models, credits each detection to every model it
+serves, tops up only what is left and compacts without losing any model's coverage.
+In build order:
+
+- **Detection counts** ([#13](https://github.com/ranaumarnadeem/faultflow/issues/13)). Each fault keeps how many patterns detect it, not only the
+  first. That gives n-detect grading, the nmin and navg metrics, and a bridging-coverage
+  estimate with no new fault list.
+- **One stuck-at and transition set** ([#14](https://github.com/ranaumarnadeem/faultflow/issues/14)). Transition (launch-on-capture) ATPG first, its
+  patterns graded for stuck-at, then stuck-at ATPG on what is left as broadside
+  patterns, so the whole file has one format. Compaction keeps each model's coverage,
+  and each pattern is tagged with the models it serves.
+- **A conditional stuck-at fault type** in the SAT encoder ([#15](https://github.com/ranaumarnadeem/faultflow/issues/15)): a stuck-at that counts only
+  under a condition on other nets. Built once, it carries the three models below.
+- **Bridging faults** ([#16](https://github.com/ranaumarnadeem/faultflow/issues/16), [#17](https://github.com/ranaumarnadeem/faultflow/issues/17)). A bridge list weighted by critical area, extracted from the
+  routed layout (OpenROAD), graded with the stuck-at set first, with ATPG only on the
+  bridges left.
+- **Cell-aware faults** ([#18](https://github.com/ranaumarnadeem/faultflow/issues/18), [#19](https://github.com/ranaumarnadeem/faultflow/issues/19)). Defects inside each Sky130 cell characterized with ngspice into
+  per-cell detection conditions, then graded and topped up.
+- **IDDQ strobe selection** ([#20](https://github.com/ranaumarnadeem/faultflow/issues/20)). No new ATPG: the existing set is graded for leakage faults,
+  and a small number of patterns (about 10 to 20) is picked to be measured.
+
+After that:
+
+- **Logic diagnosis** ([#21](https://github.com/ranaumarnadeem/faultflow/issues/21)). A tester's fail log for exported patterns gives a ranked list of
+  the faults and locations that explain it; scan chain diagnosis follows.
+- **On-chip clock controller** ([#22](https://github.com/ranaumarnadeem/faultflow/issues/22)). Inserted at-speed launch and capture pulses from the
+  chip's PLL, so launch-on-capture patterns don't need at-speed clocks from the tester.
+- **Timing-aware transition test** ([#23](https://github.com/ranaumarnadeem/faultflow/issues/23)). Path slack from OpenSTA steers detections onto
+  long paths, for small-delay defects.
+- **Logic BIST** ([#24](https://github.com/ranaumarnadeem/faultflow/issues/24)). A pattern generator and signature register (PRPG and MISR), with
+  X-bounding and OpenTestability test points, for in-system test.
+- **Low-power test** ([#25](https://github.com/ranaumarnadeem/faultflow/issues/25), [#26](https://github.com/ranaumarnadeem/faultflow/issues/26)). Shift and capture power estimated per pattern, and don't-care
+  bits filled to cut switching instead of randomly.
+- **Integrations.** OpenSTA as an optional timing source
+  ([#27](https://github.com/ranaumarnadeem/faultflow/issues/27)), FaultFlow as Difetto's
+  ATPG and fault simulator ([#28](https://github.com/ranaumarnadeem/faultflow/issues/28)),
+  reading OpenROAD's scan chains ([#29](https://github.com/ranaumarnadeem/faultflow/issues/29)),
+  and a LibreLane flow step ([#30](https://github.com/ranaumarnadeem/faultflow/issues/30)).
 - **Visualization** (`ff.py viz`): scan chains, the cone around a fault, and where
   undetected faults cluster, as one self-contained HTML file built from a run's outputs,
   with no change to the simulator. Static views come first: scan chains coloured by
