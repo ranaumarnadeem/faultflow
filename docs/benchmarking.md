@@ -185,6 +185,8 @@ report (the `Redundant` column is omitted here for that reason).
 
 ## Comparison with Fault
 
+### OSU035
+
 FaultFlow against Fault 0.9.4 on 16 ISCAS netlists mapped to OSU035 (not Sky130):
 239.2 s against 5,150.3 s for Fault's default pseudo-random ATPG, 21.5x in total
 and 14.7x as the geometric mean of the per-design ratios. With Quaigh as its ATPG,
@@ -193,12 +195,44 @@ Fault on 10 threads and FaultFlow on one worker. Setup, per-design table, logs,
 scripts and a rerun harness (three repetitions a point, fixed thread counts; not run
 yet): [docs/benchmarks/fault_compare](https://github.com/ranaumarnadeem/faultflow/tree/dev/docs/benchmarks/fault_compare).
 
-Fault's ATPG grades only a design's combinational cut. On eight ISCAS-89 circuits
-mapped to Sky130, FaultFlow's whole full-scan flow (synthesis, scan insertion, scan
-check, ATPG graded through the scan protocol) took 70.8 s on one worker. On the cut
-of the same netlists, with its default thread pool, Fault's ATPG took 3,186.4 s with
-its default generator and 37.9 s with Quaigh, the latter at 9.8x FaultFlow's CPU
-time. Totals are means of three repetitions; setup, per-design table and records:
+### Sky130 HD
+
+Fault's ATPG grades only a design's combinational cut. Here FaultFlow runs its whole
+full-scan flow (synthesis, scan insertion, scan check, and Hybrid ATPG graded through
+the scan protocol) on one worker, and Fault runs its ATPG on the cut of the same
+Sky130 HD netlist with its default thread pool, once with its default pseudo-random
+generator (PRNG) and once with Quaigh. Eight ISCAS-89 circuits, three repetitions
+each (2026-12-15); FaultFlow at main 018c61e, Fault 0.9.4.
+
+Wall time in seconds, mean of three runs. A range is the spread over the runs.
+
+| Design | FaultFlow | Fault PRNG | Fault + Quaigh | PRNG / FaultFlow | Quaigh / FaultFlow | Vectors: FaultFlow | PRNG | Quaigh | FaultFlow test cov. | Redundant | PRNG cov. | Quaigh cov. |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| s27 | 4.7 | 6.3 | 1.0 | 1.3x | 0.21x | 8 | 5-6 | 6-7 | 100.000% | 0 | 86.36% | 86.36% |
+| s298 | 7.2 | 357.5 | 2.0 | 49.6x | 0.28x | 31 | 7-8 | 7-8 | 100.000% | 0 | 88.24% | 88.24% |
+| s344 | 7.6 | 377.5 | 2.1 | 49.5x | 0.27x | 33 | 7 | 9 | 100.000% | 1 | 90.07% | 90.07% |
+| s382 | 6.8 | 382.0 | 2.2 | 55.8x | 0.32x | 43 | 10 | 10 | 100.000% | 0 | 87.39% | 87.39% |
+| s526 | 7.6 | 389.1 | 3.0 | 51.4x | 0.40x | 50 | 10-11 | 12-14 | 100.000% | 0 | 88.43% | 88.43% |
+| s820 | 9.5 | 435.9 | 7.5 | 46.0x | 0.79x | 90 | 37-39 | 40-42 | 100.000% | 0 | 98.19% | 98.35% |
+| s1238 | 14.6 | 587.4 | 9.2 | 40.1x | 0.63x | 188 | 48-51 | 58-60 | 100.000% | 42 | 94.37% | 95.54% |
+| s1423 | 12.8 | 650.6 | 10.9 | 51.0x | 0.85x | 102 | 23-24 | 25-29 | 100.000% | 2 | 89.10% | 89.28% |
+
+| Total over the eight designs | FaultFlow | Fault PRNG | Fault + Quaigh |
+|---|---:|---:|---:|
+| Wall time, mean ± standard deviation (s) | 70.8 ± 7.4 | 3186.4 ± 14.9 | 37.9 ± 2.7 |
+| CPU time, user + system, mean (s) | 30.8 | 30971.8 | 301.9 |
+
+- **Against Fault's default generator:** FaultFlow is 45.0x faster in total, and
+  faster on every design.
+- **Against Fault with Quaigh:** that flow is 1.9x faster in wall time and uses 9.8x
+  the CPU time. It grades the cut only: no scan insertion, no scan check and no
+  scan-protocol grading.
+- **Coverage is not comparable between the tools.** Fault's is detected over all
+  faults on its own list (every gate pin and port of the cut), and it doesn't
+  classify redundant faults. FaultFlow's is test coverage on the scanned design,
+  which leaves out the faults SAT proved redundant.
+
+Machine, exact settings, per-run records and the scripts that produced them:
 [docs/benchmarks/fault_compare_sky130](https://github.com/ranaumarnadeem/faultflow/tree/dev/docs/benchmarks/fault_compare_sky130).
 
 ## Transition Delay Faults
