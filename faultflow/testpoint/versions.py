@@ -1,7 +1,12 @@
 """Netlist version stack for add_tp / reject_tp.
 
 State persisted at output/<top>/tp/state.json as:
-  {"versions": [{"iter":0,"netlist_path":"...","campaign_id":5,"label":""},...]}
+  {"versions": [{"iter":0,"netlist_path":"...","campaign_id":5,"label":"",
+                 "output_root":""},...]}
+
+Each test-point iteration's campaign is in a workspace of its own (its netlist is
+another design to the fingerprint): ``output_root`` is the root it was run under,
+empty for the baseline, which is the design's own workspace.
 """
 
 from __future__ import annotations
@@ -22,6 +27,24 @@ class TPVersion:
     netlist_path: str
     campaign_id: int
     label: str
+    output_root: str = ""
+
+
+def active_version(output_dir: Path, source: Path | None) -> TPVersion | None:
+    """The test-point iteration `source` is the netlist of, the stack's current one
+    (not the baseline), or None: then the design's own workspace is the active one."""
+    path = stack_path(output_dir)
+    if source is None or not path.exists():
+        return None
+    current = TestpointVersionStack.load_or_create(path).current
+    if (
+        current is None
+        or current.iter == 0
+        or not current.output_root
+        or Path(current.netlist_path) != Path(source)
+    ):
+        return None
+    return current
 
 
 class TestpointVersionStack:
@@ -39,7 +62,12 @@ class TestpointVersionStack:
         return cls(state_path, versions)
 
     def push(
-        self, netlist_path: Path, campaign_id: int, *, label: str = ""
+        self,
+        netlist_path: Path,
+        campaign_id: int,
+        *,
+        label: str = "",
+        output_root: Path | None = None,
     ) -> TPVersion:
         n = len(self._versions)
         ver = TPVersion(
@@ -47,6 +75,7 @@ class TestpointVersionStack:
             netlist_path=str(netlist_path),
             campaign_id=campaign_id,
             label=label or (f"tp_iter{n}" if n > 0 else "baseline"),
+            output_root=str(output_root) if output_root is not None else "",
         )
         self._versions.append(ver)
         self._save()

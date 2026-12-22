@@ -50,12 +50,22 @@ def load_summary(conn: sqlite3.Connection, campaign_id: int) -> CampaignSummary:
     )
 
 
-def compute_rescued(conn: sqlite3.Connection, baseline_id: int, tp_id: int) -> int:
-    """Faults undetected in baseline but detected in TP, excluding inserted TP nets."""
+def compute_rescued(
+    conn: sqlite3.Connection,
+    baseline_id: int,
+    tp_id: int,
+    *,
+    baseline_schema: str = "main",
+) -> int:
+    """Faults undetected in baseline but detected in TP, excluding inserted TP nets.
+    `baseline_schema`: the database the baseline campaign is in, when the TP
+    campaign's is another one attached to `conn` (each iteration has its own)."""
+    if not baseline_schema.isidentifier():
+        raise ValueError(f"not a schema name: {baseline_schema!r}")
     row = conn.execute(
-        """
-        SELECT COUNT(*) FROM faults b
-        JOIN faults t
+        f"""
+        SELECT COUNT(*) FROM {baseline_schema}.faults b
+        JOIN main.faults t
           ON b.net_name = t.net_name AND b.fault_type = t.fault_type
         WHERE b.campaign_id = ? AND t.campaign_id = ?
           AND b.status = 'undetected'

@@ -302,13 +302,16 @@ class ProjectSession:
         if not self.synthesized:
             raise precondition("run synth first", "SYNTH_REQUIRED")
 
-        comparison, _ = self.service.add_test_points(
-            self.materialize_config(),
+        comparison, tp_netlist = self.service.add_test_points(
+            self.materialize_config(active_version=False),
             self.source,
             metric=metric,
             threshold=threshold,
             max_points=max_points,
         )
+        # The netlist with the points becomes the active version: the next add_tp
+        # builds on it, reject_tp goes back to the one before.
+        self.source = tp_netlist
         self.checkpoint()
         return comparison
 
@@ -336,7 +339,10 @@ class ProjectSession:
             scan=ScanConfig(run_techmap=False),
         )
 
-    def materialize_config(self) -> FaultflowConfig:
+    def materialize_config(self, *, active_version: bool = True) -> FaultflowConfig:
+        """The design's config. With `active_version` (the default) a test-point
+        iteration's workspace when its netlist is the active one; else the design's
+        own workspace, where the baseline campaign and the version stack are."""
         if self.top is None or self.source is None:
             raise precondition("run read_netlist first", "NO_DESIGN")
         if self.profile is None:
@@ -539,6 +545,14 @@ class ProjectSession:
                 ),
             )
         cfg = with_options(cfg, self._flow_options())
+        if active_version:
+            from faultflow.testpoint.versions import active_version as tp_version
+
+            # A test-point iteration's netlist is the active one (add_tp): its
+            # campaign is in its own workspace, which every command then uses.
+            version = tp_version(self._design_output(), self.source)
+            if version is not None:
+                cfg = replace(cfg, output_root=Path(version.output_root))
         return cfg
 
     def synthesize(self) -> OperationResult:

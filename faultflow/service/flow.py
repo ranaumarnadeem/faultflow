@@ -250,9 +250,13 @@ class FlowService:
         threshold: int | None = None,
         max_points: int | None = None,
     ) -> tuple[dict[str, object], Path]:
-        """Put OpenTestability's test points into `source` (a synthesized JSON) and run
-        ATPG on the result: the comparison with the baseline campaign, and the netlist
-        with the points."""
+        """Put OpenTestability's test points into the current version of the design
+        (`source`, a synthesized JSON, before the first iteration; then the last
+        iteration's netlist, so iterations build on each other) and run ATPG on the
+        result: the comparison with the baseline campaign, and the netlist with the
+        points. `cfg` is the design's own workspace, where the baseline campaign is;
+        each iteration runs in a workspace of its own (``tp/iter<N>``), since its
+        netlist is another design to the campaign fingerprint."""
         from faultflow.shell.errors import precondition
 
         tp_cfg = cfg.testpoint
@@ -278,10 +282,17 @@ class FlowService:
         stack = TestpointVersionStack.load_or_create(stack_path(cfg.output_dir))
         if stack.current is None:
             stack.push(source, baseline_campaign, label="baseline")
+        current = stack.current
+        assert current is not None
+        insert_into = Path(current.netlist_path)
 
-        # Determine output path for TPI netlist.
-        tp_dir = stack_path(cfg.output_dir).parent / f"iter{len(stack.all())}"
-        tp_dir.mkdir(parents=True, exist_ok=True)
+        # The iteration's own directory: its netlist and its workspace. A rejected
+        # iteration's files stay on disk (reject_tp), so take the next unused name.
+        index = len(stack.all())
+        while (stack_path(cfg.output_dir).parent / f"iter{index}").exists():
+            index += 1
+        tp_dir = stack_path(cfg.output_dir).parent / f"iter{index}"
+        tp_dir.mkdir(parents=True)
         tp_netlist = tp_dir / f"{cfg.top}_tp.json"
 
         from faultflow.testpoint.opentest_driver import insert_test_points
@@ -289,20 +300,29 @@ class FlowService:
         _lib = str(cfg.cell_lib.name).lower()
         _tech = "osu035" if ("osu035" in _lib or "osu" in _lib) else "sky130"
 
-        result = insert_test_points(
-            tp_cfg.opentest,
-            source,
-            tp_netlist,
-            metric=metric or tp_cfg.metric,
-            threshold=threshold if threshold is not None else tp_cfg.threshold,
-            max_points=max_points if max_points is not None else tp_cfg.max_points,
-            tech=_tech,
-        )
+        try:
+            result = insert_test_points(
+                tp_cfg.opentest,
+                insert_into,
+                tp_netlist,
+                metric=metric or tp_cfg.metric,
+                threshold=threshold if threshold is not None else tp_cfg.threshold,
+                max_points=(
+                    max_points if max_points is not None else tp_cfg.max_points
+                ),
+                tech=_tech,
+            )
+        except BaseException:
+            # No iteration came of it: leave no directory for one.
+            import shutil
+
+            shutil.rmtree(tp_dir, ignore_errors=True)
+            raise
 
         # Run ATPG on TPI netlist.
         import dataclasses
 
-        tp_sim_cfg = dataclasses.replace(cfg, netlist=tp_netlist)
+        tp_sim_cfg = dataclasses.replace(cfg, netlist=tp_netlist, output_root=tp_dir)
         self.initialize(tp_sim_cfg)
         self.run_atpg(tp_sim_cfg)
 
@@ -314,21 +334,33 @@ class FlowService:
         stack.push(
             tp_netlist,
             tp_campaign,
-            label=f"tp_iter{len(stack.all()) - 1}",
+            label=f"tp_iter{len(stack.all())}",
+            output_root=tp_dir,
         )
 
-        # Build comparison.
+        # Build comparison: always against the baseline (iteration 0), in the
+        # design's own workspace.
         from faultflow.testpoint.compare import (
             build_comparison,
             compute_rescued,
             load_summary,
         )
 
+        baseline = stack.baseline
+        assert baseline is not None
+        with connect(cfg.db_path) as conn:
+            init_schema(conn)
+            baseline_sum = load_summary(conn, baseline.campaign_id)
         with connect(tp_sim_cfg.db_path) as conn:
             init_schema(conn)
-            baseline_sum = load_summary(conn, baseline_campaign)
             tp_sum = load_summary(conn, tp_campaign)
-            rescued = compute_rescued(conn, baseline_campaign, tp_campaign)
+            conn.execute("ATTACH DATABASE ? AS base", (str(cfg.db_path),))
+            try:
+                rescued = compute_rescued(
+                    conn, baseline.campaign_id, tp_campaign, baseline_schema="base"
+                )
+            finally:
+                conn.execute("DETACH DATABASE base")
 
         comparison = build_comparison(
             baseline_sum,

@@ -54,16 +54,19 @@ add_tp [-m METRIC] [-t THRESHOLD] [-n MAX_POINTS]
 
 **What happens:**
 
-1. Calls `opentest --yosys analyze_and_add_tp` on the current netlist, writing a new
-   `*_tp_yosys.json` under `output/<top>/tp/`.
-2. Loads the TP netlist (skips re-synthesis — it's already a Yosys JSON), initialises a new
-   campaign, and runs ATPG.
+1. Calls `opentest --yosys analyze_and_add_tp` on the current version of the netlist (the
+   original before the first `add_tp`, then the last iteration's, so iterations build on
+   each other), writing the new netlist under `output/<top>/tp/iter<N>/`.
+2. Loads the TP netlist (skips re-synthesis: it's already a Yosys JSON) and runs ATPG on it
+   in a workspace of its own under that directory, with its own database. Its netlist is a
+   different design, so it can't share the baseline's campaign.
 3. Computes coverage metrics and a "rescued" count: original faults (excluding
    `tp_obs_*` / `tp_ctrl_*` nets added by OT) that were undetected in the baseline but are
    now detected.
 4. Prints a **Baseline | +TP | Δ** comparison table.
 5. Pushes the new netlist onto the version stack and calls `checkpoint()`. The TP netlist
-   becomes the active version.
+   becomes the active version: a later `sim` or `run_atpg` resumes its campaign, in its
+   workspace. The comparison is always against the baseline.
 
 **Comparison table columns:**
 
@@ -88,9 +91,10 @@ add_tp [-m METRIC] [-t THRESHOLD] [-n MAX_POINTS]
 reject_tp
 ```
 
-Pops the most recent TP iteration from the version stack and restores the previous netlist
-as the active source. The campaign database retains both campaigns' data; only the active
-netlist pointer changes. Calls `checkpoint()`.
+Pops the most recent TP iteration from the version stack and restores the previous netlist,
+and its workspace, as the active ones. The rejected iteration's directory stays on disk
+(the next `add_tp` takes a new `iter<N>`); only the active pointer changes. Calls
+`checkpoint()`.
 
 You cannot revert past the original baseline (iter 0). Attempting to do so raises an error.
 
@@ -103,14 +107,20 @@ Each `add_tp` call creates a new iteration, tracked in `output/<top>/tp/state.js
 ```json
 {
   "versions": [
-    {"iter": 0, "netlist_path": "output/my_top/my_top.json",    "campaign_id": 1, "label": "baseline"},
-    {"iter": 1, "netlist_path": "output/my_top/tp/my_top_tp.json", "campaign_id": 2, "label": "tp_iter1"}
+    {"iter": 0, "netlist_path": "output/my_top/my_top.json", "campaign_id": 1,
+     "label": "baseline", "output_root": ""},
+    {"iter": 1, "netlist_path": "output/my_top/tp/iter1/my_top_tp.json", "campaign_id": 1,
+     "label": "tp_iter1", "output_root": "output/my_top/tp/iter1"}
   ]
 }
 ```
 
-You can call `add_tp` multiple times to explore different thresholds or metrics, then
-`reject_tp` to step back through the history.
+Each iteration's `campaign_id` is in its own workspace's database (`output_root`; empty for
+the baseline, which is the design's own). You can call `add_tp` multiple times, each on top
+of the last, then `reject_tp` to step back through the history. Stacking a second
+iteration on the first needs an OpenTestability that reuses the force ports an earlier
+insertion added; an older one leaves the first iteration's points undriven and the
+insertion fails.
 
 ---
 
