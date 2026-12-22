@@ -8,10 +8,10 @@
     # tests build and grade, writes the IEEE 1500 wrapper's ICL and builds the
     # integrity program ff.py wsp grades with, and retargets compressed scan
     # patterns through the continuous decompressor. Pinned to the commit they were
-    # last run against (v0.0.11); stdlib-only for these uses, so its source on
+    # last run against (v0.0.12); stdlib-only for these uses, so its source on
     # PYTHONPATH is enough.
     warptap = {
-      url = "github:ranaumarnadeem/warptap/9056c70e9b66d67d6bd9ad40b41e603b9ea07f2b";
+      url = "github:ranaumarnadeem/warptap/bff083e733dcf893bebe74023bbfc366f02ba0c8";
       flake = false;
     };
   };
