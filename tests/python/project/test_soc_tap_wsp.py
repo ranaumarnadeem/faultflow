@@ -10,8 +10,10 @@ TAP (``iWrite u_a.WIR WP_EXTEST``). Scan data stays on the wrapper chains' own p
   PDL retargeted through the TAP, the mode's parallel instruction in every block.
 - EXTEST grades as on the WSP pins: the same verdict for every fault both SoCs have,
   its patterns replay on the cells with the TAP program first, every credit reproduced.
-- The TAP's program tests the WIRs and WBYs; their faults are the TAP's to grade, and
-  the chip number counts them once.
+- The TAP's program tests the WIRs and WBYs, and runs the blocks' IEEE 1500 test
+  through the TAP (every WIR code, a serial one's boundary register on the path), which
+  sees the decode; their faults are the TAP's to grade, and the chip number counts them
+  once. The program replays on the chip's cells.
 - WS_EXTEST (the boundary register on WSO) and ``ff.py wsp`` (no WSP pins) are refused.
 """
 
@@ -195,9 +197,8 @@ def test_the_tap_tests_the_wsps_and_owns_their_faults(tap: Soc) -> None:
         assert f"write_readback_{instance}_WIR" in tests, tests
     faults = tap.faults().values()
     assert not [f for f in faults if f["exclusion"] == "wsp"]
-    # The blocks' WSP cells (u_a____wsp_*) are the TAP's. Its program sees their
-    # registers at TDO -- WSO's mux every fault, the WIRs most -- not the decode
-    # that only steers the boundary cells.
+    # The blocks' WSP cells (u_a____wsp_*) are the TAP's, which its program sees at
+    # TDO (the decode too: test_the_tap_runs_the_blocks_1500_test_and_sees_the_decode).
     # (Their clock, reset and scan-path sites keep those exclusions.)
     wsp = [f for f in faults if "____wsp_" in f["site"] and f["exclusion"] == "jtag"]
     assert len(wsp) > 100
@@ -255,3 +256,56 @@ def test_a_wir_without_reset_is_refused(tmp_path: Path) -> None:
         base = load_config(project.base_config, project.soc.top)
         with pytest.raises(ProjectError, match="wir_reset = true"):
             build_soc(project, base, tmp_path / "out")
+
+
+def _wsp_part(site: str) -> str:
+    """What a block's WSP site belongs to: its WIR, WBY or WSO, or the decode (and the
+    serial paths link_wsp adds) that steers the boundary cells."""
+    cell = site.split("____wsp_", 1)[1]
+    for part in ("wir", "wby", "wso"):
+        if cell.startswith(part):
+            return part
+    return "decode"
+
+
+def test_the_tap_runs_the_blocks_1500_test_and_sees_the_decode(tap: Soc) -> None:
+    """The TAP's program also runs the blocks' IEEE 1500 integrity test through the TAP
+    (warptap.wsp_tap_integrity): every WIR code, the serial ones too, which puts each
+    block's boundary register on the path. It passed the golden gate on the chip, and it
+    sees the decode that steers the boundary cells, which the network's tests alone
+    can't."""
+    from faultflow.jtag.program import load_program
+
+    program = load_program(Path(tap.manifest["wrapper"]["access"]["program"]))
+    tests = [name for name, _, _ in program.tests]
+    for instance in ("u_a", "u_b"):
+        for code in ("000", "001", "100"):
+            assert f"wsp_faultflow_wsp_{instance}_code_{code}" in tests, tests
+    wsp = [
+        f
+        for f in tap.faults().values()
+        if "____wsp_" in f["site"] and f["exclusion"] == "jtag"
+    ]
+    split: dict[str, list[int]] = {}
+    for f in wsp:
+        counts = split.setdefault(_wsp_part(str(f["site"])), [0, 0])
+        counts[0] += bool(f["jtag"])
+        counts[1] += 1
+    # Measured 2026-12-21: WIR 72/72, WSO 8/8, WBY 9/16, decode 62/98 (0 without the
+    # 1500 test). What stays: a cell that holds where it should capture (its functional
+    # input unknown to the program) and WBY's hold, which every read's capture hides.
+    for part in ("wir", "wso"):
+        assert split[part][0] == split[part][1], (part, split[part])
+    assert split["wby"][0] >= 9, split["wby"]
+    assert split["decode"][0] >= 0.6 * split["decode"][1], split["decode"]
+
+
+def test_the_tap_program_replays_on_the_cells(tap: Soc) -> None:
+    """The TAP's program, the 1500 test included, replayed on the chip's sky130 cells
+    with iverilog (ff.py jtag --verify): every compared TDO bit as the program says."""
+    from faultflow.jtag.command import run_jtag
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(tap.root)
+        outcome = run_jtag(tap.cfg, verify=True, force=True)
+    assert outcome.verified

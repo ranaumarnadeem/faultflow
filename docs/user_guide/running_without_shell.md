@@ -286,10 +286,13 @@ instruction into every block's WIR through the TAP (PDL `iWrite u_a.WIR`), WRCK 
 and a scan test pulses TCK as the wrapper cells' clock with TMS held at 0, so the TAP
 stays in Run-Test/Idle. Build the blocks with `[wrap] wir_reset = true` (the TAP reads
 the WIR, which must start known); the TAP's program then tests the WIRs and WBYs at TDO
-and owns the WSPs' faults. Its program can't see the instruction decode, which only
-steers the boundary cells, so those faults count as the TAP's, undetected.
-WS_EXTEST, which puts the boundary register on WSO, and `ff.py wsp` (no WSP pins left)
-are refused.
+and owns the WSPs' faults. It also runs the blocks' own IEEE 1500 integrity test through
+the TAP (warptap's `wsp_<segment>_*` tests): every WIR code, a serial one with the block's
+boundary register on the scan path, so it sees the instruction decode and the serial
+paths too. What it can't see is a boundary cell that holds where it should capture (what
+it should capture comes from the SoC, unknown to the program), and WBY's hold, which every
+read's capture hides. WS_EXTEST as the SoC's EXTEST (the boundary register on WSO for the
+scan test) and `ff.py wsp` (no WSP pins left) are refused.
 
 Not yet with a TAP: a block's test-mode input behind the TAP.
 

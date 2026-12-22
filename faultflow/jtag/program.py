@@ -300,13 +300,17 @@ def program_from_warptap(
     ijtag_access_opcode: int | None = None,
     boundary: Any = None,
     reset_pins: dict[str, int] | None = None,
+    wsp_chains: Mapping[str, Any] | None = None,
 ) -> TckProgram:
     """warptap's integrity program for a network it describes (needs warptap
     importable, with ``warptap.tap_integrity``), reached through IJTAG_ACCESS at
     ``ijtag_access_opcode``, or EXTEST if None. ``boundary``: the two-state plan of a
     boundary register on the TAP (a version 2 program; without a network,
     ``ijtag_access_opcode`` None). ``reset_pins``: the register's pins that reset the
-    chip, each with the level that does."""
+    chip, each with the level that does. ``wsp_chains``: by the name of a segment of
+    IEEE 1500 wrappers behind the TAP (warptap.wsp_tap), its wrappers (warptap's
+    Wrapper1500, WSI side first, with their boundary cells), whose WIRs reset with
+    WRSTN: the program then also runs their 1500 integrity test through the TAP."""
     try:
         from warptap.tap_integrity import (  # type: ignore[import-not-found]
             TapConfig,
@@ -350,6 +354,14 @@ def program_from_warptap(
                 "update it, or pass a program file"
             )
         options["reset_pins"] = dict(reset_pins)
+    if wsp_chains:
+        if "wsp_chains" not in inspect.signature(build_integrity_program).parameters:
+            raise JtagProgramError(
+                "the installed warptap can't test IEEE 1500 wrappers behind the TAP "
+                "(0.0.12 or later); update it, or pass a program file"
+            )
+        options["wsp_chains"] = dict(wsp_chains)
+        options["wsp_wir_reset"] = True
     try:
         program = build_integrity_program(
             graph,

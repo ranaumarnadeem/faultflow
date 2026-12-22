@@ -92,6 +92,9 @@ def scan_holds(spec: AccessSpec, wsp: bool = False) -> tuple[tuple[str, int], ..
 
 # The WSP inputs a SoC's blocks share, by role (warptap's Wsp1500Link field names).
 _WSP_ROLES = ("wsi", "wrstn", "selectwir", "shiftwr", "capturewr", "updatewr")
+# The name of the blocks' WSP segment in the TAP's network (its linked ScanMux; the
+# SIB around it is "<name>_sib").
+WSP_SEGMENT = "faultflow_wsp"
 
 
 @dataclass(frozen=True)
@@ -153,7 +156,7 @@ class WspChain:
             inverted=frozenset(role for role, _, inverted in self.pins if inverted),
             **{role: port for role, port, _ in self.pins},
         )
-        return wsp_segment("faultflow_wsp", wrappers, link)
+        return wsp_segment(WSP_SEGMENT, wrappers, link)
 
 
 def check_soc(
@@ -424,6 +427,7 @@ def access_record(
     selects: Mapping[str, int],
     grading: JtagConfig,
     wsp: "WspChain | None" = None,
+    wsp_wrappers: tuple[Any, ...] = (),
 ) -> dict[str, Any]:
     """The SoC wrapper record's ``access``: each control's nets and per-mode values,
     the setup program that loads them in each mode, and the ICL and BSDL. With the
@@ -437,7 +441,9 @@ def access_record(
 
     With the blocks' WSP chain behind the TAP (`wsp`), each program also writes the
     mode's instruction into every block's WIR (``wsp``: the chain and the
-    instructions)."""
+    instructions), and the TAP's program also runs the blocks' IEEE 1500 integrity
+    test through it (`wsp_wrappers`: warptap's Wrapper1500 of each block, WSI side
+    first, with its boundary cells; warptap.wsp_tap_integrity)."""
 
     def program(mode: str, control: str = "", value: int = 0) -> list[dict[str, Any]]:
         steps = control_steps(
@@ -495,6 +501,7 @@ def access_record(
             margin=grading.margin,
             exhaustive_opcodes=grading.exhaustive_opcodes,
             ijtag_access_opcode=jtag.opcode,
+            wsp_chains={WSP_SEGMENT: wsp_wrappers} if wsp_wrappers else None,
         )
     except JtagProgramError as exc:
         raise ProjectError(f"soc.test_access: {exc}") from exc

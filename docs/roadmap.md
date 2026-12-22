@@ -50,7 +50,9 @@ Implemented today:
 - **Blocks' IEEE 1500 WSPs behind the SoC's TAP** (`soc.test_access`), the IEEE 1687
   way: their WSP chain is a segment of the IJTAG network behind a SIB, each mode's
   program writes every block's WIR through the TAP, and the TAP's program tests the
-  WIRs and WBYs at TDO. Parallel instructions only (WS_EXTEST stays on WSP pins).
+  WIRs and WBYs at TDO and runs the blocks' 1500 integrity test through the TAP, every
+  WIR code included, which sees the instruction decode. Scan tests use the parallel
+  instructions (WS_EXTEST as the EXTEST stays on WSP pins).
 - **Scan pattern export**: JSON (`sim --scan --export-patterns`) and STIL (IEEE 1450,
   `write-patterns`), with each load overlapping the previous unload by default. Every
   exported flow is replayed on the sky130 cell models in the test suite.

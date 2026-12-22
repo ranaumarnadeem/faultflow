@@ -814,6 +814,20 @@ def _add_test_access(
         selects,
         cfg.jtag,
         wsp,
+        _wsp_wrappers(wrapper) if wsp is not None else (),
+    )
+
+
+def _wsp_wrappers(wrapper: Mapping[str, Any]) -> tuple[Any, ...]:
+    """warptap's Wrapper1500 of each block on the SoC's WSP chain, WSI side first, named
+    by instance, with its boundary register in serial order (as ff.py wsp models it)."""
+    from faultflow.wrap.wsp_icl import soc_design
+    from faultflow.wrap.wsp_program import soc_blocks
+
+    design = soc_design(wrapper, top="soc")
+    return tuple(
+        dataclasses.replace(w, name=instance)
+        for w, (instance, _block, _chains) in zip(design.wrappers, soc_blocks(wrapper))
     )
 
 
