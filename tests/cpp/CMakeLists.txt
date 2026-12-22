@@ -22,6 +22,7 @@ add_executable(
   ir/test_parsed_graph.cpp
   ir/test_normalized_graph.cpp
   ir/test_compiled_graph.cpp
+  ir/test_graph_cache.cpp
   fault/test_enumerator.cpp
   fault/test_batch_manager.cpp
   fault/test_collapser.cpp

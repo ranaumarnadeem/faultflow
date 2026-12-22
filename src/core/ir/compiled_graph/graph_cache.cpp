@@ -14,6 +14,10 @@
 namespace faultflow {
 namespace {
 
+// Starts a file fingerprint in a key: no path, policy or instance name holds it, so
+// the part of a key before the first one names the file and settings alone.
+constexpr char kFingerprintSeparator = '\x01';
+
 std::mutex g_cache_mutex;
 std::map<std::string, CachedGraph> g_cache;
 GraphCacheStats g_stats;
@@ -29,16 +33,17 @@ void append_file_fingerprint(std::string& key, const std::string& path) {
   const std::int64_t mtime_ticks =
       time_ec ? std::int64_t{-1}
               : static_cast<std::int64_t>(mtime.time_since_epoch().count());
-  key += '\0';
+  key += kFingerprintSeparator;
   key += size_ec ? "?" : std::to_string(size);
   key += '\0';
   key += std::to_string(mtime_ticks);
 }
 
-std::string make_key(const std::string& json_path,
-                     const std::string& cell_map_path,
-                     const std::string& unsupported_policy,
-                     const std::vector<std::string>& blackbox_instances) {
+// The file and the settings a graph is built from, without the files' fingerprints.
+std::string make_prefix(const std::string& json_path,
+                        const std::string& cell_map_path,
+                        const std::string& unsupported_policy,
+                        const std::vector<std::string>& blackbox_instances) {
   std::string key = json_path;
   key += '\0';
   key += cell_map_path;
@@ -52,6 +57,12 @@ std::string make_key(const std::string& json_path,
     key += '\0';
     key += name;
   }
+  return key;
+}
+
+std::string make_key(const std::string& prefix, const std::string& json_path,
+                     const std::string& cell_map_path) {
+  std::string key = prefix;
   append_file_fingerprint(key, json_path);
   append_file_fingerprint(key, cell_map_path);
   return key;
@@ -85,14 +96,13 @@ const CachedGraph& load_cached_graph(
     const std::string& json_path, const std::string& cell_map_path,
     const std::string& unsupported_policy,
     const std::vector<std::string>& blackbox_instances) {
-  // One lock guards the whole find-or-build. The runtime is single-threaded
-  // today (the pybind layer never releases the GIL), so contention is nil; the
-  // lock is defensive. If any binding later releases the GIL, removing it would
-  // be a data race on g_cache. std::map node stability keeps the returned
+  // One lock guards the whole find-or-build: some bindings release the GIL, so two
+  // threads may get here at once. std::map node stability keeps the returned
   // reference valid after the lock is released and across later inserts.
   std::lock_guard<std::mutex> lock(g_cache_mutex);
-  const std::string key =
-      make_key(json_path, cell_map_path, unsupported_policy, blackbox_instances);
+  const std::string prefix =
+      make_prefix(json_path, cell_map_path, unsupported_policy, blackbox_instances);
+  const std::string key = make_key(prefix, json_path, cell_map_path);
   const auto it = g_cache.find(key);
   if (it != g_cache.end()) {
     ++g_stats.hits;
@@ -104,6 +114,19 @@ const CachedGraph& load_cached_graph(
   CachedGraph graph = build_graph(json_path, cell_map_path, unsupported_policy,
                                   blackbox_instances);
   ++g_stats.builds;
+  // A graph built from an earlier version of the same file with the same settings
+  // can't be asked for again: free it. A rewritten view or netlist used to add a
+  // whole graph that lived until the process ended. (A caller holds a returned
+  // reference for one binding call only, never across a rebuild of its file.)
+  const std::string stale = prefix + kFingerprintSeparator;
+  for (auto entry = g_cache.begin(); entry != g_cache.end();) {
+    if (entry->first.compare(0, stale.size(), stale) == 0) {
+      entry = g_cache.erase(entry);
+      ++g_stats.evictions;
+    } else {
+      ++entry;
+    }
+  }
   return g_cache.emplace(std::move(key), std::move(graph)).first->second;
 }
 

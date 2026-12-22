@@ -312,15 +312,18 @@ def _net_names_by_id(
 ) -> dict[int, str]:
     """Resolve Yosys net IDs to human-readable names via the faults table (a stem
     is a fault site, so its name is recorded there)."""
-    if not net_ids:
-        return {}
-    placeholders = ",".join("?" * len(net_ids))
-    rows = conn.execute(
-        "SELECT DISTINCT net_id, net_name FROM faults "
-        f"WHERE campaign_id = ? AND net_id IN ({placeholders})",
-        [campaign_id, *net_ids],
-    ).fetchall()
-    return {int(row["net_id"]): str(row["net_name"]) for row in rows}
+    names: dict[int, str] = {}
+    # In chunks: SQLite refuses more than 32766 variables a statement.
+    for start in range(0, len(net_ids), 900):
+        chunk = net_ids[start : start + 900]
+        placeholders = ",".join("?" * len(chunk))
+        for row in conn.execute(
+            "SELECT DISTINCT net_id, net_name FROM faults "
+            f"WHERE campaign_id = ? AND net_id IN ({placeholders})",
+            [campaign_id, *chunk],
+        ):
+            names[int(row["net_id"])] = str(row["net_name"])
+    return names
 
 
 def _annotate_structural_reasons(
@@ -352,13 +355,17 @@ def _annotate_structural_reasons(
         if core is None:
             return
         ids = [int(f["id"]) for f in candidates]
-        placeholders = ",".join("?" * len(ids))
-        rows = conn.execute(
-            "SELECT id, COALESCE(atpg_compiled_net_index, compiled_net_index) AS idx "
-            f"FROM faults WHERE id IN ({placeholders})",
-            ids,
-        ).fetchall()
-        net_by_id = {int(r["id"]): int(r["idx"]) for r in rows}
+        net_by_id: dict[int, int] = {}
+        # In chunks: SQLite refuses more than 32766 variables a statement.
+        for start in range(0, len(ids), 900):
+            chunk = ids[start : start + 900]
+            placeholders = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                "SELECT id, COALESCE(atpg_compiled_net_index, compiled_net_index) "
+                f"AS idx FROM faults WHERE id IN ({placeholders})",
+                chunk,
+            ):
+                net_by_id[int(r["id"])] = int(r["idx"])
         fault_ids = [fid for fid in ids if fid in net_by_id]
         if not fault_ids:
             return

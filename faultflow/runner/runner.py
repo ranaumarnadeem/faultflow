@@ -315,7 +315,7 @@ def _mark_bypass_patterns(path: Path) -> None:
     ports, the bypass pin at 1."""
     patterns = json.loads(path.read_text(encoding="utf-8"))
     marked = [{**pattern, "access": BYPASS} for pattern in patterns]
-    path.write_text(json.dumps(marked, indent=2) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(marked, separators=(",", ":")) + "\n", encoding="utf-8")
 
 
 def _keep_exported_patterns(path: Path, kept: Sequence[int], raw_count: int) -> None:
@@ -329,7 +329,85 @@ def _keep_exported_patterns(path: Path, kept: Sequence[int], raw_count: int) -> 
             f"{path} holds {count} scan patterns for {raw_count} vectors: can't tell "
             "which ones compaction kept"
         )
-    path.write_text(json.dumps([patterns[i] for i in kept], indent=2), encoding="utf-8")
+    # Compact: indented, a pattern's bits took a line each, about 12 bytes a bit.
+    path.write_text(
+        json.dumps([patterns[i] for i in kept], separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _pattern_runs(conn: sqlite3.Connection, campaign_id: int) -> set[int]:
+    """The campaign's ATPG runs that accepted patterns (a compaction's run, which
+    keeps some of another run's, is not one)."""
+    rows = conn.execute(
+        "SELECT DISTINCT v.run_id FROM vectors v JOIN runs r ON r.id = v.run_id "
+        "WHERE v.campaign_id = ? "
+        "AND COALESCE(r.vector_source, '') NOT LIKE 'compacted%'",
+        (campaign_id,),
+    ).fetchall()
+    return {int(row[0]) for row in rows}
+
+
+def _earlier_export(
+    conn: sqlite3.Connection, campaign_id: int, path: Path
+) -> tuple[list[Any], set[int]]:
+    """The patterns the campaign's earlier runs exported to ``path``, and those runs.
+
+    A resumed campaign's coverage counts every run's detections, so its export must
+    hold every run's patterns. They are carried over from an export of the
+    campaign's that holds them all and is unchanged since it was written: ``path``
+    itself first, else another file an earlier run exported to. With none, the run
+    is refused rather than export patterns that don't reproduce the coverage (or
+    leave a stale file)."""
+    earlier = _pattern_runs(conn, campaign_id)
+    if not earlier:
+        return [], set()
+    target = str(path.resolve())
+    rows = conn.execute(
+        "SELECT path, digest, runs FROM scan_exports WHERE campaign_id = ?",
+        (campaign_id,),
+    ).fetchall()
+    for row in sorted(rows, key=lambda r: str(r[0]) != target):
+        source = Path(str(row[0]))
+        held = {int(run) for run in json.loads(str(row[2]))}
+        if earlier <= held and source.exists() and _hash_file(source) == str(row[1]):
+            patterns = json.loads(source.read_text(encoding="utf-8"))
+            if isinstance(patterns, list):
+                return patterns, held
+    raise RunnerError(
+        f"{path}: this scan campaign has patterns from earlier runs that no export "
+        "of it holds (never exported, or the file changed since), so this run's "
+        "export wouldn't reproduce the campaign's coverage; re-run with --clean"
+    )
+
+
+def _finish_export(
+    conn: sqlite3.Connection,
+    campaign_id: int,
+    path: Path,
+    earlier: list[Any],
+    held: set[int],
+    run_id: int,
+) -> None:
+    """Write ``path`` as the earlier runs' patterns then this run's (what this run
+    exported there, already cut to what compaction kept), and record what it holds."""
+    new = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps([*earlier, *new], separators=(",", ":")) + "\n", encoding="utf-8"
+    )
+    conn.execute(
+        "INSERT INTO scan_exports (campaign_id, path, digest, runs) "
+        "VALUES (?, ?, ?, ?) ON CONFLICT(campaign_id, path) DO UPDATE SET "
+        "digest = excluded.digest, runs = excluded.runs",
+        (
+            campaign_id,
+            str(path.resolve()),
+            _hash_file(path),
+            json.dumps(sorted(held | {run_id})),
+        ),
+    )
+    conn.commit()
 
 
 def _load_json_object(path: Path) -> dict[str, Any]:
@@ -3977,15 +4055,24 @@ class Runner:
             if scope == "extest" and not self.cfg.scan_bypass
             else None
         )
+        earlier_patterns: list[Any] = []
+        earlier_runs: set[int] = set()
         with self._db(scan=True) as conn:
             campaign_id = self._check_fingerprint(
                 conn, fp, scan=True, campaign_type=campaign_type
             )
             abort_pending_candidates(conn, campaign_id)
+            if export_patterns is not None:
+                # A resumed campaign's earlier runs' patterns (refused if the file
+                # doesn't hold them all), written back with this run's below.
+                earlier_patterns, earlier_runs = _earlier_export(
+                    conn, campaign_id, export_patterns
+                )
 
         model_id = redundancy_model_id(fp)
-        if export_patterns is not None and (scope == "extest" or self.cfg.scan_bypass):
-            # Only this run's patterns are rewritten for the chip below.
+        if export_patterns is not None:
+            # Only this run's patterns are written (and rewritten for the chip, and
+            # cut by compaction) below: never a file an earlier run left.
             export_patterns.unlink(missing_ok=True)
         vectors, atpg_stats, run_id, atpg_seconds, fault_sim_seconds = (
             run_progressive_native_atpg(
@@ -4001,6 +4088,7 @@ class Runner:
                 scan_pattern_out=export_patterns,
             )
         )
+        atpg_run_id = run_id  # compaction's run below keeps some of this one's
         if (
             scope == "extest"
             and export_patterns is not None
@@ -4022,7 +4110,7 @@ class Runner:
                         int(run_manifest["max_chain_length"]),
                         PLAIN if _is_composed(manifest) else "",
                     ),
-                    indent=2,
+                    separators=(",", ":"),
                 )
                 + "\n",
                 encoding="utf-8",
@@ -4128,6 +4216,16 @@ class Runner:
                 _keep_exported_patterns(export_patterns, kept, raw_vectors_scan)
         else:
             raw_vectors_scan = vectors.count
+        if export_patterns is not None:
+            with self._db(scan=True) as conn:
+                _finish_export(
+                    conn,
+                    campaign_id,
+                    export_patterns,
+                    earlier_patterns,
+                    earlier_runs,
+                    atpg_run_id,
+                )
         total_seconds = time.perf_counter() - total_start
         self._write_run_timings(run_id, atpg_seconds, fault_sim_seconds, total_seconds)
 

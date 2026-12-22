@@ -1069,6 +1069,18 @@ def _stage_block(cfg: FaultflowConfig, generic_json: Path, manifest_path: Path) 
     check = manifest.get("latest_check")
     if not isinstance(check, dict) or check.get("status") != "PASS":
         raise ProjectError(f"{manifest_path}: run scan-check on the block first")
+    # The check passed on the netlist it hashed: a netlist changed since (re-scanned,
+    # edited, or another file named) is one scan-check never saw.
+    source_digest = hash_file(generic_json)
+    for field, recorded in (
+        ("generic_json_hash", manifest.get("generic_json_hash")),
+        ("latest_check.generic_json_hash", check.get("generic_json_hash")),
+    ):
+        if recorded and recorded != source_digest:
+            raise ProjectError(
+                f"{manifest_path}: {generic_json} isn't the netlist scan-check passed "
+                f"({field} differs); run scan-check on the block again"
+            )
     staged = cfg.scan_json_path
     staged.write_bytes(generic_json.read_bytes())
     digest = hash_file(staged)
@@ -1118,6 +1130,14 @@ def run_soc_project(
                 f"{key} applies to one chip's scan test; a project's blocks and SoC "
                 "each take their own, which a project doesn't set up yet"
             )
+    if base.simulation.engine == "x":
+        # The chip number credits detected faults only, and the SoC's fault sites
+        # are read on the two-valued graph: an X-engine project would undercount
+        # its possible detections, or fail on a latch after every campaign ran.
+        raise ProjectError(
+            "[simulation] engine = x isn't supported for a project yet; "
+            "run each block on the X engine on its own"
+        )
     build = build_soc(project, base, out)
     check_scan(build.cfg)
     own = _own_network(project, build.cfg)
@@ -1414,7 +1434,7 @@ def soc_chip_coverage(project: SocProject, scopes: SocScopes) -> Any:
             "soc",
             soc.db_path,
             campaign_type_of(True, "extest", soc.scan_bypass),
-            lambda key: identities.get(key, [("soc", key)]),
+            lambda key: _soc_identity(identities, key),
         )
     )
     # A block input port's stem the SoC splits into branches, and a block bit the
@@ -1423,6 +1443,22 @@ def soc_chip_coverage(project: SocProject, scopes: SocScopes) -> Any:
     chip = aggregate_soc(project.name, scope_list, tied=accounted)
     chip.broadcast = list(scopes.broadcast)
     return chip
+
+
+def _soc_identity(
+    identities: dict[str, list[tuple[str, str]]], key: str
+) -> list[tuple[str, str]]:
+    """A SoC campaign fault's identities. One the graybox's sites don't name would be
+    counted as the SoC's glue, and if it is a block's site, twice: refuse it."""
+    from faultflow.project.identity import IdentityError
+
+    found = identities.get(key)
+    if found is None:
+        raise IdentityError(
+            f"SoC fault site {key} isn't a site of the graded netlist; the SoC "
+            "campaign and the graybox disagree (re-run the project with --clean)"
+        )
+    return found
 
 
 def retarget_block(

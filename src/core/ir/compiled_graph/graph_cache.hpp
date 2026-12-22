@@ -22,17 +22,19 @@ struct CachedGraph {
 struct GraphCacheStats {
   int64_t builds = 0;  // actual parse->normalize->compile runs (cache misses)
   int64_t hits = 0;    // reuses of an already-built graph
+  int64_t evictions = 0;  // graphs of an earlier version of a file, freed
 };
 
 // Returns a reference to a process-global cached graph for the given inputs,
 // building (parse -> normalize -> compile) once per distinct input and reusing
-// it thereafter. The returned reference stays valid for the process lifetime
-// (or until clear_graph_cache()) because the backing std::map keeps node
-// addresses stable across inserts.
+// it thereafter. The returned reference stays valid until the same file is built
+// again from a newer version (or clear_graph_cache()): the backing std::map keeps
+// node addresses stable across inserts. Hold it for one call, not across calls.
 //
 // The cache key includes the size and mtime of both the netlist JSON and the
 // cell-map file, so an edit to either input within a single process forces a
-// rebuild; no external invalidation hook is required.
+// rebuild; no external invalidation hook is required. That rebuild frees the
+// graph of the earlier version (same paths, policy and blackbox instances).
 const CachedGraph& load_cached_graph(
     const std::string& json_path, const std::string& cell_map_path,
     const std::string& unsupported_policy,

@@ -32,6 +32,7 @@ from faultflow.db import (
     summary,
 )
 from faultflow.runner.parallel_solve import solve_fault_worker
+from faultflow.runner.pools import shuts_down_pools, tracked
 from faultflow.runner.runner import RunnerError
 from faultflow.testpoint.preflight import PreflightData, run_preflight
 
@@ -696,6 +697,7 @@ class CeilingWatch:
             )
 
 
+@shuts_down_pools
 def run_progressive_native_atpg(
     cfg: FaultflowConfig,
     netlist: Path,
@@ -865,9 +867,11 @@ def run_progressive_native_atpg(
             json_path, effective_cell_map, [], [], unsupported
         )
         try:
-            _executor = ProcessPoolExecutor(
-                max_workers=cfg.atpg.workers,
-                mp_context=get_context("fork"),
+            _executor = tracked(
+                ProcessPoolExecutor(
+                    max_workers=cfg.atpg.workers,
+                    mp_context=get_context("fork"),
+                )
             )
         except Exception as _fork_exc:
             log.warning(
@@ -1366,23 +1370,24 @@ def run_progressive_native_atpg(
                 remaining.discard(fault_id)
             elif result == "UNSAT":
                 stats.unsat += 1
-                # UNSAT with patterns blocked isn't a proof to classify.
-                if (
-                    unknown_twin
-                    and not blocked
-                    and unknown_twin.testable(
-                        core,
-                        json_path=json_path,
-                        cell_map=effective_cell_map,
-                        db_path=effective_db_path,
-                        fault_id=fault_id,
-                        net_index=int(row_by_id[fault_id]["net_index"]),
-                        conflict_limit=tier.conflicts,
-                        timeout=tier.seconds,
-                        unsupported=unsupported,
-                        cone_restrict=cfg.atpg.cone_restrict,
-                        transition=False,
-                    )
+                if blocked:
+                    # UNSAT with this fault's own earlier tests blocked proves only
+                    # that no other pattern tests it, not that it is redundant: one
+                    # of the blocked ones may (a duplicate never graded against it).
+                    _sat_outcomes[fault_id] = "unknown"
+                    round_tracker.sat_outcomes.append("UNKNOWN")
+                elif unknown_twin and unknown_twin.testable(
+                    core,
+                    json_path=json_path,
+                    cell_map=effective_cell_map,
+                    db_path=effective_db_path,
+                    fault_id=fault_id,
+                    net_index=int(row_by_id[fault_id]["net_index"]),
+                    conflict_limit=tier.conflicts,
+                    timeout=tier.seconds,
+                    unsupported=unsupported,
+                    cone_restrict=cfg.atpg.cone_restrict,
+                    transition=False,
                 ):
                     core.mark_fault_blackbox_unresolved(effective_db_path, fault_id)
                 else:
@@ -1483,6 +1488,7 @@ def run_progressive_native_atpg(
     )
 
 
+@shuts_down_pools
 def run_progressive_transition_atpg(
     cfg: FaultflowConfig,
     netlist: Path,
@@ -1635,9 +1641,11 @@ def run_progressive_transition_atpg(
             json_path, effective_cell_map, [], [], unsupported
         )
         try:
-            _executor = ProcessPoolExecutor(
-                max_workers=cfg.atpg.workers,
-                mp_context=get_context("fork"),
+            _executor = tracked(
+                ProcessPoolExecutor(
+                    max_workers=cfg.atpg.workers,
+                    mp_context=get_context("fork"),
+                )
             )
         except Exception as _fork_exc:
             log.warning(
@@ -1997,23 +2005,23 @@ def run_progressive_transition_atpg(
                 remaining.discard(fault_id)
             elif result == "UNSAT":
                 stats.unsat += 1
-                # UNSAT with patterns blocked isn't a proof to classify.
-                if (
-                    unknown_twin
-                    and not blocked
-                    and unknown_twin.testable(
-                        core,
-                        json_path=json_path,
-                        cell_map=effective_cell_map,
-                        db_path=effective_db_path,
-                        fault_id=fault_id,
-                        net_index=int(row_by_id[fault_id]["net_index"]),
-                        conflict_limit=tier.conflicts,
-                        timeout=tier.seconds,
-                        unsupported=unsupported,
-                        cone_restrict=cfg.atpg.cone_restrict,
-                        transition=True,
-                    )
+                if blocked:
+                    # UNSAT with this fault's own earlier tests blocked proves only
+                    # that no other pattern pair tests it, not that it is redundant.
+                    _sat_outcomes[fault_id] = "unknown"
+                    round_tracker.sat_outcomes.append("UNKNOWN")
+                elif unknown_twin and unknown_twin.testable(
+                    core,
+                    json_path=json_path,
+                    cell_map=effective_cell_map,
+                    db_path=effective_db_path,
+                    fault_id=fault_id,
+                    net_index=int(row_by_id[fault_id]["net_index"]),
+                    conflict_limit=tier.conflicts,
+                    timeout=tier.seconds,
+                    unsupported=unsupported,
+                    cone_restrict=cfg.atpg.cone_restrict,
+                    transition=True,
                 ):
                     core.mark_fault_blackbox_unresolved(effective_db_path, fault_id)
                 else:

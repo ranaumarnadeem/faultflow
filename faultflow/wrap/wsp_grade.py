@@ -683,7 +683,10 @@ def run_wsp(
             sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()
-    campaign_type = "scan_extest" if cfg.test_mode == "extest" else "scan"
+    from faultflow.db.campaign import campaign_type_of
+
+    # The campaign the scan run wrote, the bypass one included.
+    campaign_type = campaign_type_of(True, cfg.test_mode, cfg.scan_bypass)
     credit = cfg.fault_model.possible_credit
     with connect(cfg.db_path) as conn:
         conn.row_factory = sqlite3.Row

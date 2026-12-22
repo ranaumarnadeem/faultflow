@@ -653,6 +653,79 @@ fault_drop_sat = {"true" if drop else "false"}
 
 
 @pytest.mark.integration
+def test_unsat_with_blocked_patterns_is_not_redundant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """UNSAT with a fault's own earlier tests blocked proves only that no other
+    pattern tests it, not that the fault is redundant (one of the blocked ones may
+    test it: with fault_drop_sat off, a duplicate pattern is never graded against
+    it). Such a fault is left unresolved. The spy answers UNSAT to every solve that
+    has blocked patterns, so any redundant fault beyond the normal run's is one."""
+    import dataclasses
+
+    from faultflow.config import load_config
+    from faultflow.runner import runner as runner_mod
+
+    root = Path(__file__).resolve().parents[3]
+    netlist = root / "tests/benchmarks/iscas85/synth_sky130/c432.json"
+    if not netlist.exists():
+        pytest.skip("c432 netlist missing")
+    real_core = runner_mod._load_core()
+    if real_core is None:
+        pytest.skip("C++ extension _faultflow_core is required")
+    monkeypatch.chdir(tmp_path)
+    blocked_solves: list[int] = []
+    real_solve = real_core.solve_fault_atpg
+
+    class _SpyCore:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_core, name)
+
+        def solve_fault_atpg(self, *args: Any, **kwargs: Any) -> Any:
+            if args[4]:  # the fault's blocked patterns
+                blocked_solves.append(int(args[3]))
+                return {"result": "UNSAT"}
+            return real_solve(*args, **kwargs)
+
+    def _run(name: str) -> dict[str, Any]:
+        cfg_path = tmp_path / f"{name}.ofs"
+        cfg_path.write_text(
+            f"""
+[design]
+netlist = {netlist}
+cell_lib = {root / "cells/sky130/sky130_fd_sc_hd.json"}
+
+[fault_model]
+collapsing = false
+
+[simulation]
+unsupported_cells = fail
+
+[atpg]
+random_vectors = 64
+max_rounds = 20
+sat_timeout_seconds = 10
+fault_drop_sat = false
+""".strip() + "\n",
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_path, top="c432")
+        cfg = dataclasses.replace(cfg, output_root=tmp_path / f"out_{name}")
+        cfg.output_dir.mkdir(parents=True, exist_ok=True)
+        _run_atpg(cfg, netlist, _model_id(), target_coverage=100.0)
+        with connect(cfg.db_path) as conn:
+            init_schema(conn)
+            return dict(summary(conn))
+
+    normal = _run("normal")
+    monkeypatch.setattr(runner_mod, "_load_core", lambda: _SpyCore())
+    spied = _run("spied")
+    assert blocked_solves, "no solve had a blocked pattern: the test proves nothing"
+    assert spied["redundant"] == normal["redundant"]
+    assert spied["denominator"] >= normal["denominator"]
+
+
+@pytest.mark.integration
 def test_cone_ordering_preserves_coverage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

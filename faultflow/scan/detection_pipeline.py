@@ -31,6 +31,7 @@ from faultflow.db.candidates import (
     load_rejection_reasons,
 )
 from faultflow.runner.parallel_solve import install_seed, solve_fault_worker
+from faultflow.runner.pools import shuts_down_pools, tracked
 from faultflow.runner.progressive_atpg import (
     ATPGRANDOM_SEED,
     AtpgStats,
@@ -529,6 +530,10 @@ def _active_q_stem_fault_ids(
     return [row.fault_id for row in rows if row.fault_site_key in q_stem_site_keys]
 
 
+# Values per SQL statement, well under SQLite's variable limit (32766).
+_SQL_CHUNK = 900
+
+
 def _termination_sweep_q_stems(
     conn: sqlite3.Connection,
     campaign_id: int,
@@ -536,21 +541,28 @@ def _termination_sweep_q_stems(
 ) -> int:
     if not q_stem_site_keys:
         return 0
-    placeholders = ",".join("?" for _ in q_stem_site_keys)
-    cur = conn.execute(
-        f"""
-        UPDATE faults
-        SET protocol_unresolved = 1
-        WHERE campaign_id = ?
-          AND status = 'undetected'
-          AND exclusion = 'none'
-          AND collapsed_into IS NULL
-          AND fault_site_key IN ({placeholders})
-        """,
-        (campaign_id, *sorted(q_stem_site_keys)),
-    )
+    keys = sorted(q_stem_site_keys)
+    marked = 0
+    # In chunks: SQLite refuses more than 32766 variables a statement, and a large
+    # core has more scan flops than that.
+    for start in range(0, len(keys), _SQL_CHUNK):
+        chunk = keys[start : start + _SQL_CHUNK]
+        placeholders = ",".join("?" for _ in chunk)
+        cur = conn.execute(
+            f"""
+            UPDATE faults
+            SET protocol_unresolved = 1
+            WHERE campaign_id = ?
+              AND status = 'undetected'
+              AND exclusion = 'none'
+              AND collapsed_into IS NULL
+              AND fault_site_key IN ({placeholders})
+            """,
+            (campaign_id, *chunk),
+        )
+        marked += int(cur.rowcount)
     conn.commit()
-    return int(cur.rowcount)
+    return marked
 
 
 def _protocol_fault_sim_kwargs(
@@ -3010,6 +3022,7 @@ def _process_scan_candidate(
     return True, False, scan_pattern
 
 
+@shuts_down_pools
 def run_progressive_scan_atpg(
     cfg: FaultflowConfig,
     netlist: Path,
@@ -3406,11 +3419,13 @@ def run_progressive_scan_atpg(
         try:
             # Each worker gets the decompressor's seed rows once, inherited
             # through the fork, not pickled into every task.
-            _executor = ProcessPoolExecutor(
-                max_workers=cfg.atpg.workers,
-                mp_context=get_context("fork"),
-                initializer=install_seed,
-                initargs=(_seed_kwargs(scan_ctx, los=los),),
+            _executor = tracked(
+                ProcessPoolExecutor(
+                    max_workers=cfg.atpg.workers,
+                    mp_context=get_context("fork"),
+                    initializer=install_seed,
+                    initargs=(_seed_kwargs(scan_ctx, los=los),),
+                )
             )
         except Exception as _fork_exc:
             log.warning(
@@ -4199,8 +4214,13 @@ def run_progressive_scan_atpg(
         from faultflow.scan.pattern_export import scan_pattern_to_dict
 
         scan_pattern_out.parent.mkdir(parents=True, exist_ok=True)
+        # Compact: indented, a pattern's bits took a line each, about 12 bytes a bit.
         scan_pattern_out.write_text(
-            json.dumps([scan_pattern_to_dict(p) for p in accepted_patterns], indent=2),
+            json.dumps(
+                [scan_pattern_to_dict(p) for p in accepted_patterns],
+                separators=(",", ":"),
+            )
+            + "\n",
             encoding="utf-8",
         )
     return (

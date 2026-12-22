@@ -192,6 +192,19 @@ CREATE TABLE IF NOT EXISTS reconvergent_stems (
     PRIMARY KEY (campaign_id, yosys_net_id),
     FOREIGN KEY (campaign_id) REFERENCES campaigns(id)
 );
+
+-- The scan pattern files a campaign's runs exported (--export-patterns): the ATPG
+-- runs whose patterns each holds (a JSON list of run ids) and the file's digest. A
+-- resumed run extends a file holding every earlier run's patterns, and refuses one
+-- that doesn't. Python-managed side table; idempotent CREATE.
+CREATE TABLE IF NOT EXISTS scan_exports (
+    campaign_id INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    runs TEXT NOT NULL,
+    PRIMARY KEY (campaign_id, path),
+    FOREIGN KEY (campaign_id) REFERENCES campaigns(id)
+);
 """
 
 
@@ -294,11 +307,34 @@ def init_schema(conn: sqlite3.Connection) -> None:
             "Legacy database schema detected. Re-run with --clean to recreate "
             "faultflow.sqlite."
         )
+    if _schema_is_current(conn) and _indices_exist(conn):
+        # Already in place: the script and the PRAGMA below are writes, a journal
+        # file on every call, and this is called per random vector and heartbeat.
+        conn.commit()
+        return
     conn.executescript(SCHEMA_V3)
     conn.executescript(SCHEMA_INDICES)
     _migrate_campaigns_constraint(conn)
     conn.execute(f"PRAGMA user_version = {EXPECTED_USER_VERSION}")
     conn.commit()
+
+
+_SCHEMA_INDEX_NAMES = (
+    "idx_faults_campaign_status",
+    "idx_faults_campaign_site",
+    "idx_fault_detections_fault",
+)
+
+
+def _indices_exist(conn: sqlite3.Connection) -> bool:
+    """True when every SCHEMA_INDICES index exists. Keep in sync with it."""
+    placeholders = ",".join("?" * len(_SCHEMA_INDEX_NAMES))
+    count = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+        f"AND name IN ({placeholders})",
+        _SCHEMA_INDEX_NAMES,
+    ).fetchone()[0]
+    return bool(count == len(_SCHEMA_INDEX_NAMES))
 
 
 # Every table SCHEMA_V3 creates, used by _schema_is_current to decide whether a
@@ -315,6 +351,7 @@ _SCHEMA_TABLE_NAMES = (
     "blocked_patterns",
     "fault_sat_outcome",
     "reconvergent_stems",
+    "scan_exports",
 )
 
 
