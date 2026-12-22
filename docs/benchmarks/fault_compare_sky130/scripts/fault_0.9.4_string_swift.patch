@@ -1,0 +1,20 @@
+diff --git a/Sources/Fault/String.swift b/Sources/Fault/String.swift
+index 2ffea4e..abec53b 100644
+--- a/Sources/Fault/String.swift
++++ b/Sources/Fault/String.swift
+@@ -34,6 +34,7 @@ extension String {
+         let data = pipe.fileHandleForReading.readDataToEndOfFile()
+ 
+         task.waitUntilExit()
++        while task.isRunning { usleep(1000) }
+ 
+         let output = String(data: data, encoding: .utf8)
+ 
+@@ -58,6 +59,7 @@ extension String {
+         }
+ 
+         task.waitUntilExit()
++        while task.isRunning { usleep(1000) }
+ 
+         return task.terminationStatus
+     }

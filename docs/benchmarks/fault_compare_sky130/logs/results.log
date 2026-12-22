@@ -1,0 +1,73 @@
+RESULT faultflow 1 s27 rc=0 netlist_sha=877edaebcfcd same_as_fault_input=yes vectors=8 coverage=100.000% detected=60 denominator=60 detected=0 redundant=0 atpg_seconds=0.005 fault_sim_seconds=0.291 atpg_terminal=COMPLETE  wall=5.28 user=1.51 sys=0.45 load0=0.00 load1=0.16 end=1797281507
+RESULT prng 1 s27 rc=0 tries=1 faults=88 coverage=86.36364 vectors=5 wall=6.66 user=49.98 sys=7.19 load0=0.16 load1=1.35 end=1797281513
+RESULT quaigh 1 s27 rc=0 tries=1 faults=88 coverage=86.36364 vectors=6 wall=1.02 user=3.15 sys=0.41 load0=1.35 load1=1.35 end=1797281514
+RESULT faultflow 1 s298 rc=0 netlist_sha=aefb8c5c8f6a same_as_fault_input=yes vectors=31 coverage=100.000% detected=338 denominator=338 detected=0 redundant=0 atpg_seconds=0.029 fault_sim_seconds=1.010 atpg_terminal=COMPLETE  wall=5.48 user=1.89 sys=0.55 load0=1.35 load1=1.29 end=1797281520
+RESULT prng 1 s298 rc=0 tries=1 faults=476 coverage=88.2353 vectors=8 wall=357.14 user=3080.65 sys=415.30 load0=1.29 load1=13.19 end=1797281878
+RESULT quaigh 1 s298 rc=0 tries=1 faults=476 coverage=88.2353 vectors=8 wall=2.03 user=10.96 sys=1.57 load0=1.27 load1=2.05 end=1797282033
+RESULT faultflow 1 s344 rc=0 netlist_sha=a5a0b44b17bd same_as_fault_input=yes vectors=33 coverage=100.000% detected=417 denominator=417 detected=0 redundant=1 atpg_seconds=0.038 fault_sim_seconds=1.680 atpg_terminal=COMPLETE  wall=9.09 user=2.05 sys=0.72 load0=1.47 load1=1.51 end=1797282063
+RESULT prng 1 s344 rc=0 tries=1 faults=604 coverage=90.06622 vectors=7 wall=377.83 user=3240.05 sys=442.72 load0=1.28 load1=12.63 end=1797282451
+RESULT quaigh 1 s344 rc=0 tries=1 faults=604 coverage=90.06622 vectors=9 wall=1.97 user=10.95 sys=1.48 load0=1.44 load1=2.45 end=1797282595
+RESULT faultflow 1 s382 rc=0 netlist_sha=6c274a8cb16c same_as_fault_input=yes vectors=43 coverage=100.000% detected=482 denominator=482 detected=0 redundant=0 atpg_seconds=0.053 fault_sim_seconds=1.733 atpg_terminal=COMPLETE  wall=6.58 user=2.25 sys=0.61 load0=1.48 load1=1.52 end=1797282635
+RESULT prng 1 s382 rc=0 tries=1 faults=666 coverage=87.38739 vectors=10 wall=382.91 user=3275.35 sys=442.02 load0=1.29 load1=11.65 end=1797283028
+RESULT quaigh 1 s382 rc=0 tries=1 faults=666 coverage=87.38739 vectors=10 wall=2.12 user=13.28 sys=1.99 load0=1.33 load1=1.33 end=1797283174
+RESULT faultflow 1 s526 rc=0 netlist_sha=1cec379cb702 same_as_fault_input=yes vectors=50 coverage=100.000% detected=518 denominator=518 detected=0 redundant=0 atpg_seconds=0.073 fault_sim_seconds=1.878 atpg_terminal=COMPLETE  wall=6.68 user=2.44 sys=0.59 load0=1.33 load1=1.36 end=1797283181
+RESULT prng 1 s526 rc=0 tries=1 faults=726 coverage=88.429756 vectors=11 wall=389.73 user=3344.13 sys=453.82 load0=1.36 load1=12.92 end=1797283571
+RESULT quaigh 1 s526 rc=0 tries=1 faults=726 coverage=88.429756 vectors=14 wall=2.93 user=20.11 sys=2.81 load0=1.47 load1=2.15 end=1797283719
+RESULT faultflow 1 s820 rc=0 netlist_sha=58d8dc611075 same_as_fault_input=yes vectors=90 coverage=100.000% detected=990 denominator=990 detected=0 redundant=0 atpg_seconds=0.177 fault_sim_seconds=3.038 atpg_terminal=COMPLETE  wall=8.62 user=3.10 sys=0.88 load0=1.31 load1=1.26 end=1797283762
+RESULT prng 1 s820 rc=0 tries=1 faults=1214 coverage=98.18781 vectors=39 wall=442.10 user=3758.80 sys=511.12 load0=1.26 load1=12.38 end=1797284204
+RESULT quaigh 1 s820 rc=0 tries=1 faults=1214 coverage=98.352554 vectors=42 wall=8.97 user=53.05 sys=7.82 load0=1.41 load1=2.87 end=1797284355
+RESULT faultflow 1 s1238 rc=0 netlist_sha=f4e8a5ce3e7f same_as_fault_input=yes vectors=188 coverage=100.000% detected=2014 denominator=2014 detected=0 redundant=42 atpg_seconds=1.101 fault_sim_seconds=5.821 atpg_terminal=COMPLETE  wall=16.02 user=6.48 sys=1.15 load0=1.47 load1=1.37 end=1797284415
+RESULT prng 1 s1238 rc=0 tries=1 faults=2488 coverage=94.372986 vectors=50 wall=592.11 user=5055.90 sys=670.59 load0=1.37 load1=10.12 end=1797285007
+RESULT quaigh 1 s1238 rc=0 tries=1 faults=2488 coverage=95.53859 vectors=58 wall=8.85 user=73.20 sys=9.90 load0=1.43 load1=2.82 end=1797285149
+RESULT faultflow 1 s1423 rc=0 netlist_sha=41522e7dd9b5 same_as_fault_input=yes vectors=102 coverage=100.000% detected=2058 denominator=2058 detected=0 redundant=2 atpg_seconds=0.507 fault_sim_seconds=4.791 atpg_terminal=COMPLETE  wall=17.19 user=5.22 sys=0.95 load0=1.45 load1=1.35 end=1797285210
+RESULT prng 1 s1423 rc=0 tries=1 faults=2762 coverage=89.102104 vectors=24 wall=651.53 user=5640.74 sys=730.12 load0=1.35 load1=11.29 end=1797285862
+RESULT quaigh 1 s1423 rc=0 tries=1 faults=2762 coverage=89.28313 vectors=29 wall=12.67 user=80.99 sys=10.78 load0=1.29 load1=2.27 end=1797286017
+RESULT faultflow 2 s27 rc=0 netlist_sha=a11140026668 same_as_fault_input=yes vectors=8 coverage=100.000% detected=60 denominator=60 detected=0 redundant=0 atpg_seconds=0.003 fault_sim_seconds=0.263 atpg_terminal=COMPLETE  wall=4.34 user=1.50 sys=0.45 load0=0.00 load1=0.08 end=1797286419
+RESULT prng 2 s27 rc=0 tries=1 faults=88 coverage=86.36364 vectors=6 wall=6.01 user=49.66 sys=7.17 load0=0.08 load1=1.20 end=1797286425
+RESULT quaigh 2 s27 rc=0 tries=1 faults=88 coverage=86.36364 vectors=7 wall=1.02 user=3.20 sys=0.45 load0=1.20 load1=1.20 end=1797286426
+RESULT faultflow 2 s298 rc=0 netlist_sha=2c1872f0f2fb same_as_fault_input=yes vectors=31 coverage=100.000% detected=338 denominator=338 detected=0 redundant=0 atpg_seconds=0.030 fault_sim_seconds=0.989 atpg_terminal=COMPLETE  wall=5.48 user=1.88 sys=0.54 load0=1.20 load1=1.18 end=1797286432
+RESULT prng 2 s298 rc=0 tries=1 faults=476 coverage=88.2353 vectors=8 wall=358.10 user=3075.70 sys=418.48 load0=1.18 load1=13.23 end=1797286790
+RESULT quaigh 2 s298 rc=0 tries=1 faults=476 coverage=88.2353 vectors=7 wall=2.01 user=10.75 sys=1.55 load0=1.32 load1=1.32 end=1797286949
+RESULT faultflow 2 s344 rc=0 netlist_sha=06cecea7724f same_as_fault_input=yes vectors=33 coverage=100.000% detected=417 denominator=417 detected=0 redundant=1 atpg_seconds=0.039 fault_sim_seconds=1.739 atpg_terminal=COMPLETE  wall=6.70 user=2.34 sys=0.59 load0=1.32 load1=1.27 end=1797286956
+RESULT prng 2 s344 rc=0 tries=1 faults=604 coverage=90.06622 vectors=7 wall=378.79 user=3227.43 sys=438.86 load0=1.27 load1=11.70 end=1797287335
+RESULT quaigh 2 s344 rc=0 tries=1 faults=604 coverage=90.06622 vectors=9 wall=2.05 user=11.01 sys=1.49 load0=1.39 load1=1.39 end=1797287480
+RESULT faultflow 2 s382 rc=0 netlist_sha=d63328258485 same_as_fault_input=yes vectors=43 coverage=100.000% detected=482 denominator=482 detected=0 redundant=0 atpg_seconds=0.057 fault_sim_seconds=1.720 atpg_terminal=COMPLETE  wall=6.50 user=2.38 sys=0.56 load0=1.39 load1=1.33 end=1797287488
+RESULT prng 2 s382 rc=0 tries=1 faults=666 coverage=87.38739 vectors=10 wall=383.05 user=3275.76 sys=448.17 load0=1.33 load1=11.84 end=1797287871
+RESULT quaigh 2 s382 rc=0 tries=1 faults=666 coverage=87.38739 vectors=10 wall=2.17 user=13.33 sys=2.16 load0=1.35 load1=2.12 end=1797288016
+RESULT faultflow 2 s526 rc=0 netlist_sha=9309bea0893d same_as_fault_input=yes vectors=50 coverage=100.000% detected=518 denominator=518 detected=0 redundant=0 atpg_seconds=0.070 fault_sim_seconds=1.824 atpg_terminal=COMPLETE  wall=7.35 user=2.42 sys=0.66 load0=1.34 load1=1.31 end=1797288058
+RESULT prng 2 s526 rc=0 tries=1 faults=726 coverage=88.429756 vectors=11 wall=388.84 user=3340.98 sys=448.54 load0=1.31 load1=12.73 end=1797288447
+RESULT quaigh 2 s526 rc=0 tries=1 faults=726 coverage=88.429756 vectors=12 wall=2.92 user=20.21 sys=2.81 load0=1.45 load1=1.45 end=1797288593
+RESULT faultflow 2 s820 rc=0 netlist_sha=c882ce86a66e same_as_fault_input=yes vectors=90 coverage=100.000% detected=990 denominator=990 detected=0 redundant=0 atpg_seconds=0.180 fault_sim_seconds=3.078 atpg_terminal=COMPLETE  wall=8.67 user=3.32 sys=0.80 load0=1.45 load1=1.45 end=1797288602
+RESULT prng 2 s820 rc=0 tries=1 faults=1214 coverage=98.18781 vectors=39 wall=435.68 user=3686.73 sys=498.83 load0=1.45 load1=12.17 end=1797289038
+RESULT quaigh 2 s820 rc=0 tries=1 faults=1214 coverage=98.352554 vectors=40 wall=6.47 user=53.02 sys=7.88 load0=1.39 load1=2.29 end=1797289187
+RESULT faultflow 2 s1238 rc=0 netlist_sha=c9b9309492ad same_as_fault_input=yes vectors=188 coverage=100.000% detected=2014 denominator=2014 detected=0 redundant=42 atpg_seconds=1.151 fault_sim_seconds=5.913 atpg_terminal=COMPLETE  wall=13.17 user=6.29 sys=1.10 load0=1.39 load1=1.41 end=1797289235
+RESULT prng 2 s1238 rc=0 tries=1 faults=2488 coverage=94.372986 vectors=51 wall=588.76 user=5016.31 sys=663.27 load0=1.41 load1=11.43 end=1797289823
+RESULT quaigh 2 s1238 rc=0 tries=1 faults=2488 coverage=95.53859 vectors=60 wall=8.95 user=73.13 sys=9.99 load0=1.30 load1=2.22 end=1797289975
+RESULT faultflow 2 s1423 rc=0 netlist_sha=ed58ce51b04b same_as_fault_input=yes vectors=102 coverage=100.000% detected=2058 denominator=2058 detected=0 redundant=2 atpg_seconds=0.393 fault_sim_seconds=3.991 atpg_terminal=COMPLETE  wall=10.13 user=4.54 sys=0.94 load0=1.34 load1=1.29 end=1797290023
+RESULT prng 2 s1423 rc=0 tries=1 faults=2762 coverage=89.102104 vectors=23 wall=649.46 user=5623.89 sys=729.03 load0=1.29 load1=10.75 end=1797290672
+RESULT quaigh 2 s1423 rc=0 tries=1 faults=2762 coverage=89.28313 vectors=25 wall=9.57 user=80.81 sys=11.01 load0=1.45 load1=2.92 end=1797290815
+RESULT faultflow 3 s27 rc=0 netlist_sha=9415118ca2a4 same_as_fault_input=yes vectors=8 coverage=100.000% detected=60 denominator=60 detected=0 redundant=0 atpg_seconds=0.004 fault_sim_seconds=0.303 atpg_terminal=COMPLETE  wall=4.49 user=1.45 sys=0.46 load0=0.00 load1=0.16 end=1797291284
+RESULT prng 3 s27 rc=0 tries=1 faults=88 coverage=86.36364 vectors=5 wall=6.27 user=51.19 sys=7.47 load0=0.16 load1=1.11 end=1797291290
+RESULT quaigh 3 s27 rc=0 tries=1 faults=88 coverage=86.36364 vectors=6 wall=0.95 user=3.21 sys=0.42 load0=1.11 load1=1.11 end=1797291291
+RESULT faultflow 3 s298 rc=0 netlist_sha=1093da530866 same_as_fault_input=yes vectors=31 coverage=100.000% detected=338 denominator=338 detected=0 redundant=0 atpg_seconds=0.035 fault_sim_seconds=1.197 atpg_terminal=COMPLETE  wall=10.66 user=2.07 sys=0.68 load0=1.11 load1=1.17 end=1797291303
+RESULT prng 3 s298 rc=0 tries=1 faults=476 coverage=88.2353 vectors=7 wall=357.18 user=3068.98 sys=417.01 load0=1.17 load1=12.22 end=1797291660
+RESULT quaigh 3 s298 rc=0 tries=1 faults=476 coverage=88.2353 vectors=8 wall=2.02 user=10.95 sys=1.60 load0=1.39 load1=1.39 end=1797291803
+RESULT faultflow 3 s344 rc=0 netlist_sha=aece06a0732a same_as_fault_input=yes vectors=33 coverage=100.000% detected=417 denominator=417 detected=0 redundant=1 atpg_seconds=0.044 fault_sim_seconds=1.998 atpg_terminal=COMPLETE  wall=7.07 user=2.42 sys=0.61 load0=1.39 load1=1.33 end=1797291811
+RESULT prng 3 s344 rc=0 tries=1 faults=604 coverage=90.06622 vectors=7 wall=375.94 user=3224.81 sys=438.87 load0=1.33 load1=12.59 end=1797292187
+RESULT quaigh 3 s344 rc=0 tries=1 faults=604 coverage=90.06622 vectors=9 wall=2.17 user=10.99 sys=1.62 load0=1.33 load1=2.26 end=1797292333
+RESULT faultflow 3 s382 rc=0 netlist_sha=cff57ae80fa8 same_as_fault_input=yes vectors=43 coverage=100.000% detected=482 denominator=482 detected=0 redundant=0 atpg_seconds=0.065 fault_sim_seconds=2.126 atpg_terminal=COMPLETE  wall=7.47 user=2.44 sys=0.64 load0=1.37 load1=1.34 end=1797292373
+RESULT prng 3 s382 rc=0 tries=1 faults=666 coverage=87.38739 vectors=10 wall=379.98 user=3253.86 sys=442.74 load0=1.34 load1=11.97 end=1797292753
+RESULT quaigh 3 s382 rc=0 tries=1 faults=666 coverage=87.38739 vectors=10 wall=2.37 user=13.38 sys=1.96 load0=1.36 load1=2.22 end=1797292889
+RESULT faultflow 3 s526 rc=0 netlist_sha=83f71c10ef36 same_as_fault_input=yes vectors=50 coverage=100.000% detected=518 denominator=518 detected=0 redundant=0 atpg_seconds=0.093 fault_sim_seconds=2.387 atpg_terminal=COMPLETE  wall=8.69 user=2.59 sys=0.70 load0=1.34 load1=1.31 end=1797292929
+RESULT prng 3 s526 rc=0 tries=1 faults=726 coverage=88.429756 vectors=10 wall=388.77 user=3332.94 sys=450.56 load0=1.31 load1=12.69 end=1797293318
+RESULT quaigh 3 s526 rc=0 tries=1 faults=726 coverage=88.429756 vectors=12 wall=3.15 user=20.00 sys=2.69 load0=1.45 load1=1.41 end=1797293451
+RESULT faultflow 3 s820 rc=0 netlist_sha=4b6698bf6f04 same_as_fault_input=yes vectors=90 coverage=100.000% detected=990 denominator=990 detected=0 redundant=0 atpg_seconds=0.215 fault_sim_seconds=4.520 atpg_terminal=COMPLETE  wall=11.16 user=3.47 sys=0.84 load0=1.41 load1=1.35 end=1797293463
+RESULT prng 3 s820 rc=0 tries=1 faults=1214 coverage=98.18781 vectors=37 wall=430.05 user=3671.81 sys=495.14 load0=1.35 load1=11.33 end=1797293893
+RESULT quaigh 3 s820 rc=0 tries=1 faults=1214 coverage=98.352554 vectors=41 wall=7.17 user=52.86 sys=7.45 load0=1.29 load1=2.13 end=1797294031
+RESULT faultflow 3 s1238 rc=0 netlist_sha=0d18f0273459 same_as_fault_input=yes vectors=188 coverage=100.000% detected=2014 denominator=2014 detected=0 redundant=42 atpg_seconds=1.216 fault_sim_seconds=6.575 atpg_terminal=COMPLETE  wall=14.72 user=6.34 sys=1.13 load0=1.29 load1=1.38 end=1797294076
+RESULT prng 3 s1238 rc=0 tries=1 faults=2488 coverage=94.372986 vectors=48 wall=581.46 user=4983.17 sys=660.81 load0=1.38 load1=11.68 end=1797294658
+RESULT quaigh 3 s1238 rc=0 tries=1 faults=2488 coverage=95.53859 vectors=60 wall=9.74 user=72.64 sys=9.92 load0=1.33 load1=2.97 end=1797294798
+RESULT faultflow 3 s1423 rc=0 netlist_sha=c4960bc0db77 same_as_fault_input=yes vectors=102 coverage=100.000% detected=2058 denominator=2058 detected=0 redundant=2 atpg_seconds=0.489 fault_sim_seconds=4.542 atpg_terminal=COMPLETE  wall=10.96 user=4.64 sys=0.88 load0=1.29 load1=1.30 end=1797294860
+RESULT prng 3 s1423 rc=0 tries=1 faults=2762 coverage=89.102104 vectors=23 wall=650.82 user=5620.30 sys=728.42 load0=1.30 load1=10.30 end=1797295511
+RESULT quaigh 3 s1423 rc=0 tries=1 faults=2762 coverage=89.28313 vectors=29 wall=10.44 user=80.05 sys=10.85 load0=1.39 load1=2.79 end=1797295641
+ALL DONE 2026-12-15T05:47:21+05:00
