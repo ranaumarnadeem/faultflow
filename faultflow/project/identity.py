@@ -73,6 +73,11 @@ class BlockSites:
     # The nets of the composed block's shell cells: none of the scanned block's, so
     # the SoC's fault on one is the SoC's own (the glue's).
     shell_nets: frozenset[int] = frozenset()
+    # Per input port net, the (cell, pin) pairs of the block that read it. When two
+    # input port bits are tied to one SoC net, a SoC branch into a block cell is the
+    # stem of only the bit that cell reads. None: not known (every input bit on the
+    # net is taken as read).
+    readers: Mapping[int, frozenset[tuple[str, str]]] | None = None
 
 
 def stem_key(net: int) -> str:
@@ -147,7 +152,10 @@ def soc_identities(
                     own = branch_key(b, cell, pin)
                     if own in branches[instance]:
                         found.append((block.name, own))
-                    elif b in block.inputs:
+                    elif b in block.inputs and (
+                        block.readers is None
+                        or (cell, pin) in block.readers.get(b, frozenset())
+                    ):
                         # The block's input pin: one reader inside it.
                         found.append((block.name, stem_key(b)))
                 # Else the block drives the net and the SoC fans it out: a

@@ -456,7 +456,9 @@ COMMAND_HELP = {
         "run_atpg [-sa] [-scan [-bypass]] [-tf broadside|los] [-serial_ref] "
         "[-max ROUNDS] [-target PERCENT] [-export-patterns PATH]",
         "Run native SAT ATPG",
-        "Runs combinational stuck-at ATPG by default. Use -scan for scan-protocol "
+        "Runs combinational ATPG for the config's fault model (stuck-at unless "
+        "fault_model.model says transition); -sa forces stuck-at. Use -scan for "
+        "scan-protocol "
         "ATPG (needs a fresh scan check). -bypass runs it through the compression "
         "bypass, the chains on their plain pins, as a campaign of its own. "
         "-tf broadside|los switches to transition-fault ATPG (los is scan-only). "

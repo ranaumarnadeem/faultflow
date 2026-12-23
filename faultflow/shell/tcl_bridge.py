@@ -276,6 +276,7 @@ proc {name} {{args}} {{
     def _run_atpg(self, args: list[str]) -> Any:
         scan = False
         transition_model: str | None = None
+        stuck_at = False
         options: dict[str, object] = {}
         index = 0
         while index < len(args):
@@ -290,6 +291,8 @@ proc {name} {{args}} {{
                 options["bypass"] = True
                 index += 1
             elif key == "-sa":
+                # Stuck-at, whatever fault_model.model the config gives.
+                stuck_at = True
                 index += 1
             elif key == "-tf":
                 if index + 1 >= len(args):
@@ -325,6 +328,12 @@ proc {name} {{args}} {{
                 )
         if options.get("bypass") and not scan:
             raise ShellError("run_atpg -bypass needs -scan", "CONFIG", "INVALID_OPTION")
+        if stuck_at and transition_model is not None:
+            raise ShellError(
+                "run_atpg takes -sa or -tf, not both", "CONFIG", "INVALID_OPTION"
+            )
+        if stuck_at:
+            options["stuck_at"] = True
         return self.session.run_atpg(
             scan=scan, transition_model=transition_model, **options
         )

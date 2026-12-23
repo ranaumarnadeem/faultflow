@@ -135,6 +135,47 @@ def test_clock_as_data_flagged(tmp_path: Path) -> None:
     assert not report.passed(strict=True)
 
 
+@pytest.mark.parametrize("clock", [["0"], None], ids=["tied_low", "open"])
+def test_flop_clock_tied_or_open_is_uncontrollable(
+    tmp_path: Path, clock: list[str] | None
+) -> None:
+    conns: dict[str, list[object]] = {"D": [3], "Q": [4]}
+    if clock is not None:
+        conns["CLK"] = list(clock)
+    design = _module(
+        "tied",
+        {"D": _port("input", 3), "Q": _port("output", 4)},
+        {"u_ff": _cell(DFF, conns)},  # type: ignore[arg-type]
+    )
+    report = run_rule_check(_write(tmp_path, "tied", design), CELL_MAP, "tied")
+    found = [v.message for v in report.violations if v.rule_id == "CLK001"]
+    assert len(found) == 1 and "u_ff" in found[0], found
+    assert not report.passed()
+
+
+def test_clock_root_read_as_data_upstream_of_an_inverter_is_flagged(
+    tmp_path: Path,
+) -> None:
+    # The flop clocks off INV(CLK); CLK itself also feeds an AND2 data pin.
+    design = _module(
+        "invdata",
+        {
+            "CLK": _port("input", 2),
+            "D": _port("input", 3),
+            "Q": _port("output", 4),
+            "Y": _port("output", 6),
+        },
+        {
+            "u_inv": _cell(INV, {"A": [2], "Y": [5]}),
+            "u_ff": _cell(DFF, {"CLK": [5], "D": [3], "Q": [4]}),
+            "u_and": _cell(AND2, {"A": [2], "B": [3], "X": [6]}),
+        },
+    )
+    report = run_rule_check(_write(tmp_path, "invdata", design), CELL_MAP, "invdata")
+    found = [v.message for v in report.violations if v.rule_id == "CLK002"]
+    assert len(found) == 1 and "u_and.A" in found[0], found
+
+
 XOR2 = "sky130_fd_sc_hd__xor2_1"
 MUX2 = "sky130_fd_sc_hd__mux2_1"
 ICG = "sky130_fd_sc_hd__dlclkp_1"

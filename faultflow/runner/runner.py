@@ -4,6 +4,7 @@ import dataclasses
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import sqlite3
@@ -315,7 +316,7 @@ def _mark_bypass_patterns(path: Path) -> None:
     ports, the bypass pin at 1."""
     patterns = json.loads(path.read_text(encoding="utf-8"))
     marked = [{**pattern, "access": BYPASS} for pattern in patterns]
-    path.write_text(json.dumps(marked, separators=(",", ":")) + "\n", encoding="utf-8")
+    _replace_json(path, marked)
 
 
 def _keep_exported_patterns(path: Path, kept: Sequence[int], raw_count: int) -> None:
@@ -330,10 +331,20 @@ def _keep_exported_patterns(path: Path, kept: Sequence[int], raw_count: int) -> 
             "which ones compaction kept"
         )
     # Compact: indented, a pattern's bits took a line each, about 12 bytes a bit.
-    path.write_text(
-        json.dumps([patterns[i] for i in kept], separators=(",", ":")) + "\n",
-        encoding="utf-8",
-    )
+    _replace_json(path, [patterns[i] for i in kept])
+
+
+def _replace_json(path: Path, data: Any) -> None:
+    """Rewrite ``path`` as compact JSON through a temporary file, so a kill midway
+    leaves the old file, never a cut one a resume would read."""
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        temporary.write_text(
+            json.dumps(data, separators=(",", ":")) + "\n", encoding="utf-8"
+        )
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _pattern_runs(conn: sqlite3.Connection, campaign_id: int) -> set[int]:
@@ -393,9 +404,7 @@ def _finish_export(
     exported there, already cut to what compaction kept), and record what it holds."""
     new = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps([*earlier, *new], separators=(",", ":")) + "\n", encoding="utf-8"
-    )
+    _replace_json(path, [*earlier, *new])
     conn.execute(
         "INSERT INTO scan_exports (campaign_id, path, digest, runs) "
         "VALUES (?, ?, ?, ?) ON CONFLICT(campaign_id, path) DO UPDATE SET "
@@ -885,6 +894,13 @@ class Runner:
             "include_clock_faults": int(self.cfg.fault_model.include_clock_faults),
             "include_reset_faults": int(self.cfg.fault_model.include_reset_faults),
             "fault_model": self.cfg.fault_model.model,
+            # Only a transition campaign's redundancy depends on it
+            # (progressive_atpg.redundancy_model_id); "loc" keeps every other id.
+            "launch": (
+                self.cfg.fault_model.launch
+                if self.cfg.fault_model.model == "transition"
+                else "loc"
+            ),
             "blackbox_instances": list(self.cfg.blackbox_instances),
             "test_mode": self.cfg.test_mode,
             "engine": self.cfg.simulation.engine,
@@ -3385,6 +3401,14 @@ class Runner:
         # A scan campaign on the X engine (stuck-at or transition) simulates its
         # unknown values in place of the cone masking (scan.x_mask).
         if scan:
+            if self.cfg.simulation.verify if verify is None else verify:
+                # The scan flow proves every pattern by its own golden gate
+                # (faultflow.scan.verify); the iverilog gate is combinational.
+                log.warning(
+                    "sim    [simulation] verify / -v is the combinational iverilog "
+                    "gate and doesn't run with --scan: the scan golden gate checks "
+                    "every pattern instead"
+                )
             return self._sim_scan(
                 purge=purge,
                 clean=clean,

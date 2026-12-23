@@ -725,6 +725,9 @@ class ProjectSession:
         cfg = self.materialize_config()
         if bool(options.pop("bypass", False)):
             cfg = replace(cfg, scan_bypass=True)
+        if bool(options.pop("stuck_at", False)):
+            # -sa: stuck-at even when the config's fault_model.model is transition.
+            cfg = replace(cfg, fault_model=replace(cfg.fault_model, model="stuck_at"))
         if transition_model is not None:
             if cfg.fault_model.collapsing:
                 raise unsupported(

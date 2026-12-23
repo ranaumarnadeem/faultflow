@@ -61,6 +61,24 @@ def test_a_block_input_the_soc_fans_out_has_no_soc_site() -> None:
     assert merged_inputs(blocks, identities, rows) == {("blkB", "net:5:stem")}
 
 
+def test_two_input_bits_tied_to_one_net_are_each_their_readers_stem() -> None:
+    """The glue ties SoC net 9 to u_b's input bits 5 (read by c1) and 6 (read by
+    c2): the branch into c1 is bit 5's stem alone, never bit 6's."""
+    blocks = {
+        "u_b": BlockSites(
+            "blkB",
+            (_stem(5), _stem(6)),
+            frozenset({5, 6}),
+            {5: 9, 6: 9},
+            readers={5: frozenset({("c1", "A")}), 6: frozenset({("c2", "A")})},
+        )
+    }
+    rows = [_stem(9), _branch(9, "u_b__c1", "A"), _branch(9, "u_b__c2", "A")]
+    identities = soc_identities(rows, blocks)
+    assert identities["net:9:branch:u_b__c1:A"] == [("blkB", "net:5:stem")]
+    assert identities["net:9:branch:u_b__c2:A"] == [("blkB", "net:6:stem")]
+
+
 def test_a_block_input_stem_lost_on_a_net_the_soc_does_not_fan_out_is_refused() -> None:
     """A wire with one reader is one SoC site standing for both port stems: an
     identity missing there is no merge but a lost fault."""

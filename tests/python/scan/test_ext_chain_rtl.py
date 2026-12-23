@@ -340,6 +340,8 @@ def test_the_stil_of_such_a_chip_names_the_pins_it_has() -> None:
     assert '"_so" = \'"so_1" + "so_2"\';' in text
     assert 'ScanIn "si_1";' in text and 'ScanIn "";' not in text
     assert 'ScanChain "chain_0"' not in text
+    # The cells by their names in the composed chip, not in the scanned core.
+    assert 'ScanCells "core_inst__b";' in text and 'ScanCells "b";' not in text
 
 
 def test_plain_pins_beside_channels_are_one_chips_two_accesses() -> None:

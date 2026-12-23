@@ -1349,7 +1349,21 @@ def block_sites(scopes: SocScopes) -> dict[str, Any]:
             if driven or isinstance(manifest.get("compaction"), dict)
             else frozenset()
         )
-        sites[instance] = BlockSites(name, rows, inputs, remap, shell, shell_nets)
+        readers: dict[int, set[tuple[str, str]]] = {}
+        for cell_name, cell in module.get("cells", {}).items():
+            for pin, bits in cell.get("connections", {}).items():
+                for bit in bits:
+                    if isinstance(bit, int) and bit in inputs:
+                        readers.setdefault(bit, set()).add((str(cell_name), str(pin)))
+        sites[instance] = BlockSites(
+            name,
+            rows,
+            inputs,
+            remap,
+            shell,
+            shell_nets,
+            {net: frozenset(pairs) for net, pairs in readers.items()},
+        )
     return sites
 
 

@@ -44,6 +44,8 @@ class NetlistFacts:
     driver_of: dict[int, tuple[str, str]] = field(default_factory=dict)
     sinks_of: dict[int, list[tuple[str, str]]] = field(default_factory=dict)
     clock_nets: set[int] = field(default_factory=set)
+    # Flops whose clock pin is tied to a constant or left open: (instance, what).
+    unclocked: list[tuple[str, str]] = field(default_factory=list)
     multi_driven: dict[int, list[str]] = field(default_factory=dict)
     _net_names: dict[int, str] = field(default_factory=dict)
 
@@ -139,6 +141,18 @@ def build_netlist_facts(
             clock_net = input_nets.get(clock_pin)
             if clock_net is not None:
                 facts.clock_nets.add(clock_net)
+            else:
+                tied = conns.get(clock_pin)
+                facts.unclocked.append(
+                    (
+                        str(instance),
+                        (
+                            f"tied to {tied[0]!r}"
+                            if isinstance(tied, list) and len(tied) == 1
+                            else "unconnected"
+                        ),
+                    )
+                )
 
         fact = CellFact(
             instance=str(instance),

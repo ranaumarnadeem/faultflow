@@ -20,8 +20,10 @@ With scan compression, the scan inputs are the compression channels: a call pass
 a character per shift for each channel, as for a chain's scan input, and one for
 each scan output. With compaction, the scan outputs are the compactor's channels.
 
-ScanStructures, describing each chain by its pins and cells, are written only for
-a chip without compression or compaction, whose chains are its pins'. They leave
+ScanStructures, describing each chain by its pins and cells (named as in the chip's
+netlist), are written for the chains the tester reaches by pins of their own: a
+chip without compression or compaction, or one taken through plain pins (the
+compression bypass, EXTEST of a compressed block). They leave
 out ScanEnable, which is optional, and which the one independent parser this is
 checked with (Semi-ATE-STIL) doesn't take in its standard form."""
 
@@ -262,7 +264,11 @@ def _scan_structures(chip: Chip, chains: Sequence[Mapping[str, Any]]) -> list[st
         index = int(chain["index"])
         if not (chip.scan_ins[index] and chip.scan_outs[index]):
             continue  # a chain the tester has no pin for (EXTEST's core chains)
-        cells = " ".join(_quoted(str(cell)) for cell in chain.get("cells", []))
+        # The manifest names the scanned design's cells; the chip's netlist has
+        # them under its prefix (the composed chip's core instance).
+        cells = " ".join(
+            _quoted(f"{chip.instance_prefix}{cell}") for cell in chain.get("cells", [])
+        )
         lines += [
             f"    ScanChain {_quoted(f'chain_{index}')} {{",
             f"        ScanLength {int(chain['length'])};",

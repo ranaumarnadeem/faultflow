@@ -8,6 +8,7 @@ chosen launch onto the materialized config's fault model.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -109,6 +110,29 @@ def test_session_run_atpg_maps_transition_model_onto_config(tmp_path: Path) -> N
     cfg_los, _s, _o = service.captured
     assert cfg_los.fault_model.model == "transition"
     assert cfg_los.fault_model.launch == "los"
+
+
+def test_run_atpg_sa_is_stuck_at_even_when_the_config_says_transition(
+    tmp_path: Path,
+) -> None:
+    service = _CapturingService()
+    session = _ready_session(tmp_path, service)
+    # As `shell -c cfg.ofs` with [fault_model] model = transition.
+    cfg = session.materialize_config()
+    session.baseline_config = replace(
+        cfg,
+        fault_model=replace(cfg.fault_model, model="transition", collapsing=False),
+    )
+    bridge = TclBridge(session)
+
+    bridge._run_atpg(["-sa"])
+    cfg, _scan, options = service.captured
+    assert cfg.fault_model.model == "stuck_at"
+    assert "stuck_at" not in options
+    bridge._run_atpg([])
+    assert service.captured[0].fault_model.model == "transition"
+    with pytest.raises(ShellError, match="not both"):
+        bridge._run_atpg(["-sa", "-tf", "los"])
 
 
 def test_session_run_atpg_defaults_to_stuck_at(tmp_path: Path) -> None:

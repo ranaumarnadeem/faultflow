@@ -25,6 +25,8 @@ class ClockRoots:
 
     root: dict[int, int] = field(default_factory=dict)
     passes: frozenset[tuple[str, int]] = frozenset()
+    # Every net on the paths, the flop pins' to the roots: each one is a clock.
+    nets: frozenset[int] = frozenset()
 
     def of(self, net: int) -> int:
         return self.root.get(net, net)
@@ -43,8 +45,10 @@ def clock_roots(
     gates = clock_gates(module, cell_map)
     root: dict[int, int] = {}
     passes: set[tuple[str, int]] = set()
+    nets: set[int] = set()
     for net in facts.clock_nets:
         found = clock_path(net, gates, netlist, holds)
+        nets.update(found.nets)
         if isinstance(found.root, int) and found.root in facts.pis:
             root[net] = found.root
         passes.update(
@@ -52,7 +56,7 @@ def clock_roots(
             for on, source in zip(found.nets, found.nets[1:])
             if on in netlist.drivers
         )
-    return ClockRoots(root, frozenset(passes))
+    return ClockRoots(root, frozenset(passes), frozenset(nets))
 
 
 def _cell_index(facts: NetlistFacts) -> dict[str, CellFact]:
@@ -189,6 +193,16 @@ def rule_uncontrollable_clock(
                 f"({src}); the scan/capture protocol cannot pulse it",
             )
         )
+    for instance, how in sorted(facts.unclocked):
+        out.append(
+            Violation(
+                "CLK001",
+                Severity.ERROR,
+                "uncontrollable clock",
+                f"flop {instance}'s clock pin is {how}; the scan/capture protocol "
+                "cannot pulse it",
+            )
+        )
     return out
 
 
@@ -196,7 +210,9 @@ def rule_uncontrollable_clock(
 def rule_clock_as_data(facts: NetlistFacts, roots: ClockRoots) -> list[Violation]:
     cells = _cell_index(facts)
     out: list[Violation] = []
-    for clock_net in sorted(facts.clock_nets):
+    # The flops' clock pins' nets and every net upstream on their clock paths (a
+    # clock gate's, an inverter's input): a data read of the root is one too.
+    for clock_net in sorted(facts.clock_nets | roots.nets):
         for inst, pin in facts.sinks_of.get(clock_net, []):
             cell = cells.get(inst)
             if cell is None:
