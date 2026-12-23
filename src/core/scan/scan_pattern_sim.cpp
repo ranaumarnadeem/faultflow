@@ -311,7 +311,7 @@ CompactFault make_compact_fault(const ScanProtocolFaultSpec& spec) {
   fault.net_index = spec.compiled_net_index;
   fault.type = spec.fault_type == 0 ? FaultType::SA0 : FaultType::SA1;
   fault.bit = 1;
-  fault.sa_mask = 1ULL;
+  fault.sa_mask = 1ULL << fault.bit;  // lane 0 is the fault-free machine
   fault.exclusion = FaultExclusion::NONE;
   return fault;
 }

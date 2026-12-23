@@ -441,6 +441,17 @@ void write_faults(const std::string& db_path, int64_t campaign_id,
       db, "DELETE FROM fault_detections WHERE campaign_id = ?");
   clear_det.bind(1, campaign_id);
   clear_det.exec();
+  // Every other row naming one of the campaign's faults (an ATPG run's history):
+  // the faults are rewritten with new ids, and the foreign keys would refuse
+  // their deletion. fault_sat_outcome is the Python side's, so it may be absent.
+  for (const char* table :
+       {"candidate_rejections", "blocked_patterns", "fault_sat_outcome"}) {
+    if (!db.tableExists(table)) continue;
+    SQLite::Statement clear(db, std::string("DELETE FROM ") + table +
+                                    " WHERE campaign_id = ?");
+    clear.bind(1, campaign_id);
+    clear.exec();
+  }
   SQLite::Statement clear_faults(db,
                                  "DELETE FROM faults WHERE campaign_id = ?");
   clear_faults.bind(1, campaign_id);

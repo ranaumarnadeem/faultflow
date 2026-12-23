@@ -401,6 +401,44 @@ def test_sim_ext_still_grades_a_combinational_design(
     assert report["summary"]["detected"] == report["summary"]["denominator"] > 0
 
 
+def test_sim_ext_after_atpg_on_the_same_campaign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, require_cpp_core: None
+) -> None:
+    """An ATPG run leaves rows that name the campaign's faults (blocked patterns,
+    candidate rejections); --ext on the same campaign rewrites its faults, so
+    those rows go with them instead of failing the rewrite on a foreign key."""
+    monkeypatch.chdir(tmp_path)
+    cfg = tmp_path / "config.ofs"
+    _fixture_config(cfg, "tiny_and2.json")
+    ext = _exhaustive_ext(tmp_path, ["A", "B"])
+    runner = Runner(load_config(cfg, "tiny_and2"))
+    runner.init()
+    runner.sim()
+    conn = sqlite3.connect(runner.cfg.db_path)
+    try:
+        campaign, fault = conn.execute(
+            "SELECT campaign_id, id FROM faults ORDER BY id LIMIT 1"
+        ).fetchone()
+        conn.execute(
+            "INSERT INTO blocked_patterns (campaign_id, fault_id, pattern) "
+            "VALUES (?, ?, '00')",
+            (campaign, fault),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    runner.sim(ext=ext)
+
+    report = json.loads(runner.cfg.coverage_json_path.read_text(encoding="utf-8"))
+    assert report["summary"]["detected"] == report["summary"]["denominator"] > 0
+    conn = sqlite3.connect(runner.cfg.db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM blocked_patterns").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
 @pytest.mark.parametrize(
     "raised",
     [
