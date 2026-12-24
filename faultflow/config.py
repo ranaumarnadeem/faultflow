@@ -1451,6 +1451,8 @@ def load_config(
 
     if not top:
         raise ConfigError("--top is required")
+    if any(option_key(name) == ("design", "top") for name in options or {}):
+        raise ConfigError("design.top isn't an option: give the top module by --top")
     _apply_options(parser, options or {})
     return _parse_config(parser, cfg_path, top)
 

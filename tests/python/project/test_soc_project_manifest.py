@@ -61,6 +61,22 @@ def test_a_bad_v2_project_is_refused(
         load_soc_project(_write(tmp_path, {**_project(), **change}))
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("name", "soc", "can't be named 'soc'"),
+        ("soc_instance", "u__a", "has '__'"),
+    ],
+)
+def test_a_block_name_or_instance_the_soc_cant_tell_apart_is_refused(
+    tmp_path: Path, field: str, value: str, message: str
+) -> None:
+    data = _project()
+    data["blocks"][0][field] = value
+    with pytest.raises(ProjectError, match=message):
+        load_soc_project(_write(tmp_path, data))
+
+
 _ACCESS: dict[str, Any] = {
     "controls": ["t_intest", "t_extest"],
     "reset": {"port": "rst_n", "active": "low"},

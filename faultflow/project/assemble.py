@@ -613,7 +613,15 @@ def _splice_cells(
         if tag_all:
             new_cell["attributes"]["faultflow_block"] = tag
             new_cell["attributes"]["faultflow_cell"] = cell_name
-        dest_cells[f"{inst}__{cell_name}"] = new_cell
+        name = f"{inst}__{cell_name}"
+        if name in dest_cells:
+            # e.g. instance "a" cell "b__c" and instance "a__b" cell "c": one
+            # would silently replace the other.
+            raise AssembleError(
+                f"cell {cell_name!r} of instance {inst!r} becomes {name!r}, which "
+                "another cell already has: rename one of the SoC's instances"
+            )
+        dest_cells[name] = new_cell
 
 
 def _splice_netnames(

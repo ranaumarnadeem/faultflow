@@ -300,9 +300,11 @@ def _soc_test_mode(
             continue
         block = _load(block_jsons[instance])["modules"][str(manifest["top"])]
         bits = block.get("ports", {}).get(str(port), {}).get("bits") or [None]
-        net = remaps.get(instance, {}).get(bits[0], bits[0])
-        through = netlist.through(net, {}, {})
-        if through.inverted or through.source not in inputs:
+        net = (
+            remaps.get(instance, {}).get(bits[0]) if isinstance(bits[0], int) else None
+        )
+        through = netlist.through(net, {}, {}) if isinstance(net, int) else None
+        if through is None or through.inverted or through.source not in inputs:
             raise ProjectError(
                 f"block {name}'s test-mode input {port} isn't driven from a SoC "
                 "input through buffers: drive it from one, which the SoC's scan "
@@ -929,11 +931,17 @@ def build_soc(project: SocProject, base: FaultflowConfig, out: Path) -> SocBuild
     }
     # The blocks' WSP serial nets, 0 while the chains shift in a scan test: the
     # chains pass the WSPs' chain-head muxes.
-    known = {
-        int(remaps[instance].get(net, net)): value
-        for instance, (_, block_manifest) in blocks.items()
-        for net, value in serial_nets(block_manifest["wrapper"]).items()
-    }
+    known: dict[int, int] = {}
+    for instance, (name, block_manifest) in blocks.items():
+        for net, value in serial_nets(block_manifest["wrapper"]).items():
+            if net not in remaps[instance]:
+                raise ProjectError(
+                    f"block {name}'s WSP serial net {net} isn't in its netlist: "
+                    "rebuild the block (its wrap record is stale)"
+                )
+            soc_net = remaps[instance][net]
+            if isinstance(soc_net, int):  # a constant needs no holding
+                known[soc_net] = value
     # The blocks' test-mode inputs (scan.stitch._TestModeClocks): one SoC input
     # drives them, held at 1 in the SoC's scan test, where the flops they turn
     # capture on the rising edge -- the scan cells' clocks are traced so.

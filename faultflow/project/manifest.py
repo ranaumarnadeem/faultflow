@@ -156,6 +156,15 @@ def load_soc_project(path: str | Path) -> SocProject:
         top = str(_req(raw, "top", where))
         name = str(raw.get("name", top))
         instance = str(_req(raw, "soc_instance", where))
+        if name == "soc":
+            # identity.SOC: the glue's own sites are scoped "soc".
+            raise ProjectError(f"{where}: a block can't be named 'soc' (the glue's)")
+        if "__" in instance:
+            # The composed netlist names a block's cells "<instance>__<cell>":
+            # a "__" in the instance makes that prefix ambiguous.
+            raise ProjectError(
+                f"{where}: soc_instance {instance!r} has '__'; rename it in the glue"
+            )
         if name in names:
             raise ProjectError(f"{where}: duplicate block name {name!r}")
         if instance in instances:

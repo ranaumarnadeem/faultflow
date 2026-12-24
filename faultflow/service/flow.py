@@ -396,7 +396,9 @@ class FlowService:
     def serial_reference(
         self, cfg: FaultflowConfig, *, scan: bool = False
     ) -> OperationResult:
-        campaign_type = "scan" if scan else "comb"
+        # The campaign the run wrote, as run_atpg and status find it (EXTEST and
+        # bypass have their own).
+        campaign_type = campaign_type_of(scan, str(cfg.test_mode), cfg.scan_bypass)
         if not cfg.db_path.exists():
             raise RuntimeError("run normal ATPG/sim first")
         metrics = self._campaign_metrics(cfg, campaign_type)

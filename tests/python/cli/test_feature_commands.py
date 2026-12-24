@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from faultflow.cli import main
-from faultflow.config import load_config
+from faultflow.config import ConfigError, load_config
 from faultflow.project.manifest import load_soc_project
 from faultflow.shell.errors import ShellError
 from faultflow.shell.session import ProjectSession
@@ -327,6 +327,13 @@ def test_one_run_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert cfg.simulation.engine == "x"
     assert (cfg.atpg.workers, cfg.fault_model.model) == (3, "transition")
     assert cfg.fault_model.launch == "los"
+
+
+def test_set_design_top_is_refused_for_top(tmp_path: Path) -> None:
+    ofs = tmp_path / "acc.ofs"
+    ofs.write_text(ofs_text(tmp_path / "acc.v"), encoding="utf-8")
+    with pytest.raises(ConfigError, match="by --top"):
+        load_config(ofs, "acc", {"design.top": "other"})
 
 
 def test_files_and_cells_by_command(

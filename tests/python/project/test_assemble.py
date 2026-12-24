@@ -1543,3 +1543,13 @@ def test_the_soc_glue_may_instantiate_library_cells_and_maps_off_dont_use(
     assert "sky130_fd_sc_hd__inv_1" in types  # the block's, spliced in
     assert all(t.startswith("sky130_fd_sc_hd__") for t in types), types
     assert not any(t.startswith("sky130_fd_sc_hd__and2_") for t in types), types
+
+
+def test_spliced_cell_names_that_collide_are_refused() -> None:
+    from faultflow.project.assemble import _splice_cells
+
+    cell = {"type": "inv", "connections": {"A": [2]}, "attributes": {}}
+    result: dict[str, Any] = {"cells": {"a__b__c": dict(cell)}}
+    block = {"cells": {"c": dict(cell)}}
+    with pytest.raises(AssembleError, match="another cell already has"):
+        _splice_cells(result, block, "a__b", {2: 5})
