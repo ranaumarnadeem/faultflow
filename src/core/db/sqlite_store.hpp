@@ -27,6 +27,8 @@ struct CoverageSummary {
   int64_t excluded_scan_internal = 0;
   int64_t excluded_scan_chain = 0;
   int64_t possible = 0;  // the X engine's possibly detected faults
+  // NaN when the denominator is zero (Policy 3: never a number then); the run
+  // row stores NULL and Python sees None.
   double coverage_percent = 0.0;
 };
 

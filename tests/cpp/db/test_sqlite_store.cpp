@@ -2,10 +2,12 @@
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
+#include <cmath>
 #include <filesystem>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "db/sqlite_store.hpp"
@@ -443,5 +445,53 @@ TEST_CASE("load_faults chunks beyond the SQLite variable limit", "[db]") {
   // A record from a later chunk must decode identically to the single loader.
   require_records_equal(batch.at(ids.back()),
                         db::load_fault(path.string(), ids.back()));
+  std::filesystem::remove(path);
+}
+
+TEST_CASE("A zero denominator stores no coverage number", "[db]") {
+  const auto path = db_path("faultflow_sqlite_store_zero_denominator.sqlite");
+  db::init_database(path.string());
+  const int64_t campaign_id = insert_test_campaign(path.string());
+  const int64_t run_id = db::start_run(path.string(), campaign_id, "v.test", 0);
+  const db::CoverageSummary s = db::summarize(path.string(), campaign_id);
+  REQUIRE(s.denominator == 0);
+  REQUIRE(std::isnan(s.coverage_percent));
+  db::complete_run(path.string(), run_id, s.coverage_percent);
+
+  SQLite::Database sqlite(path.string(), SQLite::OPEN_READONLY);
+  SQLite::Statement q(sqlite, "SELECT coverage, status FROM runs WHERE id = ?");
+  q.bind(1, run_id);
+  REQUIRE(q.executeStep());
+  REQUIRE(q.getColumn(0).isNull());
+  REQUIRE(q.getColumn(1).getString() == "complete");
+  std::filesystem::remove(path);
+}
+
+TEST_CASE("mark_faults_detected keeps an already detected fault's first detection",
+          "[db]") {
+  const auto path = db_path("faultflow_sqlite_store_first_detection.sqlite");
+  db::init_database(path.string());
+  const int64_t campaign_id = insert_test_campaign(path.string());
+  const std::vector<int64_t> ids = insert_fault_rows(path.string(), campaign_id, 2);
+  const int64_t run1 = db::start_run(path.string(), campaign_id, "a.test", 1);
+  const int64_t run2 = db::start_run(path.string(), campaign_id, "b.test", 1);
+
+  db::mark_faults_detected(path.string(), campaign_id, run1, 1, {ids[0]});
+  // ids[0] again (already detected) and ids[1] (new) from a later run.
+  db::mark_faults_detected(path.string(), campaign_id, run2, 7, ids);
+  db::mark_fault_detected(path.string(), campaign_id, run2, ids[0], 9);
+
+  SQLite::Database sqlite(path.string(), SQLite::OPEN_READONLY);
+  SQLite::Statement q(sqlite,
+                      "SELECT fault_id, run_id, vector_index FROM fault_detections "
+                      "ORDER BY fault_id");
+  std::vector<std::tuple<int64_t, int64_t, int64_t>> rows;
+  while (q.executeStep()) {
+    rows.emplace_back(q.getColumn(0).getInt64(), q.getColumn(1).getInt64(),
+                      q.getColumn(2).getInt64());
+  }
+  REQUIRE(rows.size() == 2);
+  REQUIRE(rows[0] == std::make_tuple(ids[0], run1, int64_t{1}));
+  REQUIRE(rows[1] == std::make_tuple(ids[1], run2, int64_t{7}));
   std::filesystem::remove(path);
 }

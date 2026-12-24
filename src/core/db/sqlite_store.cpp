@@ -3,6 +3,8 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace faultflow::db {
@@ -575,7 +577,9 @@ void mark_fault_detected(const std::string& db_path, int64_t campaign_id,
                       "('undetected', 'possible')");
   q.bind(1, vector_index);
   q.bind(2, fault_id);
-  q.exec();
+  if (q.exec() == 0) {
+    return;  // already detected or redundant: its first detection stays
+  }
   SQLite::Statement det(
       db,
       "INSERT OR IGNORE INTO fault_detections(fault_id, campaign_id, run_id, "
@@ -609,7 +613,11 @@ void mark_faults_detected(const std::string& db_path, int64_t campaign_id,
     q.reset();
     q.bind(1, vector_index);
     q.bind(2, fault_id);
-    q.exec();
+    // A detection row only for a fault this call moved to detected: one
+    // already detected (or redundant) keeps the run and vector that did it.
+    if (q.exec() == 0) {
+      continue;
+    }
     det.reset();
     det.bind(1, fault_id);
     det.bind(2, campaign_id);
@@ -788,8 +796,9 @@ WHERE campaign_id = ?
   // engine's; none exist in a two-valued campaign).
   const double credited =
       static_cast<double>(s.detected) + possible_credit * static_cast<double>(s.possible);
-  s.coverage_percent =
-      s.denominator == 0 ? 0.0 : 100.0 * credited / static_cast<double>(s.denominator);
+  s.coverage_percent = s.denominator == 0
+                           ? std::numeric_limits<double>::quiet_NaN()
+                           : 100.0 * credited / static_cast<double>(s.denominator);
   return s;
 }
 
@@ -809,7 +818,11 @@ void complete_run_with_atpg(const std::string& db_path, int64_t run_id,
       "coverage=?, atpg_terminal_reason=?, atpg_rounds=?, atpg_sat=?, "
       "atpg_unsat=?, atpg_timeout=?, atpg_unknown=?, atpg_rejected_candidates=?, "
       "atpg_generated_vectors=?, atpg_accepted_vectors=? WHERE id=?");
-  q.bind(1, coverage_percent);
+  if (std::isnan(coverage_percent)) {
+    q.bind(1);  // zero denominator: no coverage number
+  } else {
+    q.bind(1, coverage_percent);
+  }
   if (stats.terminal_reason.empty()) {
     q.bind(2);
   } else {

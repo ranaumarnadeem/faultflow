@@ -138,7 +138,11 @@ py::dict summary_to_dict(const db::CoverageSummary& s) {
   d["excluded_scan_internal"] = s.excluded_scan_internal;
   d["excluded_scan_chain"] = s.excluded_scan_chain;
   d["possible"] = s.possible;
-  d["coverage_percent"] = s.coverage_percent;
+  if (s.denominator == 0) {
+    d["coverage_percent"] = py::none();
+  } else {
+    d["coverage_percent"] = s.coverage_percent;
+  }
   return d;
 }
 
