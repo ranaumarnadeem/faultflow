@@ -14,7 +14,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence
 
 from faultflow.atpg import (
     PatternError,
@@ -32,6 +32,7 @@ from faultflow.config import (
     benchmark_synth_gate_verilog,
     benchmark_synth_json,
     benchmark_synth_test,
+    resolve_sim_threads,
 )
 from faultflow.db import (
     CAMPAIGN_TYPE_SCAN,
@@ -154,6 +155,9 @@ from faultflow.wrap.serial import (
     serial_manifest,
 )
 from faultflow.yosys import run_yosys
+
+if TYPE_CHECKING:
+    from faultflow.scan.detection_pipeline import ScanPipelineContext
 
 log = logging.getLogger(__name__)
 
@@ -310,18 +314,22 @@ def _without_composed_chip(cfg: FaultflowConfig) -> FaultflowConfig:
     )
 
 
-def _mark_bypass_patterns(path: Path) -> None:
-    """The patterns a bypass run exported at ``path``, marked as going through the
-    compression bypass (faultflow.scan.bypass): the chip takes them by its plain
-    ports, the bypass pin at 1."""
-    patterns = json.loads(path.read_text(encoding="utf-8"))
-    marked = [{**pattern, "access": BYPASS} for pattern in patterns]
-    _replace_json(path, marked)
+def _bypass_patterns(patterns: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A bypass run's patterns, marked as going through the compression bypass
+    (faultflow.scan.bypass): the chip takes them by its plain ports, the bypass
+    pin at 1."""
+    return [{**pattern, "access": BYPASS} for pattern in patterns]
 
 
-def _keep_exported_patterns(path: Path, kept: Sequence[int], raw_count: int) -> None:
+def _keep_exported_patterns(
+    path: Path,
+    kept: Sequence[int],
+    raw_count: int,
+    merged: Sequence[dict[str, Any]] = (),
+) -> None:
     """Cut a scan run's exported patterns at ``path`` (one per vector of the run,
-    in its order) to the ones pattern compaction kept, ``kept`` their indices. An
+    in its order) to the ones pattern compaction kept, ``kept`` their indices,
+    then the ``merged`` ones it made, whose indices are past the run's. An
     export with another number of patterns can't be matched: refused, unchanged."""
     patterns = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(patterns, list) or len(patterns) != raw_count:
@@ -331,7 +339,7 @@ def _keep_exported_patterns(path: Path, kept: Sequence[int], raw_count: int) -> 
             "which ones compaction kept"
         )
     # Compact: indented, a pattern's bits took a line each, about 12 bytes a bit.
-    _replace_json(path, [patterns[i] for i in kept])
+    _replace_json(path, [*(patterns[i] for i in kept if i < raw_count), *merged])
 
 
 def _replace_json(path: Path, data: Any) -> None:
@@ -4113,42 +4121,56 @@ class Runner:
             )
         )
         atpg_run_id = run_id  # compaction's run below keeps some of this one's
-        if (
+
+        from_graybox = (
             scope == "extest"
-            and export_patterns is not None
-            and export_patterns.exists()
             and not is_serial(run_manifest)
             # A SoC with its own decompressor loads its chains -- all wrapper chains --
             # by channel words: the patterns are the chip's as they are.
             and not (_soc_composed(manifest) and not self.cfg.scan_bypass)
-        ):
-            # As the whole block takes them: its chains' numbers, and the wrapper
-            # chains' length to shift. (WS_EXTEST's patterns shift the chip's own
-            # serial chain, faultflow.wrap.serial: the chip takes them as they are.)
-            graybox_patterns = json.loads(export_patterns.read_text("utf-8"))
-            export_patterns.write_text(
-                json.dumps(
-                    chip_patterns(
-                        graybox_patterns,
-                        chip_chains,
-                        int(run_manifest["max_chain_length"]),
-                        PLAIN if _is_composed(manifest) else "",
-                    ),
-                    separators=(",", ":"),
+        )
+
+        def as_chip_takes(patterns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            """This run's patterns as they are exported."""
+            if from_graybox:
+                # As the whole block takes them: its chains' numbers, and the wrapper
+                # chains' length to shift. (WS_EXTEST's patterns shift the chip's own
+                # serial chain, faultflow.wrap.serial: the chip takes them as they
+                # are.)
+                patterns = chip_patterns(
+                    patterns,
+                    chip_chains,
+                    int(run_manifest["max_chain_length"]),
+                    PLAIN if _is_composed(manifest) else "",
                 )
-                + "\n",
-                encoding="utf-8",
-            )
+            return _bypass_patterns(patterns) if self.cfg.scan_bypass else patterns
+
         if (
-            self.cfg.scan_bypass
+            (from_graybox or self.cfg.scan_bypass)
             and export_patterns is not None
             and export_patterns.exists()
         ):
-            _mark_bypass_patterns(export_patterns)
+            _replace_json(
+                export_patterns,
+                as_chip_takes(json.loads(export_patterns.read_text("utf-8"))),
+            )
         if self.cfg.atpg.compaction != "none":
             scan_cell_map = str(resolve_scan_cell_map(self.cfg))
             # The indices of the vectors compaction keeps, to cut the export to.
             kept: list[int] = []
+            merge = self.cfg.atpg.compaction == "dynamic"
+            if merge and (
+                self.cfg.fault_model.model == "transition"
+                or scan_pipeline_ctx.decompressor is not None
+            ):
+                # A merged pair would have to stay a launch and its capture, and a
+                # merged load be one the decompressor can make: neither is done.
+                log.warning(
+                    "compact  dynamic compaction merges only stuck-at patterns "
+                    "loaded without the decompressor: this run's are only cut in "
+                    "reverse order"
+                )
+                merge = False
             if self.cfg.fault_model.model == "transition":
                 # Two-frame scan transition compaction MUST re-grade via the
                 # two-capture protocol sim, not the single-frame engine (which
@@ -4233,11 +4255,30 @@ class Runner:
                         campaign_id=campaign_id,
                     ),
                     kept_out=kept,
+                    merge=merge,
+                    pack_orders=self.cfg.atpg.pack_orders,
+                    threads=resolve_sim_threads(self.cfg.simulation.sim_threads),
                 )
             if export_patterns is not None and raw_vectors_scan > 0:
                 # The ATPG exported every pattern it accepted; a tester applies
-                # the ones compaction kept.
-                _keep_exported_patterns(export_patterns, kept, raw_vectors_scan)
+                # the ones compaction kept, and those it merged.
+                merged = [
+                    v for i, v in zip(kept, vectors.vectors) if i >= raw_vectors_scan
+                ]
+                _keep_exported_patterns(
+                    export_patterns,
+                    kept,
+                    raw_vectors_scan,
+                    as_chip_takes(
+                        self._scan_patterns(
+                            scan_pipeline_ctx,
+                            netlist,
+                            scan_cell_map,
+                            merged,
+                            vectors.input_order,
+                        )
+                    ),
+                )
         else:
             raw_vectors_scan = vectors.count
         if export_patterns is not None:
@@ -4293,6 +4334,34 @@ class Runner:
             f"atpg_terminal={atpg_stats.terminal_reason} "
             f"report={txt_path} json={json_path}{purge_note}{clean_note}"
         )
+
+    def _scan_patterns(
+        self,
+        ctx: "ScanPipelineContext",
+        view: Path,
+        cell_map: str,
+        vectors: Sequence[dict[str, bool]],
+        input_order: list[str],
+    ) -> list[dict[str, Any]]:
+        """The scan patterns that apply these stuck-at vectors of the reduced view,
+        as the forward pass builds and exports them."""
+        from faultflow.scan.detection_pipeline import _vector_scan_pattern
+        from faultflow.scan.pattern_export import scan_pattern_to_dict
+
+        return [
+            scan_pattern_to_dict(
+                _vector_scan_pattern(
+                    _load_core(),
+                    ctx,
+                    str(view),
+                    cell_map,
+                    vector,
+                    input_order,
+                    self.cfg.simulation.graph_policy,
+                )[0]
+            )
+            for vector in vectors
+        ]
 
     def _access_note(self) -> str:
         """What a scan run's summary says of a run through the compression bypass."""

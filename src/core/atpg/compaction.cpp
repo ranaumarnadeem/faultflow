@@ -1,8 +1,10 @@
 #include "atpg/compaction.hpp"
 
+#include <atomic>
 #include <limits>
 #include <stdexcept>
 
+#include "common/threads.hpp"
 #include "db/sqlite_store.hpp"
 #include "fault/effect/compact_fault.hpp"
 #include "ir/compiled_graph/graph_cache.hpp"
@@ -131,6 +133,47 @@ XDetections detect_with_vector_x(const std::string& json_path,
       load_cached_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
   return detected_targets_x(ctx.cg, targets, build_vector(ctx.parsed, vector, input_order),
                             {}, {});
+}
+
+std::vector<std::vector<uint32_t>> needed_inputs(
+    const std::string& json_path, const std::string& cell_map_path,
+    const std::vector<std::string>& patterns, const std::vector<std::string>& input_order,
+    const std::vector<std::vector<FaultTarget>>& targets,
+    const std::string& unsupported_policy,
+    const std::vector<std::string>& blackbox_instances, int threads) {
+  if (targets.size() != patterns.size()) {
+    throw std::invalid_argument("needed_inputs: one target list per pattern");
+  }
+  for (const std::string& pattern : patterns) {
+    if (pattern.size() != input_order.size()) {
+      throw std::invalid_argument("needed_inputs: a pattern doesn't fit the inputs");
+    }
+  }
+  std::vector<std::vector<uint32_t>> needed(patterns.size());
+  if (patterns.empty()) {
+    return needed;
+  }
+  const CachedGraph& ctx =
+      load_cached_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
+  std::vector<int> inputs;
+  inputs.reserve(input_order.size());
+  for (const std::string& name : input_order) {
+    inputs.push_back(ctx.parsed.net_id_by_name(name));
+  }
+  // Vectors differ widely in cost, so each thread takes the next one left.
+  std::atomic<size_t> next{0};
+  const int workers = effective_sim_threads(threads);
+  parallel_ranges(workers, workers, [&](int) {
+    for (size_t v = next++; v < patterns.size(); v = next++) {
+      TestVector vector;
+      for (size_t i = 0; i < inputs.size(); ++i) {
+        vector.inputs[inputs[i]] = patterns[v][i] == '1';
+      }
+      needed[v] =
+          faultflow::needed_inputs(ctx.cg, faults_of(targets[v]), vector, inputs);
+    }
+  });
+  return needed;
 }
 
 std::vector<int64_t> detect_with_pair(

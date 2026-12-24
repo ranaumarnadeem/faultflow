@@ -104,6 +104,17 @@ struct GoodMachine {
   std::vector<Dual> launch;  // empty for stuck-at faults
   std::vector<uint8_t> observed;
 
+  // All 64 lanes, the nets' values left to the caller.
+  explicit GoodMachine(const CompiledSimGraph& graph)
+      : cg(graph),
+        valid(~0ULL),
+        values(static_cast<size_t>(graph.net_count), dual_known(0ULL)),
+        observed(static_cast<size_t>(graph.net_count), 0) {
+    for (int net : cg.observable) {
+      observed[static_cast<size_t>(net)] = 1;
+    }
+  }
+
   GoodMachine(const CompiledSimGraph& graph, const TestVector* capture,
               const TestVector* launches, size_t count, const std::set<int>& unknown)
       : cg(graph),
@@ -265,6 +276,44 @@ Hits detecting(const GoodMachine& good, const CompactFault& fault, Scratch& s) {
 
 uint32_t lowest(uint64_t word) { return static_cast<uint32_t>(__builtin_ctzll(word)); }
 
+// The gates (indices in cg.nodes, in its order) that decide whether the faults are
+// detected: those their effects can reach, and every gate that feeds one of those.
+std::vector<uint32_t> deciding_gates(const CompiledSimGraph& cg,
+                                     const std::vector<CompactFault>& faults) {
+  std::vector<uint8_t> matters(static_cast<size_t>(cg.net_count), 0);
+  std::vector<uint32_t> reached;
+  const auto reach = [&](uint32_t net) {
+    if (!matters[net]) {
+      matters[net] = 1;
+      reached.push_back(net);
+    }
+  };
+  for (const CompactFault& fault : faults) {
+    reach(fault.net_index);
+  }
+  for (size_t i = 0; i < reached.size(); ++i) {
+    const uint32_t net = reached[i];
+    for (uint32_t k = cg.fanout_offsets[net]; k < cg.fanout_offsets[net + 1]; ++k) {
+      reach(cg.nodes[static_cast<size_t>(cg.driver_index[cg.fanout_targets[k]])].out);
+    }
+  }
+  std::vector<uint32_t> gates;
+  for (size_t i = cg.nodes.size(); i-- > 0;) {
+    const SimNode& n = cg.nodes[i];
+    if (n.type == GateType::INPUT || !matters[n.out]) {
+      continue;
+    }
+    gates.push_back(static_cast<uint32_t>(i));
+    for (uint32_t in : {n.in0, n.in1, n.in2, n.in3, n.in4, n.in5}) {
+      if (in != UNUSED_INPUT) {
+        matters[in] = 1;
+      }
+    }
+  }
+  std::reverse(gates.begin(), gates.end());
+  return gates;
+}
+
 }  // namespace
 
 XFirstDetections first_detections_x(const CompiledSimGraph& cg,
@@ -361,6 +410,105 @@ XFirstDetections first_detections_x(const CompiledSimGraph& cg,
         active.end());
   }
   return out;
+}
+
+std::vector<uint32_t> needed_inputs(const CompiledSimGraph& cg,
+                                    const std::vector<CompactFault>& faults,
+                                    const TestVector& vector,
+                                    const std::vector<int>& inputs) {
+  const size_t count = inputs.size();
+  std::vector<uint32_t> needed;
+  const auto all = [&] {
+    needed.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+      needed[i] = static_cast<uint32_t>(i);
+    }
+    return needed;
+  };
+  if (cg.gate_depth.empty() || vector.is_sequential()) {
+    return all();
+  }
+  const std::vector<uint32_t> gates = deciding_gates(cg, faults);
+  std::vector<uint32_t> nets(count, UNUSED_INPUT);  // left so where nothing reads one
+  std::vector<Dual> value(count);
+  for (size_t i = 0; i < count; ++i) {
+    const auto net = cg.yosys_to_compiled.find(inputs[i]);
+    if (net != cg.yosys_to_compiled.end()) {
+      nets[i] = static_cast<uint32_t>(net->second);
+    }
+    const auto it = vector.inputs.find(inputs[i]);
+    value[i] = dual_known(it != vector.inputs.end() && it->second ? ~0ULL : 0ULL);
+  }
+  GoodMachine good(cg);
+  thread_local Scratch s;
+  // The lanes that detect every fault with input i unknown in the lanes unknown(i).
+  const auto detecting_lanes = [&](auto&& unknown) {
+    for (size_t i = 0; i < count; ++i) {
+      if (nets[i] != UNUSED_INPUT) {
+        const uint64_t x = unknown(i);
+        good.values[nets[i]] = {value[i].h | x, value[i].l | x};
+      }
+    }
+    for (uint32_t g : gates) {
+      const SimNode& n = cg.nodes[g];
+      good.values[n.out] =
+          eval_node(n, gather(n, [&](uint32_t net) { return good.values[net]; }));
+    }
+    s.start(cg);
+    uint64_t lanes = ~0ULL;
+    for (size_t f = 0; f < faults.size() && lanes != 0ULL; ++f) {
+      lanes &= detecting(good, faults[f], s).definite;
+    }
+    return lanes;
+  };
+  if (detecting_lanes([](size_t) { return 0ULL; }) != ~0ULL) {
+    return all();
+  }
+  // Inputs before `from` are settled: needed, or unknown from here on. An input more
+  // unknown never adds a definite detection, so of the runs of inputs that start at
+  // `from`, the ones that can be unknown are the shortest: 64 lengths are tried a pass.
+  std::vector<uint8_t> free(count, 0);
+  for (size_t from = 0; from < count;) {
+    size_t good_end = from;       // inputs [from, good_end) can be unknown
+    size_t bad_end = count + 1;   // [from, bad_end) can't, or is past the last input
+    while (bad_end - good_end > 1) {
+      const size_t span = bad_end - good_end - 1;
+      const size_t tried = std::min<size_t>(64, span);
+      // Lane k tries end good_end + (k + 1) * span / tried; the lanes past `tried` repeat
+      // the last.
+      const auto end_of = [&](size_t lane) {
+        return good_end + (std::min(lane, tried - 1) + 1) * span / tried;
+      };
+      std::vector<uint64_t> x(count, 0ULL);
+      size_t lane = 0;
+      for (size_t i = 0; i < count; ++i) {
+        if (i < from) {
+          x[i] = free[i] ? ~0ULL : 0ULL;
+          continue;
+        }
+        while (lane < 64 && end_of(lane) <= i) {
+          ++lane;
+        }
+        x[i] = lane == 64 ? 0ULL : ~0ULL << lane;
+      }
+      const uint64_t lanes = detecting_lanes([&](size_t i) { return x[i]; });
+      const size_t fine = lanes == ~0ULL ? 64 : lowest(~lanes);
+      const size_t start = good_end;
+      if (fine < 64) {
+        bad_end = end_of(fine);
+      }
+      if (fine > 0) {
+        good_end = start + (std::min(fine - 1, tried - 1) + 1) * span / tried;
+      }
+    }
+    std::fill(free.begin() + static_cast<std::ptrdiff_t>(from),
+              free.begin() + static_cast<std::ptrdiff_t>(good_end), 1);
+    if (good_end < count) {
+      needed.push_back(static_cast<uint32_t>(good_end));
+    }
+    from = good_end + 1;
+  }
+  return needed;
 }
 
 }  // namespace faultflow

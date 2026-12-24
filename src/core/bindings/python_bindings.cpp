@@ -665,6 +665,24 @@ py::list compaction_detections_preloaded_py(
   return out;
 }
 
+// Per pattern, the positions in input_order of the inputs it needs to detect its targets
+// (atpg::needed_inputs). No DB access.
+std::vector<std::vector<uint32_t>> compaction_needed_inputs_py(
+    const std::string& json_path, const std::string& cell_map_path,
+    const std::vector<std::string>& patterns, const std::vector<std::string>& input_order,
+    const std::vector<std::vector<std::tuple<int64_t, uint32_t, uint8_t>>>& targets,
+    const std::string& unsupported_policy,
+    const std::vector<std::string>& blackbox_instances, int threads) {
+  std::vector<std::vector<atpg::FaultTarget>> per_pattern;
+  per_pattern.reserve(targets.size());
+  for (const auto& triples : targets) {
+    per_pattern.push_back(targets_from_triples(triples));
+  }
+  py::gil_scoped_release release;
+  return atpg::needed_inputs(json_path, cell_map_path, patterns, input_order, per_pattern,
+                             unsupported_policy, blackbox_instances, threads);
+}
+
 py::list compaction_pair_detections_preloaded_py(
     const std::string& json_path, const std::string& cell_map_path,
     const std::map<std::string, bool>& launch,
@@ -1963,6 +1981,10 @@ PYBIND11_MODULE(_faultflow_core, m) {
         py::arg("cell_map_path"), py::arg("vector"), py::arg("input_order"),
         py::arg("targets"), py::arg("unsupported_policy") = "fail",
         py::arg("blackbox_instances") = std::vector<std::string>{});
+  m.def("compaction_needed_inputs", &faultflow::compaction_needed_inputs_py,
+        py::arg("json_path"), py::arg("cell_map_path"), py::arg("patterns"),
+        py::arg("input_order"), py::arg("targets"), py::arg("unsupported_policy") = "fail",
+        py::arg("blackbox_instances") = std::vector<std::string>{}, py::arg("threads") = 0);
   m.def("compaction_detections_preloaded_x",
         &faultflow::compaction_detections_preloaded_x_py, py::arg("json_path"),
         py::arg("cell_map_path"), py::arg("vector"), py::arg("input_order"),

@@ -269,6 +269,50 @@ def _insert_compacted_run(
     return int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
 
 
+def _merged_vectors(
+    core: Any,
+    detect: Callable[[dict[str, bool], set[int]], set[int]],
+    contributions: Sequence[tuple[dict[str, bool], set[int]]],
+    *,
+    json_path: str,
+    cell_map_path: str,
+    input_order: list[str],
+    targets_by_id: dict[int, _FaultTarget],
+    unsupported: str,
+    blackbox_instances: Sequence[str],
+    pack_orders: int,
+    threads: int,
+) -> list[dict[str, bool]]:
+    """Fewer vectors for the same detections: each of ``contributions`` (a kept
+    vector and the targets it is kept for) cut to the inputs it needs for them
+    (core.compaction_needed_inputs: the others can take any value), and those
+    that agree on every input both need merged into one vector, every merge
+    simulated (_pack_cubes). The fewest of ``pack_orders`` packing orders, the
+    first the one that merged best on ISCAS-89 and picorv32a: most needed inputs
+    first."""
+    needed = core.compaction_needed_inputs(
+        json_path,
+        cell_map_path,
+        [_pattern(vector, input_order) for vector, _ in contributions],
+        input_order,
+        [_triples(targets, targets_by_id) for _, targets in contributions],
+        unsupported,
+        list(blackbox_instances),
+        threads,
+    )
+    cubes = [
+        {
+            "spec": {input_order[k]: bool(vector.get(input_order[k])) for k in inputs},
+            "vector": vector,
+            "newly": targets,
+        }
+        for (vector, targets), inputs in zip(contributions, needed)
+    ]
+    orders = [2, 0, 1, *range(3, pack_orders)][: max(1, pack_orders)]
+    packings = (_pack_cubes(detect, _order_cubes(cubes, order)) for order in orders)
+    return min(packings, key=len)
+
+
 def compact_run(
     *,
     json_path: str,
@@ -284,6 +328,9 @@ def compact_run(
     protocol: ProtocolRegrade | None = None,
     q_stems: QStemCredit | None = None,
     kept_out: list[int] | None = None,
+    merge: bool = False,
+    pack_orders: int = 1,
+    threads: int = 0,
 ) -> tuple[VectorSet, int, int]:
     """Reverse-order fault-simulation static compaction.
 
@@ -301,7 +348,13 @@ def compact_run(
     is kept as the forward pass credited it, by the unload
     (detection_pipeline.q_stem_credit, _keep_q_stem_credits).
     ``kept_out``: filled with the indices in ``vectors`` of the kept vectors, in
-    order (a scan run's exported patterns are cut to them).
+    order (a scan run's exported patterns are cut to them); a merged vector's is
+    past the last of them, the merged ones ending the compacted set.
+    ``merge``: a scan run's dynamic compaction. The kept vectors are merged where
+    the inputs they need agree (_merged_vectors; ``pack_orders`` orders tried, on
+    ``threads`` threads), then the same reverse pass keeps the set again from the
+    merged vectors and the raw ones, every credit as above: whatever merging lost
+    a raw vector gives back. The smaller of the two sets is written.
     """
     raw_count = vectors.count
     input_order = vectors.input_order
@@ -321,7 +374,6 @@ def compact_run(
         targets_by_id, possible_ids = _compaction_targets(
             conn, campaign_id, unsupported
         )
-        remaining: set[int] = set(targets_by_id)
     detect = _detector(
         core,
         json_path=json_path,
@@ -334,42 +386,76 @@ def compact_run(
         protocol=protocol,
     )
 
-    kept_indices: list[int] = []
-    for idx in range(raw_count - 1, -1, -1):
-        if not remaining:
-            # Everything is already covered by a later (kept) vector; every
-            # earlier vector is redundant.
-            break
-        detected = detect(vectors.vectors[idx], remaining)
-        if visible is not None:
-            detected = visible(vectors.vectors[idx], set(detected) & remaining)
-        newly = [fid for fid in sorted(detected) if fid in remaining]
-        if newly:
-            kept_indices.append(idx)
-            remaining.difference_update(newly)
-    kept_indices.sort()
-    if q_stems is not None and remaining & q_stems.fault_ids:
-        viewed = len(kept_indices)
-        kept_indices, uncredited = _keep_q_stem_credits(
-            vectors.vectors,
-            kept_indices,
-            remaining & q_stems.fault_ids,
-            possible_ids,
-            q_stems,
-            visible,
+    def select(
+        candidates: list[dict[str, bool]],
+    ) -> tuple[list[int], list[tuple[dict[str, bool], set[int]]]]:
+        """The candidates the reverse pass keeps, as sorted indices, and what it
+        keeps each of them for on the view, latest first."""
+        remaining = set(targets_by_id)
+        kept: list[int] = []
+        kept_for: list[tuple[dict[str, bool], set[int]]] = []
+        for idx in range(len(candidates) - 1, -1, -1):
+            if not remaining:
+                # Everything is already covered by a later (kept) vector; every
+                # earlier vector is redundant.
+                break
+            detected = detect(candidates[idx], remaining)
+            if visible is not None:
+                detected = visible(candidates[idx], set(detected) & remaining)
+            newly = set(detected) & remaining
+            if newly:
+                kept.append(idx)
+                kept_for.append((candidates[idx], newly))
+                remaining -= newly
+        kept.sort()
+        if q_stems is not None and remaining & q_stems.fault_ids:
+            viewed = len(kept)
+            kept, uncredited = _keep_q_stem_credits(
+                candidates,
+                kept,
+                remaining & q_stems.fault_ids,
+                possible_ids,
+                q_stems,
+                visible,
+            )
+            if len(kept) > viewed:
+                log.info(
+                    "compact  +%d vectors for scan flops' Q-stem credits the view "
+                    "doesn't show",
+                    len(kept) - viewed,
+                )
+            if uncredited:
+                log.warning(
+                    "compact  %d scan flops' Q-stem credits are reproduced by no "
+                    "vector",
+                    len(uncredited),
+                )
+        return kept, kept_for
+
+    candidates = list(vectors.vectors)
+    kept_indices, kept_for = select(candidates)
+    if merge and len(kept_for) > 1:
+        merged = _merged_vectors(
+            core,
+            detect,
+            kept_for,
+            json_path=json_path,
+            cell_map_path=cell_map_path,
+            input_order=input_order,
+            targets_by_id=targets_by_id,
+            unsupported=unsupported,
+            blackbox_instances=blackbox_instances,
+            pack_orders=pack_orders,
+            threads=threads,
         )
-        if len(kept_indices) > viewed:
-            log.info(
-                "compact  +%d vectors for scan flops' Q-stem credits the view "
-                "doesn't show",
-                len(kept_indices) - viewed,
-            )
-        if uncredited:
-            log.warning(
-                "compact  %d scan flops' Q-stem credits are reproduced by no vector",
-                len(uncredited),
-            )
-    kept_vectors = [vectors.vectors[i] for i in kept_indices]
+        with_merged, _ = select([*candidates, *merged])
+        log.info(
+            "compact  merging: %d -> %d vectors", len(kept_indices), len(with_merged)
+        )
+        if len(with_merged) < len(kept_indices):
+            candidates += merged
+            kept_indices = with_merged
+    kept_vectors = [candidates[i] for i in kept_indices]
     if kept_out is not None:
         kept_out[:] = kept_indices
 

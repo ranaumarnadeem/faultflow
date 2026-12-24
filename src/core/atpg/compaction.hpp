@@ -52,6 +52,17 @@ XDetections detect_with_vector_x(const std::string& json_path,
                                  const std::string& unsupported_policy,
                                  const std::vector<std::string>& blackbox_instances = {});
 
+// Per vector (`patterns`: one 0/1 character per input of `input_order`), the inputs it
+// needs to detect its `targets`, as positions in input_order: any values on the others
+// keep every detection (faultflow::needed_inputs). `threads` vectors at a time (0: one per
+// hardware thread). No DB access.
+std::vector<std::vector<uint32_t>> needed_inputs(
+    const std::string& json_path, const std::string& cell_map_path,
+    const std::vector<std::string>& patterns, const std::vector<std::string>& input_order,
+    const std::vector<std::vector<FaultTarget>>& targets,
+    const std::string& unsupported_policy,
+    const std::vector<std::string>& blackbox_instances = {}, int threads = 0);
+
 // Two-frame (transition) analogue of detect_with_vector: simulate one
 // launch/capture PAIR against pre-resolved fault targets via the qualified
 // two-frame transition sim. No DB access. See detect_with_vector for when to

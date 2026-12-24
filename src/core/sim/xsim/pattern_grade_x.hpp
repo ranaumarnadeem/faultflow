@@ -28,4 +28,13 @@ XFirstDetections first_detections_x(const CompiledSimGraph& cg,
                                     const std::vector<TestVector>& launch,
                                     const std::set<int>& unknown, int sim_threads);
 
+// The positions in `inputs` (Yosys net ids of primary inputs) whose value `vector` needs
+// to definitely detect every one of `faults` (stuck-at): with any values on the others it
+// still does. Every position when it doesn't as it is, or for a graph without
+// CompiledSimGraph::gate_depth. Three-valued, so it may name an input a two-valued check
+// of both its values would let go.
+std::vector<uint32_t> needed_inputs(const CompiledSimGraph& cg,
+                                    const std::vector<CompactFault>& faults,
+                                    const TestVector& vector, const std::vector<int>& inputs);
+
 }  // namespace faultflow
