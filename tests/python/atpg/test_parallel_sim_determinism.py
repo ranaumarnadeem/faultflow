@@ -105,14 +105,37 @@ threshold = 100.0
     }
 
 
-def test_resolve_sim_threads_contract() -> None:
+def test_resolve_sim_threads_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     import os
 
+    monkeypatch.delenv("FAULTFLOW_MAX_THREADS", raising=False)
     assert resolve_sim_threads(1) == 1
     assert resolve_sim_threads(4) == 4
     auto = resolve_sim_threads(0)
     assert auto == max(1, (os.cpu_count() or 1) - 2)
     assert auto >= 1
+
+
+@pytest.mark.unit
+def test_faultflow_max_threads_caps_auto_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FAULTFLOW_MAX_THREADS caps the auto count (sim_threads = 0) and leaves an
+    explicit count alone: a test that sets 4 threads on purpose keeps them."""
+    import os
+
+    from faultflow.config import ConfigError
+
+    auto = max(1, (os.cpu_count() or 1) - 2)
+    monkeypatch.setenv("FAULTFLOW_MAX_THREADS", "1")
+    assert resolve_sim_threads(0) == 1
+    assert resolve_sim_threads(4) == 4
+    monkeypatch.setenv("FAULTFLOW_MAX_THREADS", "1000")
+    assert resolve_sim_threads(0) == auto
+    monkeypatch.setenv("FAULTFLOW_MAX_THREADS", " ")
+    assert resolve_sim_threads(0) == auto
+    for bad in ("0", "-2", "two"):
+        monkeypatch.setenv("FAULTFLOW_MAX_THREADS", bad)
+        with pytest.raises(ConfigError, match="FAULTFLOW_MAX_THREADS"):
+            resolve_sim_threads(0)
 
 
 def test_sim_threads_defaults_to_auto(tmp_path: Path) -> None:

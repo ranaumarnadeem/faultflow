@@ -400,11 +400,25 @@ def resolve_sim_threads(sim_threads: int) -> int:
     """Resolve a configured sim_threads value to a concrete worker count.
 
     1 (or any positive N) is taken literally; 0 means auto-detect, leaving two
-    logical CPUs as headroom for the main loop / SAT waves. Always >= 1.
+    logical CPUs as headroom for the main loop / SAT waves, and at most
+    FAULTFLOW_MAX_THREADS when that is set (a shared machine, or test workers
+    running side by side). Always >= 1.
     """
     if sim_threads > 0:
         return sim_threads
-    return max(1, (os.cpu_count() or 1) - 2)
+    auto = max(1, (os.cpu_count() or 1) - 2)
+    cap = os.environ.get("FAULTFLOW_MAX_THREADS", "").strip()
+    if not cap:
+        return auto
+    try:
+        limit = int(cap)
+    except ValueError:
+        limit = 0
+    if limit < 1:
+        raise ConfigError(
+            f"FAULTFLOW_MAX_THREADS={cap!r} isn't a thread count: give 1 or more"
+        )
+    return min(auto, limit)
 
 
 @dataclass(frozen=True)
