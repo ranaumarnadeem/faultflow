@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -69,6 +70,25 @@ def cache_dir(explicit: Path | str | None = None) -> Path:
         return Path(explicit)
     base = os.environ.get("XDG_CACHE_HOME")
     return (Path(base) if base else Path.home() / ".cache") / "faultflow" / "pdk"
+
+
+def _tmp_name(path: Path) -> Path:
+    """A temp file next to ``path`` no other process picks: tests (and runs)
+    share the cache, so a fixed ``.tmp`` name let one process replace another's
+    half-written file."""
+    return path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` by a rename: a reader sees the old file or the
+    new one, never part of one. Two writers write the same content, so the last
+    one winning is fine."""
+    tmp = _tmp_name(path)
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def ciel_family(pdk: str) -> str:
@@ -224,10 +244,16 @@ def resolve_library(
     if not (cell_map.exists() and report.exists()):
         from faultflow.pdk.command import cell_map_command
 
-        tmp_map, tmp_report = cell_map.with_suffix(".tmp"), report.with_suffix(".tmp")
-        cell_map_command(liberty, tmp_map, report=tmp_report, companions=companions)
-        tmp_report.replace(report)
-        tmp_map.replace(cell_map)
+        tmp_map, tmp_report = _tmp_name(cell_map), _tmp_name(report)
+        try:
+            cell_map_command(
+                liberty, tmp_map, report=tmp_report, companions=companions
+            )
+            tmp_report.replace(report)
+            tmp_map.replace(cell_map)
+        finally:
+            tmp_map.unlink(missing_ok=True)
+            tmp_report.unlink(missing_ok=True)
     models = out / f"{library}-{pdk}-models.v"
     verilog = base / "verilog"
     cells = verilog / f"{library}.v"
@@ -256,7 +282,7 @@ def resolve_library(
         not models.exists()
         or models.read_text(encoding="utf-8", errors="replace") != text
     ):
-        models.write_text(text, encoding="utf-8")
+        _write_atomic(models, text)
     listed = json.loads(report.read_text(encoding="utf-8"))
     dont_use = tuple(sorted({str(r["cell"]) for r in listed}))
     return ResolvedLibrary(
@@ -338,7 +364,5 @@ def combine_libraries(
     cell_map, models = out / f"{stem}.json", out / f"{stem}-models.v"
     for path, content in ((cell_map, map_text), (models, models_text)):
         if not path.exists():
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(content, encoding="utf-8")
-            tmp.replace(path)
+            _write_atomic(path, content)
     return cell_map, models

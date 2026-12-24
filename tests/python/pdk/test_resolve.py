@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -220,3 +222,70 @@ def test_liberty_files_are_found_by_either_naming_and_the_named_supply_wins(
     (hd / "sky130_fd_sc_hdll__tt_025C_1v80.lib").touch()
     with pytest.raises(PdkError, match="no Liberty"):
         _corner(hd, "sky130_fd_sc_hd", None)
+
+
+def _resolve_racing(root: str, cache: str, start: Any, errors: Any) -> None:
+    import time
+
+    import faultflow.pdk.command as command
+
+    def slow_cell_map(liberty: Path, out: Path, *, report: Path, **_: Any) -> None:
+        out.write_text('{"x_*": {"node_type": "GATE"}}\n', encoding="utf-8")
+        time.sleep(0.2)  # the window two processes once raced in
+        report.write_text("[]\n", encoding="utf-8")
+
+    command.cell_map_command = slow_cell_map  # type: ignore[assignment]
+    start.wait()
+    try:
+        resolve_library("fakeA", "fake_sc", root=root, cache=cache)
+    except Exception as exc:  # noqa: BLE001 - reported to the parent
+        errors.put(repr(exc))
+
+
+@pytest.mark.unit
+def test_processes_resolving_one_library_at_once_share_the_cache(
+    tmp_path: Path,
+) -> None:
+    """pytest-xdist workers resolve the same library into one cache: each writes
+    its own temp files and renames them, so none fails and the files are whole."""
+    import multiprocessing
+
+    lib = tmp_path / "pdk/fakeA/libs.ref/fake_sc"
+    (lib / "lib").mkdir(parents=True)
+    (lib / "verilog").mkdir()
+    (lib / "lib/fake_sc__tt_025C_1v80.lib").write_text(
+        'library (fake_sc) {\n  cell ("x_1") { }\n}\n', encoding="utf-8"
+    )
+    (lib / "verilog/fake_sc.v").write_text(
+        "module x_1 (A, Y); input A; output Y; assign Y = A; endmodule\n",
+        encoding="utf-8",
+    )
+    cache = tmp_path / "cache"
+    ctx = multiprocessing.get_context("fork")
+    for _ in range(3):
+        shutil.rmtree(cache, ignore_errors=True)
+        start, errors = ctx.Event(), ctx.Queue()
+        procs = [
+            ctx.Process(
+                target=_resolve_racing,
+                args=(str(tmp_path / "pdk"), str(cache), start, errors),
+            )
+            for _ in range(4)
+        ]
+        for proc in procs:
+            proc.start()
+        start.set()
+        for proc in procs:
+            proc.join(30)
+        assert all(proc.exitcode == 0 for proc in procs)
+        assert errors.empty(), errors.get()
+        assert not list(cache.glob("*.tmp"))
+        names = sorted(p.name for p in cache.iterdir())
+        assert len(names) == 3, names  # the map, its report, the models
+        texts = {p.name: p.read_text(encoding="utf-8") for p in cache.iterdir()}
+        report = next(n for n in names if n.endswith(".report.json"))
+        models = next(n for n in names if n.endswith("-models.v"))
+        cell_map = next(n for n in names if n not in (report, models))
+        assert texts[report] == "[]\n"
+        assert texts[cell_map] == '{"x_*": {"node_type": "GATE"}}\n'
+        assert texts[models].rstrip().endswith("endmodule")
