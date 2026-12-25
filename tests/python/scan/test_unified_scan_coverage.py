@@ -1398,10 +1398,11 @@ def _with_fake_compaction(scan_ctx: ScanPipelineContext) -> ScanPipelineContext:
 
 @pytest.mark.unit
 def test_build_scan_pipeline_context_populates_compaction_map(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from faultflow.config import CompactionConfig
 
+    monkeypatch.chdir(tmp_path)
     cfg, _atpg_view, generic, scan_ctx, _fp = _tiny_dff_scan_workspace(tmp_path)
     # Compaction disabled by default (the workspace config has no
     # [compaction] section) -- confirm the no-op case first.

@@ -9,18 +9,19 @@ import faultflow.runner.runner as runner_mod
 
 @pytest.mark.integration
 @pytest.mark.slow
-def test_c17_native_progressive_sim_flow() -> None:
+def test_c17_native_progressive_sim_flow(tmp_path: Path) -> None:
     if runner_mod._load_core() is None:
         pytest.skip("C++ extension _faultflow_core is required")
     if not Path("tests/benchmarks/iscas85/synth_sky130/c17.json").exists():
         pytest.skip("c17 netlist missing")
 
     cfg = Path("config.ofs.example")
-    Path("output/c17/.faultflow/faultflow.sqlite").unlink(missing_ok=True)
-
-    assert main(["sim", "--top", "c17", "-c", str(cfg), "--purge", "--clean"]) == 0
-    assert Path("output/c17/coverage.rpt").exists()
-    report_path = Path("output/c17/.faultflow/intermediate/coverage_report.json")
+    # Never the checkout's own output/c17: --clean would wipe the user's campaign.
+    out = tmp_path / "output"
+    args = ["sim", "--top", "c17", "-c", str(cfg), "--purge", "--clean"]
+    assert main([*args, "--set", f"design.output_root={out}"]) == 0
+    assert (out / "c17/coverage.rpt").exists()
+    report_path = out / "c17/.faultflow/intermediate/coverage_report.json"
     assert report_path.exists()
 
     report = json.loads(report_path.read_text(encoding="utf-8"))

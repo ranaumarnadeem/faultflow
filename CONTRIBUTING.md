@@ -42,9 +42,14 @@ cmake --build build -- -j2
 # C++ unit tests
 ctest --test-dir build --output-on-failure
 
-# Python deps + tests (in a virtual environment)
+# Python dependencies (in a virtual environment)
 pip install -r requirements-dev.txt
-PYTHONPATH=. venv/bin/pytest tests/python -q
+
+# Before a pull request: the smoke tier (every unit test, about a minute)
+PYTHONPATH=. venv/bin/pytest tests/python -q -m smoke
+
+# The full suite, which must pass before a merge (options: tests/README.md)
+PYTHONPATH=. venv/bin/pytest tests/python -q -n 5 --dist loadfile
 ```
 
 The C++ core requires CaDiCaL, SQLiteCpp, and pybind11 to be available; see

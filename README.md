@@ -196,7 +196,8 @@ cmake --build build -- -j2
 
 ```bash
 ctest --test-dir build --output-on-failure
-PYTHONPATH=. venv/bin/pytest tests/python -q
+PYTHONPATH=. venv/bin/pytest tests/python -q -m smoke              # about a minute
+PYTHONPATH=. venv/bin/pytest tests/python -q -n 5 --dist loadfile  # the full suite
 ```
 
 ## Nix

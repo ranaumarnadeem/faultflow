@@ -1,3 +1,4 @@
+import os
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -42,6 +43,13 @@ def require_cpp_core() -> None:
 
 
 def pytest_configure(config):
+    # Under pytest-xdist each worker gets its share of the CPUs for auto grading
+    # threads (sim_threads = 0), so N workers don't each start cpu_count - 2.
+    # Set here, before any test reads it; ff.py subprocesses inherit it.
+    workers = os.environ.get("PYTEST_XDIST_WORKER_COUNT")
+    if workers and not os.environ.get("FAULTFLOW_MAX_THREADS"):
+        cpus = os.cpu_count() or 1
+        os.environ["FAULTFLOW_MAX_THREADS"] = str(max(1, cpus // int(workers)))
     config.addinivalue_line("markers", "unit: fast, no external tools")
     config.addinivalue_line(
         "markers", "golden: requires GoldenRefSim, no external tools"
@@ -50,3 +58,18 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "slow: benchmark circuits, >30s")
     config.addinivalue_line("markers", "verification: vector verification gate")
     config.addinivalue_line("markers", "sequential: sequential feature")
+    config.addinivalue_line(
+        "markers", "smoke: the pre-PR tier, every unit test but _NOT_SMOKE"
+    )
+
+
+# Unit tests left out of the smoke tier (pytest -m smoke), by node id: add one here
+# when it grows past a few seconds. The slowest unit test measured 4.3 s
+# (2026-12-24), so the list starts empty.
+_NOT_SMOKE: frozenset[str] = frozenset()
+
+
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        if item.get_closest_marker("unit") and item.nodeid not in _NOT_SMOKE:
+            item.add_marker(pytest.mark.smoke)

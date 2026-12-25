@@ -147,7 +147,10 @@ max_rounds = 3
     return cfg, atpg_view, scan_ctx, fp, pseudo_port_map
 
 
-def test_build_los_couples_single_ff_chain(tmp_path: Path) -> None:
+def test_build_los_couples_single_ff_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
     _cfg, _view, _ctx, _fp, pseudo_port_map = _los_scan_workspace(tmp_path)
     couple_ports, head_ports, head_by_chain = build_los_couples(pseudo_port_map)
     # One FF -> a single chain head, no couples (no predecessor).

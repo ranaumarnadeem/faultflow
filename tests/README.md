@@ -112,6 +112,9 @@ Available markers for test organization and selective execution:
 - `slow` — benchmark circuits or long-running operations (>30 seconds)
 - `verification` — vector verification gate tests (iverilog)
 - `sequential` — sequential circuit feature tests (Phase 2.5+)
+- `smoke`: the pre-PR tier. Every `unit` test except the ids in `conftest.py`'s
+  `_NOT_SMOKE` (unit tests that grew past a few seconds). `conftest.py` assigns it;
+  don't add it to a test by hand.
 
 #### `cli/`
 Shell and CLI command tests:
@@ -214,6 +217,26 @@ cmake --build build -- -j4
 All dev tool commands must run in WSL (see project CLAUDE.md for WSL-only policy).
 
 ### Python Tests
+
+Before a pull request, run the smoke tier (about a minute, serially):
+
+```bash
+wsl -e bash -c "cd /mnt/c/Users/Potato/Desktop/faultflow && source venv/bin/activate && pytest tests/python/ -m smoke -q"
+```
+
+Run it serially: on a tier this short, each pytest-xdist worker's collection costs
+more than it saves (`-n auto` measured about three times slower). The full suite
+stays the merge bar.
+
+Run the full suite in parallel (pytest-xdist, from `requirements-dev.txt`). Use
+`--dist loadfile`: a file's tests share module fixtures. About half the CPUs is a
+good worker count; each worker's auto grading threads are capped to its share of
+the CPUs (`FAULTFLOW_MAX_THREADS`, set by `conftest.py`). The heaviest
+tests peak at about 3.5 GB each:
+
+```bash
+wsl -e bash -c "cd /mnt/c/Users/Potato/Desktop/faultflow && source venv/bin/activate && pytest tests/python/ -q -n 5 --dist loadfile"
+```
 
 Run all tests (unit + integration):
 
@@ -376,7 +399,7 @@ wsl -e bash -c "cd /mnt/c/Users/Potato/Desktop/faultflow && source venv/bin/acti
 ### Python Packages
 
 Listed in project dependencies; installed via `pip install -e .` in the venv:
-- pytest, pytest-cov — test runner and coverage
+- pytest, pytest-cov, pytest-xdist — test runner, coverage, parallel runs
 - click — CLI testing
 - pyyaml — config and vector I/O
 - rich — output formatting
@@ -398,6 +421,10 @@ Linked by CMake; headers in `src/core/`:
 - Each test should be independent; avoid shared mutable state
 - Use fixtures to set up clean state (via `conftest.py`)
 - Clean up artifacts (databases, temp files) in teardown
+- Write under `tmp_path` only. A campaign's default output folder is `output/` in the
+  current directory, so a test that starts one sets `[design] output_root` or calls
+  `monkeypatch.chdir(tmp_path)`; otherwise it overwrites the user's own results, and
+  two workers can clash. `git status` won't show it, as `output/` is ignored
 
 ### Clarity
 
@@ -407,7 +434,7 @@ Linked by CMake; headers in `src/core/`:
 
 ### Performance
 
-- Mark slow tests (>30 seconds) with `@pytest.mark.slow` so they can be skipped in CI
+- Mark slow tests (>30 seconds) with `@pytest.mark.slow` so `-m 'not slow'` skips them
 - Use C++ Golden Reference Simulator for correctness; only verify against external tools when necessary
 - Pre-synthesize benchmark circuits; never synthesize on-the-fly in tests
 
@@ -419,10 +446,8 @@ Linked by CMake; headers in `src/core/`:
 
 ## CI/CD Integration
 
-Tests are run on each commit via GitHub Actions (see `.github/workflows/`):
+GitHub Actions (`.github/workflows/nix.yml`) runs `nix flake check` on every pull
+request and every push to `main` or `dev`. It runs the full Catch2 suite and the full
+Python suite (`-n 4 --dist loadfile`); no tier is left out.
 
-- **Quick checks** (unit tests, no external tools) — run on every PR
-- **Integration tests** — run nightly or on manual trigger
-- **Benchmarks** — track performance trends
-
-The CI environment has Yosys, iverilog, and Quaigh pre-installed; local development should match this setup.
+The CI environment has Yosys and iverilog, but not Quaigh.

@@ -73,6 +73,7 @@ Registered in `tests/python/conftest.py`:
 | `slow` | Benchmark circuits or long-running operations (>30s) |
 | `verification` | Vector-verification-gate tests (iverilog) |
 | `sequential` | Sequential-circuit feature tests |
+| `smoke` | The pre-PR tier: every `unit` test except those `conftest.py` leaves out as too slow |
 
 ## Coverage targets
 
@@ -107,12 +108,19 @@ cmake --build build -- -j4
 Python:
 
 ```bash
-pytest tests/python/ -v                          # everything
+pytest tests/python/ -m smoke -q                  # before a PR, about a minute
+pytest tests/python/ -q -n 5 --dist loadfile      # everything, in parallel
+pytest tests/python/ -v                          # everything, one test at a time
 pytest tests/python/ -m 'not slow' -v             # skip slow benchmarks
 pytest tests/python/scan/ -v                      # one subsystem
 pytest tests/python/ -k 'collapsing' -v           # by name pattern
 pytest tests/python/ --cov=faultflow --cov-report=html
 ```
+
+For a parallel run, use about half your CPUs as workers, and allow for the heaviest
+tests, which peak at about 3.5 GB each. `--dist loadfile` keeps a file's tests on one
+worker, since they share fixtures. Run the smoke tier without `-n`: it is so short
+that starting the workers takes longer than the tests.
 
 C++:
 
@@ -150,7 +158,7 @@ flowchart TD
     B --> C[build faultflow-core + pinned CaDiCaL 1.7.4]
     C --> D[regenerate ISCAS benchmark netlists via Yosys]
     D --> E["Catch2: ctest (201/201)"]
-    D --> F["pytest: tests/python/"]
+    D --> F["pytest: tests/python/, 4 workers"]
     E --> G{both green?}
     F --> G
     G -- yes --> H([check passes])

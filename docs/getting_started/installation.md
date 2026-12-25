@@ -121,7 +121,7 @@ faultflow itself yet). Create a virtual environment and install the dependencies
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt        # runtime (jsonschema)
-pip install -r requirements-dev.txt    # adds pytest, black, flake8, mypy, Semi-ATE-STIL
+pip install -r requirements-dev.txt    # adds pytest, pytest-xdist, black, flake8, mypy, Semi-ATE-STIL
 ```
 
 ```{note}
@@ -162,7 +162,8 @@ Run the C++ unit tests and (optionally) the Python tests:
 
 ```bash
 ctest --test-dir build --output-on-failure
-PYTHONPATH=. venv/bin/pytest tests/python -q
+PYTHONPATH=. venv/bin/pytest tests/python -q -m smoke              # about a minute
+PYTHONPATH=. venv/bin/pytest tests/python -q -n 5 --dist loadfile  # the full suite
 ```
 
 Then run the bundled `c17` benchmark end to end:

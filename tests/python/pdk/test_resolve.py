@@ -261,7 +261,7 @@ def test_processes_resolving_one_library_at_once_share_the_cache(
         encoding="utf-8",
     )
     cache = tmp_path / "cache"
-    ctx = multiprocessing.get_context("fork")
+    ctx = multiprocessing.get_context("spawn")
     for _ in range(3):
         shutil.rmtree(cache, ignore_errors=True)
         start, errors = ctx.Event(), ctx.Queue()

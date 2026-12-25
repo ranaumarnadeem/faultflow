@@ -109,7 +109,8 @@ def _context(
     source.write_text(json.dumps(_ring_json(n_ffs)) + "\n", encoding="utf-8")
     cfg_path = tmp_path / "config.ofs"
     cfg_path.write_text(
-        f"[design]\nnetlist = {source}\ncell_lib = {CELL_MAP}\n\n"
+        f"[design]\nnetlist = {source}\ncell_lib = {CELL_MAP}\n"
+        f"output_root = {tmp_path / 'output'}\n\n"
         f"[scan]\nchains = {chains}\n",
         encoding="utf-8",
     )

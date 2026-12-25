@@ -99,6 +99,7 @@
           ++ (with ps; [
             pytest
             pytest-cov
+            pytest-xdist
             black
             flake8
             mypy
@@ -232,8 +233,11 @@
               # With FAULTFLOW_REQUIRE_WARPTAP=1 a test that needs warptap fails
               # instead of skipping when it can't import it, and with
               # FAULTFLOW_REQUIRE_BOUNDARY=1 so does a boundary-scan test.
+              # Four workers, the CPUs of a GitHub runner. Not -n auto: on a machine
+              # with more cores, one worker each could run out of memory (the
+              # heaviest tests peak at about 3.5 GB).
               PYTHONPATH=.:${warptap}/src FAULTFLOW_REQUIRE_WARPTAP=1 \
-                FAULTFLOW_REQUIRE_BOUNDARY=1 pytest tests/python -q
+                FAULTFLOW_REQUIRE_BOUNDARY=1 pytest tests/python -q -n 4 --dist loadfile
 
               runHook postCheck
             '';

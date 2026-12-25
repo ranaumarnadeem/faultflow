@@ -29,11 +29,14 @@ endmodule
 
 
 @pytest.mark.integration
-def test_the_x_replay_compares_every_bit_of_a_bus_output(tmp_path: Path) -> None:
+def test_the_x_replay_compares_every_bit_of_a_bus_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from faultflow.runner.runner import _load_core
 
     if shutil.which("yosys") is None or _load_core() is None:
         pytest.skip("needs Yosys on PATH and the C++ core")
+    monkeypatch.chdir(tmp_path)
     cfg, patterns = campaign(tmp_path, BQ, "stuck_at", "loc")
     assert protocol(cfg, "bq", intest=False).outputs == ["q[0]", "q[1]"]
     assert not_reproduced(cfg, "bq", patterns, "stuck_at", "loc", False) == []

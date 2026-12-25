@@ -32,6 +32,7 @@ def _cfg_with_cell_lib(tmp_path: Path, cell_lib: Path):
 [design]
 netlist = {source}
 cell_lib = {cell_lib}
+output_root = {tmp_path / 'output'}
 [simulation]
 unsupported_cells = fail
 """.strip() + "\n",
