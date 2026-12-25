@@ -10,7 +10,7 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field, replace
 from multiprocessing import get_context
 from pathlib import Path
-from typing import Any, Callable, Collection, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Sequence
 
 from faultflow.atpg import VectorSet
 from faultflow.config import (
@@ -111,6 +111,9 @@ from faultflow.scan.x_mask import (
 from faultflow.testpoint.preflight import PreflightData, run_preflight
 from faultflow.wrap.sides import decoupled, tap_boundary_sites
 from faultflow.wrap.wsp import wsp_sites
+
+if TYPE_CHECKING:
+    from faultflow.runner.compaction import _FaultTarget
 
 log = logging.getLogger(__name__)
 
@@ -4276,48 +4279,17 @@ def _grade_launch_candidate(
             head_bits=head_bits,
             possible_out=possible_out if possible_out is not None else set(),
         )
-    materialized_launch = _materialize_reduced_outputs(
+    scan_pattern, _ = _launch_scan_pattern(
         core,
+        scan_ctx,
         reduced_json_path,
         reduced_cell_map,
         vector,
         input_order,
-        scan_ctx.functional_output_order,
-        scan_ctx.pseudo_port_map,
         unsupported,
+        launch_mode,
+        head_bits,
     )
-    if is_los:
-        capture_vector = _derive_los_capture(
-            vector,
-            head_bits,
-            scan_ctx.pseudo_port_map,
-            len(scan_ctx.capture_sets),
-        )
-    else:
-        capture_vector = _derive_loc_capture(
-            materialized_launch, vector, scan_ctx.pseudo_port_map
-        )
-    reduced_expectation = _materialize_reduced_outputs(
-        core,
-        reduced_json_path,
-        reduced_cell_map,
-        capture_vector,
-        input_order,
-        scan_ctx.functional_output_order,
-        scan_ctx.pseudo_port_map,
-        unsupported,
-    )
-    serialize_input = dict(vector)
-    for entry in scan_ctx.pseudo_port_map.values():
-        serialize_input[str(entry["ppo_port"])] = bool(
-            reduced_expectation.get(str(entry["ppo_port"]), False)
-        )
-    scan_pattern = _serialize(scan_ctx, serialize_input)
-    if scan_ctx.decompressor is not None:
-        scan_pattern = _decompressed(
-            scan_ctx, vector, scan_pattern, head_bits if is_los else {}
-        )
-
     sim_ids: list[int] = []
     specs: list[tuple[int, int]] = []
     for fault_id in fault_ids:
@@ -4395,48 +4367,17 @@ def _grade_launch_candidate_x(
     pipeline builds it (a LOC capture's unknown pseudo-inputs, the capture
     frame's unknown outputs don't-care), graded by the X protocol. Returns the
     definite detections; the possible ones go to `possible_out`."""
-    materialized_launch, launch_unknown = _materialize_reduced_outputs_x(
+    scan_pattern, unknown_outputs = _launch_scan_pattern(
         core,
+        scan_ctx,
         reduced_json_path,
         reduced_cell_map,
         vector,
         input_order,
-        scan_ctx.functional_output_order,
-        scan_ctx.pseudo_port_map,
         unsupported,
+        "los" if is_los else "loc",
+        head_bits,
     )
-    capture_unknown: frozenset[str] = frozenset()
-    if is_los:
-        capture_vector = _derive_los_capture(
-            vector, head_bits, scan_ctx.pseudo_port_map
-        )
-    else:
-        capture_vector = _derive_loc_capture(
-            materialized_launch, vector, scan_ctx.pseudo_port_map
-        )
-        capture_unknown = _loc_capture_unknown(launch_unknown, scan_ctx.pseudo_port_map)
-    reduced_expectation, unknown_outputs = _materialize_reduced_outputs_x(
-        core,
-        reduced_json_path,
-        reduced_cell_map,
-        capture_vector,
-        input_order,
-        scan_ctx.functional_output_order,
-        scan_ctx.pseudo_port_map,
-        unsupported,
-        capture_unknown,
-        launch_vector=vector,
-    )
-    serialize_input = dict(vector)
-    for entry in scan_ctx.pseudo_port_map.values():
-        ppo = entry.get("ppo_port")
-        if ppo is not None:
-            serialize_input[str(ppo)] = bool(reduced_expectation.get(str(ppo), False))
-    scan_pattern = _serialize(scan_ctx, serialize_input, unknown_outputs)
-    if scan_ctx.decompressor is not None:
-        scan_pattern = _decompressed(
-            scan_ctx, vector, scan_pattern, head_bits if is_los else {}
-        )
     sim_ids: list[int] = []
     specs: list[tuple[int, int]] = []
     for fault_id in fault_ids:
@@ -4488,6 +4429,229 @@ def _grade_launch_candidate_x(
     return set(seen)
 
 
+def _launch_capture(
+    core: Any,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    vector: dict[str, bool],
+    input_order: list[str],
+    unsupported: str,
+    launch_mode: str,
+    head_bits: dict[int, bool],
+) -> tuple[dict[str, bool], frozenset[str]]:
+    """The capture frame a launch vector (V1) leads to, as the forward pass derives
+    it, and its inputs the launch leaves unknown (the X engine's LOC capture; none
+    otherwise)."""
+    if launch_mode == "los":
+        capture = _derive_los_capture(
+            vector, head_bits, scan_ctx.pseudo_port_map, len(scan_ctx.capture_sets)
+        )
+        return capture, frozenset()
+    launched, unknown = _vector_outputs(
+        core,
+        scan_ctx,
+        reduced_json_path,
+        reduced_cell_map,
+        vector,
+        input_order,
+        unsupported,
+    )
+    return (
+        _derive_loc_capture(launched, vector, scan_ctx.pseudo_port_map),
+        _loc_capture_unknown(unknown, scan_ctx.pseudo_port_map),
+    )
+
+
+def _launch_scan_pattern(
+    core: Any,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    vector: dict[str, bool],
+    input_order: list[str],
+    unsupported: str,
+    launch_mode: str,
+    head_bits: dict[int, bool],
+) -> tuple[ScanPattern, frozenset[str]]:
+    """A launch vector's scan pattern, as the forward pass builds it: loaded with V1,
+    unloading what the capture frame captures; and the outputs that frame leaves
+    unknown (the X engine's; none on the two-valued one)."""
+    capture, capture_unknown = _launch_capture(
+        core,
+        scan_ctx,
+        reduced_json_path,
+        reduced_cell_map,
+        vector,
+        input_order,
+        unsupported,
+        launch_mode,
+        head_bits,
+    )
+    unknown_outputs: frozenset[str] = frozenset()
+    if _x_engine(scan_ctx):
+        captured, unknown_outputs = _materialize_reduced_outputs_x(
+            core,
+            reduced_json_path,
+            reduced_cell_map,
+            capture,
+            input_order,
+            scan_ctx.functional_output_order,
+            scan_ctx.pseudo_port_map,
+            unsupported,
+            capture_unknown,
+            launch_vector=vector,
+        )
+    else:
+        captured = _materialize_reduced_outputs(
+            core,
+            reduced_json_path,
+            reduced_cell_map,
+            capture,
+            input_order,
+            scan_ctx.functional_output_order,
+            scan_ctx.pseudo_port_map,
+            unsupported,
+        )
+    unloaded = {
+        str(entry["ppo_port"]): bool(captured.get(str(entry["ppo_port"]), False))
+        for entry in scan_ctx.pseudo_port_map.values()
+        if entry.get("ppo_port") is not None
+    }
+    pattern = _serialize(scan_ctx, {**vector, **unloaded}, unknown_outputs)
+    if scan_ctx.decompressor is not None:
+        pattern = _decompressed(scan_ctx, vector, pattern, head_bits)
+    chains = range(len(scan_ctx.manifest.get("scan_inputs", [])))
+    launch_scan_in = (
+        {chain: bool(head_bits.get(chain, False)) for chain in chains}
+        if launch_mode == "los"
+        else {}
+    )
+    return (
+        replace(pattern, launch=launch_mode, launch_scan_in=launch_scan_in),
+        unknown_outputs,
+    )
+
+
+def _launch_view_detections(
+    core: Any,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    vector: dict[str, bool],
+    input_order: list[str],
+    unsupported: str,
+    launch_mode: str,
+    head_bits: dict[int, bool],
+    targets: list[tuple[int, int, int]],
+) -> tuple[set[int], set[int]]:
+    """The targets a launch vector and its capture frame detect on the reduced view:
+    definitely, and only possibly (the X engine's; none on the two-valued one)."""
+    capture, capture_unknown = _launch_capture(
+        core,
+        scan_ctx,
+        reduced_json_path,
+        reduced_cell_map,
+        vector,
+        input_order,
+        unsupported,
+        launch_mode,
+        head_bits,
+    )
+    if _x_engine(scan_ctx):
+        found = core.compaction_pair_detections_preloaded_x(
+            reduced_json_path,
+            reduced_cell_map,
+            vector,
+            capture,
+            input_order,
+            targets,
+            unsupported,
+            capture_unknown=sorted(capture_unknown),
+        )
+        definite = set(found["definite"])
+        return definite, set(found["possible"]) - definite
+    detected = core.simulate_transition_tentative_preloaded(
+        reduced_json_path,
+        reduced_cell_map,
+        targets,
+        vector,
+        capture,
+        input_order,
+        unsupported,
+        sim_threads=resolve_sim_threads(scan_ctx.cfg.simulation.sim_threads),
+    )
+    return set(detected), set()
+
+
+def _merged_launches(
+    core: Any,
+    scan_ctx: ScanPipelineContext,
+    reduced_json_path: str,
+    reduced_cell_map: str,
+    input_order: list[str],
+    unsupported: str,
+    contributions: Sequence[tuple[dict[str, bool], set[int]]],
+    targets_by_id: dict[int, _FaultTarget],
+    pack_orders: int,
+) -> list[dict[str, bool]]:
+    """Fewer launch-on-capture vectors for the same detections, as
+    runner.compaction._merged_vectors merges stuck-at ones: each of
+    ``contributions`` (a launch vector and the targets it is kept for) cut to the
+    inputs it needs over both frames, and those that agree merged. Every merge's
+    capture frame is derived anew and the pair simulated on the view; a target the
+    view doesn't show is left out, for the caller's protocol grade to keep."""
+    from faultflow.runner.compaction import (
+        _order_cubes,
+        _pack_cubes,
+        _pattern,
+        _triples,
+    )
+
+    def detect(launch: dict[str, bool], targets: set[int]) -> set[int]:
+        definite, _ = _launch_view_detections(
+            core,
+            scan_ctx,
+            reduced_json_path,
+            reduced_cell_map,
+            launch,
+            input_order,
+            unsupported,
+            "loc",
+            {},
+            _triples(targets, targets_by_id),
+        )
+        return definite
+
+    shown = [(launch, detect(launch, targets)) for launch, targets in contributions]
+    shown = [(launch, targets) for launch, targets in shown if targets]
+    needed = core.compaction_needed_inputs(
+        reduced_json_path,
+        reduced_cell_map,
+        [_pattern(launch, input_order) for launch, _ in shown],
+        input_order,
+        [_triples(targets, targets_by_id) for _, targets in shown],
+        unsupported,
+        threads=resolve_sim_threads(scan_ctx.cfg.simulation.sim_threads),
+        capture_from={
+            str(entry["ppi_port"]): str(entry["ppo_port"])
+            for entry in scan_ctx.pseudo_port_map.values()
+            if entry.get("ppo_port") is not None
+        },
+    )
+    cubes = [
+        {
+            "spec": {input_order[k]: bool(launch.get(input_order[k])) for k in inputs},
+            "vector": launch,
+            "newly": targets,
+        }
+        for (launch, targets), inputs in zip(shown, needed)
+    ]
+    orders = [2, 0, 1, *range(3, pack_orders)][: max(1, pack_orders)]
+    packings = (_pack_cubes(detect, _order_cubes(cubes, order)) for order in orders)
+    return min(packings, key=len)
+
+
 def compact_run_scan_transition(
     core: Any,
     *,
@@ -4502,14 +4666,33 @@ def compact_run_scan_transition(
     unsupported: str,
     launch_mode: str,
     kept_out: list[int] | None = None,
+    launches_out: list[dict[str, bool]] | None = None,
+    merge: bool = False,
+    pack_orders: int = 1,
 ) -> tuple[VectorSet, int, float]:
-    """Reverse-order PROTOCOL-based static compaction of scan transition vectors.
+    """Reverse-order static compaction of scan transition vectors.
 
     Each kept launch (V1) is re-graded against the remaining-undetected detected
-    set via the two-capture scan-protocol sim, so coverage is preserved exactly.
+    set via the two-capture scan-protocol sim, so coverage is preserved exactly;
+    the reduced view says which of them it is worth running for.
     Returns (compacted_vectors, new_run_id, raw_count). ``kept_out``: filled with
-    the indices of the kept vectors in the run, in order."""
-    from faultflow.runner.compaction import _decode, _insert_compacted_run, _pattern
+    the indices of the kept vectors in the run, in order, a merged one's past the
+    last of them; ``launches_out``: with the kept vectors' launch frames.
+    ``merge``: launch-on-capture dynamic compaction. The kept vectors are merged
+    (_merged_launches), then the same reverse pass keeps the set again from the
+    merged vectors and the raw ones, all graded by the protocol: whatever merging
+    lost a raw vector gives back. The smaller of the two sets is written."""
+    if merge and (launch_mode != "loc" or scan_ctx.decompressor is not None):
+        raise RunnerError(
+            "only launch-on-capture patterns loaded without the decompressor merge"
+        )
+    from faultflow.runner.compaction import (
+        _compaction_targets,
+        _decode,
+        _insert_compacted_run,
+        _pattern,
+        _triples,
+    )
 
     input_order = vectors.input_order
     with connect(db_path) as conn:
@@ -4523,6 +4706,7 @@ def compact_run_scan_transition(
             """,
             (campaign_id, run_id),
         ).fetchall()
+        targets_by_id, _ = _compaction_targets(conn, campaign_id, unsupported)
         detected_rows = _detected_fault_rows(conn, campaign_id)
         # The X engine keeps its possible detections too: a possibly detected
         # target is kept by either kind, a detected one by a definite one.
@@ -4538,7 +4722,6 @@ def compact_run_scan_transition(
 
     row_by_id = {row.fault_id: row for row in [*detected_rows, *possible_rows]}
     possible_ids = {row.fault_id for row in possible_rows}
-    remaining: set[int] = set(row_by_id)
     generic_site_index = build_site_key_index(
         core,
         scan_ctx.generic_json,
@@ -4566,11 +4749,8 @@ def compact_run_scan_transition(
         else:
             head_bits_list.append({})
 
-    started = time.perf_counter()
-    kept_indices: list[int] = []
-    for idx in range(raw_count - 1, -1, -1):
-        if not remaining:
-            break
+    def credit(idx: int, fault_ids: Collection[int]) -> set[int]:
+        """Which of these faults launch ``idx`` keeps, by the protocol."""
         possible: set[int] = set()
         detected = _grade_launch_candidate(
             core,
@@ -4580,7 +4760,7 @@ def compact_run_scan_transition(
             generic_cell_map=generic_cell_map,
             vector=launches[idx],
             input_order=input_order,
-            fault_ids=sorted(remaining),
+            fault_ids=sorted(fault_ids),
             row_by_id=row_by_id,
             generic_site_index=generic_site_index,
             unsupported=unsupported,
@@ -4588,13 +4768,93 @@ def compact_run_scan_transition(
             los_head_scan_in=head_bits_list[idx],
             possible_out=possible,
         )
-        newly = (detected | (possible & possible_ids)) & remaining
-        if newly:
-            kept_indices.append(idx)
-            remaining.difference_update(newly)
-    kept_indices.sort()
+        return (detected | (possible & possible_ids)) & set(fault_ids)
+
+    def select() -> tuple[list[int], list[tuple[dict[str, bool], set[int]]]]:
+        """The launches the reverse pass keeps, as sorted indices, and what it keeps
+        each of them for, latest first."""
+        remaining = set(row_by_id)
+        kept: set[int] = set()
+        kept_for: list[tuple[dict[str, bool], set[int]]] = []
+        for idx in range(len(launches) - 1, -1, -1):
+            if not remaining:
+                break
+            shown, maybe = _launch_view_detections(
+                core,
+                scan_ctx,
+                reduced_json_path,
+                reduced_cell_map,
+                launches[idx],
+                input_order,
+                unsupported,
+                launch_mode,
+                head_bits_list[idx],
+                _triples(remaining, targets_by_id),
+            )
+            worth = shown | maybe
+            newly = credit(idx, worth) if worth else set()
+            if newly:
+                kept.add(idx)
+                kept_for.append((launches[idx], newly))
+                remaining -= newly
+        # What the protocol shows where the view doesn't (a scan flop's Q-stem can be):
+        # by a kept launch if one shows it, else by the latest other one that does.
+        latest_first = range(len(launches) - 1, -1, -1)
+        for idx in sorted(latest_first, key=lambda i: i not in kept):
+            if not remaining:
+                break
+            newly = credit(idx, remaining)
+            if newly:
+                kept.add(idx)
+                remaining -= newly
+        if remaining:
+            log.warning(
+                "compact  %d transition credits are reproduced by no launch",
+                len(remaining),
+            )
+        return sorted(kept), kept_for
+
+    started = time.perf_counter()
+    kept_indices, kept_for = select()
+    if merge and len(kept_for) > 1:
+        merged = _merged_launches(
+            core,
+            scan_ctx,
+            reduced_json_path,
+            reduced_cell_map,
+            input_order,
+            unsupported,
+            kept_for,
+            targets_by_id,
+            pack_orders,
+        )
+        for launch in merged:
+            capture, _ = _launch_capture(
+                core,
+                scan_ctx,
+                reduced_json_path,
+                reduced_cell_map,
+                launch,
+                input_order,
+                unsupported,
+                launch_mode,
+                {},
+            )
+            launches.append(launch)
+            captures.append(capture)
+            head_bits_list.append({})
+        with_merged, _ = select()
+        log.info(
+            "compact  merging: %d -> %d scan transition pairs",
+            len(kept_indices),
+            len(with_merged),
+        )
+        if len(with_merged) < len(kept_indices):
+            kept_indices = with_merged
     if kept_out is not None:
         kept_out[:] = kept_indices
+    if launches_out is not None:
+        launches_out[:] = [launches[i] for i in kept_indices]
 
     source = f"compacted_{vectors.source}"
     capture_patterns = [_pattern(captures[i], input_order) for i in kept_indices]

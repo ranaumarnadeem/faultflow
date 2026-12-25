@@ -158,6 +158,7 @@ from faultflow.yosys import run_yosys
 
 if TYPE_CHECKING:
     from faultflow.scan.detection_pipeline import ScanPipelineContext
+    from faultflow.scan.protocol import ScanPattern
 
 log = logging.getLogger(__name__)
 
@@ -4159,19 +4160,22 @@ class Runner:
             # The indices of the vectors compaction keeps, to cut the export to.
             kept: list[int] = []
             merge = self.cfg.atpg.compaction == "dynamic"
+            transition = self.cfg.fault_model.model == "transition"
             if merge and (
-                self.cfg.fault_model.model == "transition"
+                (transition and self.cfg.fault_model.launch == "los")
                 or scan_pipeline_ctx.decompressor is not None
             ):
-                # A merged pair would have to stay a launch and its capture, and a
-                # merged load be one the decompressor can make: neither is done.
+                # A merged load would have to be one the decompressor can make, and a
+                # launch shift's scan-in bits be merged with it: neither is done.
                 log.warning(
-                    "compact  dynamic compaction merges only stuck-at patterns "
-                    "loaded without the decompressor: this run's are only cut in "
-                    "reverse order"
+                    "compact  dynamic compaction merges only stuck-at and "
+                    "launch-on-capture patterns loaded without the decompressor: "
+                    "this run's are only cut in reverse order"
                 )
                 merge = False
-            if self.cfg.fault_model.model == "transition":
+            # What a kept vector loads: itself, or a transition's launch frame.
+            loads: list[dict[str, bool]] = []
+            if transition:
                 # Two-frame scan transition compaction MUST re-grade via the
                 # two-capture protocol sim, not the single-frame engine (which
                 # over-counts and would lose transition coverage).
@@ -4196,6 +4200,9 @@ class Runner:
                     unsupported=self.cfg.simulation.graph_policy,
                     launch_mode=self.cfg.fault_model.launch,
                     kept_out=kept,
+                    launches_out=loads,
+                    merge=merge,
+                    pack_orders=self.cfg.atpg.pack_orders,
                 )
                 raw_vectors_scan = int(raw_vectors_f)
             else:
@@ -4259,12 +4266,11 @@ class Runner:
                     pack_orders=self.cfg.atpg.pack_orders,
                     threads=resolve_sim_threads(self.cfg.simulation.sim_threads),
                 )
+                loads = vectors.vectors
             if export_patterns is not None and raw_vectors_scan > 0:
                 # The ATPG exported every pattern it accepted; a tester applies
                 # the ones compaction kept, and those it merged.
-                merged = [
-                    v for i, v in zip(kept, vectors.vectors) if i >= raw_vectors_scan
-                ]
+                merged = [v for i, v in zip(kept, loads) if i >= raw_vectors_scan]
                 _keep_exported_patterns(
                     export_patterns,
                     kept,
@@ -4343,25 +4349,23 @@ class Runner:
         vectors: Sequence[dict[str, bool]],
         input_order: list[str],
     ) -> list[dict[str, Any]]:
-        """The scan patterns that apply these stuck-at vectors of the reduced view,
-        as the forward pass builds and exports them."""
-        from faultflow.scan.detection_pipeline import _vector_scan_pattern
+        """The scan patterns that apply these vectors of the reduced view (stuck-at
+        ones, or launch-on-capture launch frames), as the forward pass builds and
+        exports them."""
+        from faultflow.scan.detection_pipeline import (
+            _launch_scan_pattern,
+            _vector_scan_pattern,
+        )
         from faultflow.scan.pattern_export import scan_pattern_to_dict
 
-        return [
-            scan_pattern_to_dict(
-                _vector_scan_pattern(
-                    _load_core(),
-                    ctx,
-                    str(view),
-                    cell_map,
-                    vector,
-                    input_order,
-                    self.cfg.simulation.graph_policy,
-                )[0]
-            )
-            for vector in vectors
-        ]
+        def build(vector: dict[str, bool]) -> "ScanPattern":
+            args = (_load_core(), ctx, str(view), cell_map, vector, input_order)
+            policy = self.cfg.simulation.graph_policy
+            if self.cfg.fault_model.model == "transition":
+                return _launch_scan_pattern(*args, policy, "loc", {})[0]
+            return _vector_scan_pattern(*args, policy)[0]
+
+        return [scan_pattern_to_dict(build(vector)) for vector in vectors]
 
     def _access_note(self) -> str:
         """What a scan run's summary says of a run through the compression bypass."""

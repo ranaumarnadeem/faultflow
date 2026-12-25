@@ -672,7 +672,8 @@ std::vector<std::vector<uint32_t>> compaction_needed_inputs_py(
     const std::vector<std::string>& patterns, const std::vector<std::string>& input_order,
     const std::vector<std::vector<std::tuple<int64_t, uint32_t, uint8_t>>>& targets,
     const std::string& unsupported_policy,
-    const std::vector<std::string>& blackbox_instances, int threads) {
+    const std::vector<std::string>& blackbox_instances, int threads,
+    const std::optional<std::map<std::string, std::string>>& capture_from) {
   std::vector<std::vector<atpg::FaultTarget>> per_pattern;
   per_pattern.reserve(targets.size());
   for (const auto& triples : targets) {
@@ -680,7 +681,8 @@ std::vector<std::vector<uint32_t>> compaction_needed_inputs_py(
   }
   py::gil_scoped_release release;
   return atpg::needed_inputs(json_path, cell_map_path, patterns, input_order, per_pattern,
-                             unsupported_policy, blackbox_instances, threads);
+                             unsupported_policy, blackbox_instances, threads,
+                             capture_from);
 }
 
 py::list compaction_pair_detections_preloaded_py(
@@ -1984,7 +1986,8 @@ PYBIND11_MODULE(_faultflow_core, m) {
   m.def("compaction_needed_inputs", &faultflow::compaction_needed_inputs_py,
         py::arg("json_path"), py::arg("cell_map_path"), py::arg("patterns"),
         py::arg("input_order"), py::arg("targets"), py::arg("unsupported_policy") = "fail",
-        py::arg("blackbox_instances") = std::vector<std::string>{}, py::arg("threads") = 0);
+        py::arg("blackbox_instances") = std::vector<std::string>{}, py::arg("threads") = 0,
+        py::arg("capture_from") = py::none());
   m.def("compaction_detections_preloaded_x",
         &faultflow::compaction_detections_preloaded_x_py, py::arg("json_path"),
         py::arg("cell_map_path"), py::arg("vector"), py::arg("input_order"),

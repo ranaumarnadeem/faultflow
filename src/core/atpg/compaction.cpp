@@ -140,7 +140,8 @@ std::vector<std::vector<uint32_t>> needed_inputs(
     const std::vector<std::string>& patterns, const std::vector<std::string>& input_order,
     const std::vector<std::vector<FaultTarget>>& targets,
     const std::string& unsupported_policy,
-    const std::vector<std::string>& blackbox_instances, int threads) {
+    const std::vector<std::string>& blackbox_instances, int threads,
+    const std::optional<std::map<std::string, std::string>>& capture_from) {
   if (targets.size() != patterns.size()) {
     throw std::invalid_argument("needed_inputs: one target list per pattern");
   }
@@ -160,6 +161,12 @@ std::vector<std::vector<uint32_t>> needed_inputs(
   for (const std::string& name : input_order) {
     inputs.push_back(ctx.parsed.net_id_by_name(name));
   }
+  std::vector<CaptureSource> sources;
+  if (capture_from) {
+    for (const auto& [input, net] : *capture_from) {
+      sources.push_back({ctx.parsed.net_id_by_name(input), ctx.parsed.net_id_by_name(net)});
+    }
+  }
   // Vectors differ widely in cost, so each thread takes the next one left.
   std::atomic<size_t> next{0};
   const int workers = effective_sim_threads(threads);
@@ -169,8 +176,10 @@ std::vector<std::vector<uint32_t>> needed_inputs(
       for (size_t i = 0; i < inputs.size(); ++i) {
         vector.inputs[inputs[i]] = patterns[v][i] == '1';
       }
-      needed[v] =
-          faultflow::needed_inputs(ctx.cg, faults_of(targets[v]), vector, inputs);
+      const std::vector<CompactFault> faults = faults_of(targets[v]);
+      needed[v] = capture_from
+                      ? needed_launch_inputs(ctx.cg, faults, vector, inputs, sources)
+                      : faultflow::needed_inputs(ctx.cg, faults, vector, inputs);
     }
   });
   return needed;

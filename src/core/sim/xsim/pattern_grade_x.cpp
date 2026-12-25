@@ -276,11 +276,33 @@ Hits detecting(const GoodMachine& good, const CompactFault& fault, Scratch& s) {
 
 uint32_t lowest(uint64_t word) { return static_cast<uint32_t>(__builtin_ctzll(word)); }
 
-// The gates (indices in cg.nodes, in its order) that decide whether the faults are
-// detected: those their effects can reach, and every gate that feeds one of those.
+// The gates (indices in cg.nodes, in its order) that drive the nets set in `matters` or
+// feed one that does; `matters` ends up with every net they read.
+std::vector<uint32_t> feeding_gates(const CompiledSimGraph& cg,
+                                    std::vector<uint8_t>& matters) {
+  std::vector<uint32_t> gates;
+  for (size_t i = cg.nodes.size(); i-- > 0;) {
+    const SimNode& n = cg.nodes[i];
+    if (n.type == GateType::INPUT || !matters[n.out]) {
+      continue;
+    }
+    gates.push_back(static_cast<uint32_t>(i));
+    for (uint32_t in : {n.in0, n.in1, n.in2, n.in3, n.in4, n.in5}) {
+      if (in != UNUSED_INPUT) {
+        matters[in] = 1;
+      }
+    }
+  }
+  std::reverse(gates.begin(), gates.end());
+  return gates;
+}
+
+// The gates that decide whether the faults are detected: those their effects can reach, and
+// every gate that feeds one of those. `matters`: the nets they drive and read.
 std::vector<uint32_t> deciding_gates(const CompiledSimGraph& cg,
-                                     const std::vector<CompactFault>& faults) {
-  std::vector<uint8_t> matters(static_cast<size_t>(cg.net_count), 0);
+                                     const std::vector<CompactFault>& faults,
+                                     std::vector<uint8_t>& matters) {
+  matters.assign(static_cast<size_t>(cg.net_count), 0);
   std::vector<uint32_t> reached;
   const auto reach = [&](uint32_t net) {
     if (!matters[net]) {
@@ -297,21 +319,15 @@ std::vector<uint32_t> deciding_gates(const CompiledSimGraph& cg,
       reach(cg.nodes[static_cast<size_t>(cg.driver_index[cg.fanout_targets[k]])].out);
     }
   }
-  std::vector<uint32_t> gates;
-  for (size_t i = cg.nodes.size(); i-- > 0;) {
-    const SimNode& n = cg.nodes[i];
-    if (n.type == GateType::INPUT || !matters[n.out]) {
-      continue;
-    }
-    gates.push_back(static_cast<uint32_t>(i));
-    for (uint32_t in : {n.in0, n.in1, n.in2, n.in3, n.in4, n.in5}) {
-      if (in != UNUSED_INPUT) {
-        matters[in] = 1;
-      }
-    }
+  return feeding_gates(cg, matters);
+}
+
+void evaluate(const CompiledSimGraph& cg, const std::vector<uint32_t>& gates,
+              std::vector<Dual>& values) {
+  for (uint32_t g : gates) {
+    const SimNode& n = cg.nodes[g];
+    values[n.out] = eval_node(n, gather(n, [&](uint32_t net) { return values[net]; }));
   }
-  std::reverse(gates.begin(), gates.end());
-  return gates;
 }
 
 }  // namespace
@@ -412,34 +428,66 @@ XFirstDetections first_detections_x(const CompiledSimGraph& cg,
   return out;
 }
 
-std::vector<uint32_t> needed_inputs(const CompiledSimGraph& cg,
-                                    const std::vector<CompactFault>& faults,
-                                    const TestVector& vector,
-                                    const std::vector<int>& inputs) {
+namespace {
+
+// needed_inputs, or, with `sources`, needed_launch_inputs.
+std::vector<uint32_t> needed(const CompiledSimGraph& cg,
+                             const std::vector<CompactFault>& faults,
+                             const TestVector& vector, const std::vector<int>& inputs,
+                             const std::vector<CaptureSource>* sources) {
   const size_t count = inputs.size();
-  std::vector<uint32_t> needed;
+  std::vector<uint32_t> found;
   const auto all = [&] {
-    needed.resize(count);
+    found.resize(count);
     for (size_t i = 0; i < count; ++i) {
-      needed[i] = static_cast<uint32_t>(i);
+      found[i] = static_cast<uint32_t>(i);
     }
-    return needed;
+    return found;
   };
   if (cg.gate_depth.empty() || vector.is_sequential()) {
     return all();
   }
-  const std::vector<uint32_t> gates = deciding_gates(cg, faults);
+  std::vector<uint8_t> matters;
+  const std::vector<uint32_t> gates = deciding_gates(cg, faults, matters);
+  const auto net_of = [&](int yid) {  // UNUSED_INPUT where nothing reads it
+    const auto net = cg.yosys_to_compiled.find(yid);
+    return net == cg.yosys_to_compiled.end() ? UNUSED_INPUT
+                                             : static_cast<uint32_t>(net->second);
+  };
+  // The launch frame: the capture inputs that take a value from it, and the gates that
+  // decide those values and the faulty nets' own.
+  std::vector<std::pair<uint32_t, uint32_t>> taken;  // capture input, launch net
+  std::vector<uint32_t> launch_gates;
+  if (sources != nullptr) {
+    std::vector<uint8_t> launch_matters(static_cast<size_t>(cg.net_count), 0);
+    for (const CompactFault& fault : faults) {
+      launch_matters[fault.net_index] = 1;
+    }
+    for (const CaptureSource& source : *sources) {
+      const uint32_t input = net_of(source.input);
+      if (input == UNUSED_INPUT || !matters[input]) {
+        continue;
+      }
+      const uint32_t net = net_of(source.net);
+      if (net == UNUSED_INPUT) {
+        return all();
+      }
+      taken.emplace_back(input, net);
+      launch_matters[net] = 1;
+    }
+    launch_gates = feeding_gates(cg, launch_matters);
+  }
   std::vector<uint32_t> nets(count, UNUSED_INPUT);  // left so where nothing reads one
   std::vector<Dual> value(count);
   for (size_t i = 0; i < count; ++i) {
-    const auto net = cg.yosys_to_compiled.find(inputs[i]);
-    if (net != cg.yosys_to_compiled.end()) {
-      nets[i] = static_cast<uint32_t>(net->second);
-    }
+    nets[i] = net_of(inputs[i]);
     const auto it = vector.inputs.find(inputs[i]);
     value[i] = dual_known(it != vector.inputs.end() && it->second ? ~0ULL : 0ULL);
   }
   GoodMachine good(cg);
+  if (sources != nullptr) {
+    good.launch.assign(static_cast<size_t>(cg.net_count), dual_known(0ULL));
+  }
   thread_local Scratch s;
   // The lanes that detect every fault with input i unknown in the lanes unknown(i).
   const auto detecting_lanes = [&](auto&& unknown) {
@@ -449,11 +497,18 @@ std::vector<uint32_t> needed_inputs(const CompiledSimGraph& cg,
         good.values[nets[i]] = {value[i].h | x, value[i].l | x};
       }
     }
-    for (uint32_t g : gates) {
-      const SimNode& n = cg.nodes[g];
-      good.values[n.out] =
-          eval_node(n, gather(n, [&](uint32_t net) { return good.values[net]; }));
+    if (sources != nullptr) {
+      for (uint32_t net : nets) {
+        if (net != UNUSED_INPUT) {
+          good.launch[net] = good.values[net];
+        }
+      }
+      evaluate(cg, launch_gates, good.launch);
+      for (const auto& [input, net] : taken) {
+        good.values[input] = good.launch[net];
+      }
     }
+    evaluate(cg, gates, good.values);
     s.start(cg);
     uint64_t lanes = ~0ULL;
     for (size_t f = 0; f < faults.size() && lanes != 0ULL; ++f) {
@@ -504,11 +559,28 @@ std::vector<uint32_t> needed_inputs(const CompiledSimGraph& cg,
     std::fill(free.begin() + static_cast<std::ptrdiff_t>(from),
               free.begin() + static_cast<std::ptrdiff_t>(good_end), 1);
     if (good_end < count) {
-      needed.push_back(static_cast<uint32_t>(good_end));
+      found.push_back(static_cast<uint32_t>(good_end));
     }
     from = good_end + 1;
   }
-  return needed;
+  return found;
+}
+
+}  // namespace
+
+std::vector<uint32_t> needed_inputs(const CompiledSimGraph& cg,
+                                    const std::vector<CompactFault>& faults,
+                                    const TestVector& vector,
+                                    const std::vector<int>& inputs) {
+  return needed(cg, faults, vector, inputs, nullptr);
+}
+
+std::vector<uint32_t> needed_launch_inputs(const CompiledSimGraph& cg,
+                                           const std::vector<CompactFault>& faults,
+                                           const TestVector& launch,
+                                           const std::vector<int>& inputs,
+                                           const std::vector<CaptureSource>& sources) {
+  return needed(cg, faults, launch, inputs, &sources);
 }
 
 }  // namespace faultflow

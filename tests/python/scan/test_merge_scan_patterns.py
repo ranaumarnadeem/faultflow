@@ -129,31 +129,52 @@ def test_merged_patterns_show_every_credit_through_the_compactor(
     assert credit_not_reproduced(cfg, patterns) == []
 
 
+TRANSITION = "[fault_model]\nmodel = transition\ncollapsing = false\n"
+
+
 @pytest.mark.integration
-def test_transition_pairs_are_not_merged_and_the_run_says_so(
+@pytest.mark.parametrize("engine", ["", "[simulation]\nengine = x\n"])
+def test_merged_launches_are_fewer_and_show_every_credit(
+    tmp_path: Path, core: Any, monkeypatch: pytest.MonkeyPatch, engine: str
+) -> None:
+    """Launch on capture: each merged pattern is a launch whose own capture follows."""
+    monkeypatch.chdir(tmp_path)
+    extra = TRANSITION + engine
+    _, _, reverse, before = _run(tmp_path / "reverse", "reverse", extra)
+    cfg, patterns, merged, after = _run(tmp_path / "dynamic", "dynamic", extra)
+    assert merged < reverse
+    assert after == before
+    assert {p["launch"] for p in json.loads(patterns.read_text("utf-8"))} == {"loc"}
+    assert credit_not_reproduced(cfg, patterns, loc=True) == []
+
+
+@pytest.mark.integration
+def test_launches_on_shift_are_not_merged_and_the_run_says_so(
     tmp_path: Path,
     core: Any,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    extra = "[fault_model]\nmodel = transition\ncollapsing = false\n"
+    extra = TRANSITION + "launch = los\n"
     _, _, reverse, _ = _run(tmp_path / "reverse", "reverse", extra)
     with caplog.at_level(logging.WARNING, logger="faultflow"):
-        cfg, patterns, kept, _ = _run(tmp_path / "dynamic", "dynamic", extra)
+        _, _, kept, _ = _run(tmp_path / "dynamic", "dynamic", extra)
     assert kept == reverse
     assert "only cut in reverse order" in caplog.text
-    assert credit_not_reproduced(cfg, patterns, loc=True) == []
 
 
+@pytest.mark.parametrize("launch", [False, True])
 def test_the_inputs_a_vector_does_not_need_can_take_any_value(
-    tmp_path: Path, core: Any
+    tmp_path: Path, core: Any, launch: bool
 ) -> None:
     """Logic whose paths meet again (a six-gate c17), every vector: whatever the other
-    inputs are set to, the vector still detects its targets."""
+    inputs are set to, the vector still detects its targets. ``launch``: the vector is
+    a launch frame, and two inputs take the outputs' values in the capture frame."""
     from faultflow.runner.compaction import _pattern
 
     order = ["n1", "n2", "n3", "n6", "n7"]
+    capture_from = {"n2": "y0", "n6": "y1"} if launch else None
     nand = "nand2_1"
     module = {
         "attributes": {"top": "1"},
@@ -180,7 +201,16 @@ def test_the_inputs_a_vector_does_not_need_can_take_any_value(
     faults = [(2 * n + kind, n, kind) for n in nets for kind in (0, 1)]
 
     def detected(vector: dict[str, bool], targets: Any) -> set[int]:
-        return set(core.compaction_detections_preloaded(*args, vector, order, targets))
+        if capture_from is None:
+            found = core.compaction_detections_preloaded(*args, vector, order, targets)
+            return set(found)
+        (out,) = core.fault_free_outputs(*args, [vector], order, ["y0", "y1"], "fail")
+        capture = {**vector, **{i: bool(out[net]) for i, net in capture_from.items()}}
+        return set(
+            core.compaction_pair_detections_preloaded(
+                *args, vector, capture, order, targets
+            )
+        )
 
     vectors = [
         dict(zip(order, bits))
@@ -194,7 +224,11 @@ def test_the_inputs_a_vector_does_not_need_can_take_any_value(
     ]
     assert len(pairs) > len(vectors)
     needed = core.compaction_needed_inputs(
-        *args, [_pattern(v, order) for v, _ in pairs], order, [t for _, t in pairs]
+        *args,
+        [_pattern(v, order) for v, _ in pairs],
+        order,
+        [t for _, t in pairs],
+        capture_from=capture_from,
     )
     dropped = 0
     for (vector, targets), positions in zip(pairs, needed):

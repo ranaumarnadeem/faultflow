@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -55,13 +56,16 @@ XDetections detect_with_vector_x(const std::string& json_path,
 // Per vector (`patterns`: one 0/1 character per input of `input_order`), the inputs it
 // needs to detect its `targets`, as positions in input_order: any values on the others
 // keep every detection (faultflow::needed_inputs). `threads` vectors at a time (0: one per
-// hardware thread). No DB access.
+// hardware thread). With `capture_from`, for transition targets: each pattern is a launch
+// frame, and the capture frame follows from it -- an input named there takes its net's
+// launch value, the others hold (faultflow::needed_launch_inputs). No DB access.
 std::vector<std::vector<uint32_t>> needed_inputs(
     const std::string& json_path, const std::string& cell_map_path,
     const std::vector<std::string>& patterns, const std::vector<std::string>& input_order,
     const std::vector<std::vector<FaultTarget>>& targets,
     const std::string& unsupported_policy,
-    const std::vector<std::string>& blackbox_instances = {}, int threads = 0);
+    const std::vector<std::string>& blackbox_instances = {}, int threads = 0,
+    const std::optional<std::map<std::string, std::string>>& capture_from = {});
 
 // Two-frame (transition) analogue of detect_with_vector: simulate one
 // launch/capture PAIR against pre-resolved fault targets via the qualified
