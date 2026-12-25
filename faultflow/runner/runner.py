@@ -452,7 +452,7 @@ def _json_top_module(path: Path, top: str) -> tuple[str, dict[str, Any]]:
 
 
 def _expand_bus_bits(
-    port_name: str, bits: list[int], netnames: dict[str, Any]
+    port_name: str, bits: list[Any], netnames: dict[str, Any]
 ) -> list[str]:
     """Expand a multi-bit port to individual bit-indexed names via netnames.
 
@@ -463,6 +463,10 @@ def _expand_bus_bits(
     fall back to the bare port name, which resolves to bit 0: the scan flow's
     golden gate, protocol sims and exported patterns saw bit 0 of such a bus
     only.)
+
+    ``bits``: all of the port's, constants ("0", "1", "x", "z") included. Those get
+    no name but keep their position: without them every later bit would be named
+    too low, and the last ones not at all.
     """
     prefix = port_name + "["
     bit_id_to_indexed: dict[int, str] = {}
@@ -478,12 +482,11 @@ def _expand_bus_bits(
             and isinstance(nn_bits[0], int)
         ):
             bit_id_to_indexed[nn_bits[0]] = nn_name
-    result = []
-    for bit_id in bits:
-        if bit_id not in bit_id_to_indexed:
-            return _positional_bus_bits(port_name, len(bits))
-        result.append(bit_id_to_indexed[bit_id])
-    return result if result else [port_name]
+    nets = [(i, bit) for i, bit in enumerate(bits) if isinstance(bit, int)]
+    if any(bit not in bit_id_to_indexed for _, bit in nets):
+        by_position = _positional_bus_bits(port_name, len(bits))
+        return [by_position[i] for i, _ in nets]
+    return [bit_id_to_indexed[bit] for _, bit in nets] or [port_name]
 
 
 def _port_names(
@@ -502,8 +505,7 @@ def _port_names(
             if not isinstance(bits, list) or not any(isinstance(b, int) for b in bits):
                 continue
             if expand_buses and len(bits) > 1:
-                int_bits = [b for b in bits if isinstance(b, int)]
-                out.extend(_expand_bus_bits(str(name), int_bits, netnames))
+                out.extend(_expand_bus_bits(str(name), bits, netnames))
             else:
                 out.append(str(name))
     return sorted(out)
@@ -532,13 +534,11 @@ def _positional_bus_bits(port_name: str, bit_count: int) -> list[str]:
     """Positionally expand a multi-bit port: f"{port_name}[{i}]" per bit
     index, independent of Yosys's `netnames` table.
 
-    Unlike `_expand_bus_bits` (netname-driven, silently collapses to
-    `[port_name]` if any bit isn't resolvable there -- fine for its own
-    output-port use, but this project's locked synthesis script does not
-    reliably populate a per-bit netname for a plain bus port), this is
-    unconditionally correct: `bits[i]` is always the i-th entry of a port's
-    stable, ordered Yosys net-id list. Must match `ordered_pis()`'s per-bit
-    naming in src/core/atpg/fault_solver.cpp byte-for-byte -- both sides use
+    Unlike `_expand_bus_bits` (which takes the netname of each bit where all of
+    them have one, and leaves constant bits out), this names every bit:
+    `bits[i]` is always the i-th entry of a port's stable, ordered Yosys net-id
+    list. Must match `ordered_pis()`'s per-bit naming in
+    src/core/atpg/fault_solver.cpp byte-for-byte -- both sides use
     this exact "<port>[<i>]" convention and a single flat sort, so a
     multi-bit PI's bits line up between the two independently-built lists
     with no special-casing needed on either side.

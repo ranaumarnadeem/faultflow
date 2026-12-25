@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from faultflow.runner.runner import _expand_bus_bits, _port_names
+from faultflow.scan.x_mask import _net_of_name
 
 
 def _write_json(tmp_path: Path, data: dict) -> Path:
@@ -55,6 +58,15 @@ def test_expand_bus_bits_by_position_when_partial() -> None:
     }
     result = _expand_bus_bits("o_result", [42, 43, 44], netnames)
     assert result == ["o_result[0]", "o_result[1]", "o_result[2]"]
+
+
+def test_expand_bus_bits_constant_bits_keep_their_position() -> None:
+    # picorv32's mem_addr: bits 0 and 1 are constant, the others keep their index
+    assert _expand_bus_bits("a", ["0", "0", 42, "x", 43], {}) == ["a[2]", "a[4]"]
+    # one net left is still that bit, not the bare name (bit 0, the constant)
+    assert _expand_bus_bits("a", ["0", 42], {}) == ["a[1]"]
+    netnames = {"a[2]": {"bits": [42]}, "a[4]": {"bits": [43]}}
+    assert _expand_bus_bits("a", ["0", "0", 42, "x", 43], netnames) == ["a[2]", "a[4]"]
 
 
 def test_expand_bus_bits_empty_bits() -> None:
@@ -125,6 +137,23 @@ def test_port_names_expand_buses_by_position_without_indexed_netnames(
     p = _write_json(tmp_path, data)
     result = _port_names(p, "top", "output", expand_buses=True)
     assert result == ["o_result[0]", "o_result[1]", "o_result[2]"]
+
+
+@pytest.mark.parametrize("constant", ["0", "1", "x"])
+def test_port_names_partly_constant_bus_names_the_nets_the_core_reads(
+    tmp_path: Path, constant: str
+) -> None:
+    # Every name must lead the core to a net of the bus, and all of them to all.
+    bits = [constant, 10, constant, 11, 12]
+    data = _module(
+        ports={"o": {"direction": "output", "bits": bits}},
+        netnames={"o": {"bits": bits}},
+    )
+    p = _write_json(tmp_path, data)
+    names = _port_names(p, "top", "output", expand_buses=True)
+    assert names == ["o[1]", "o[3]", "o[4]"]
+    module = data["modules"]["top"]
+    assert [_net_of_name(module, name) for name in names] == [10, 11, 12]
 
 
 def test_port_names_expand_buses_single_bit_unchanged(tmp_path: Path) -> None:
