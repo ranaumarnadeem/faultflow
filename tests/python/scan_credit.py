@@ -2,8 +2,9 @@
 
 The reduced ATPG view is a shortcut (CLAUDE.md #24): every fault a scan
 campaign credits must be one its own exported patterns detect in the full
-scan-protocol fault simulator on the scanned netlist -- with the campaign's X
-mask applied, since a masked output earns no credit. With scan compression,
+scan-protocol fault simulator on the scanned netlist -- on what each pattern
+compares, as a tester does: the functional outputs and unload bits it gives a
+value, no other output of the netlist. With scan compression,
 also on the compressed chip itself, the decompressor loading the chains
 (compressed_credit_not_reproduced).
 """
@@ -29,7 +30,6 @@ from faultflow.scan.pattern_export import scan_pattern_from_dict
 from faultflow.scan.setup import setup_request
 from faultflow.scan.sharing import shared_scan_inputs
 from faultflow.scan.site_resolution import build_site_key_index, fault_type_to_sa_code
-from faultflow.scan.x_mask import _net_of_name, recorded_x_mask
 
 
 @dataclass(frozen=True)
@@ -37,7 +37,7 @@ class _Grader:
     """The faults the latest scan campaign credits, its exported patterns, and
     `detect(i, inputs)`: the indices of the credited faults pattern i detects in
     the full protocol, `inputs` the values of inputs it leaves unset (0
-    otherwise)."""
+    otherwise); `only`: of these faults, the others not simulated."""
 
     credited: list[tuple[str, str]]
     patterns: list[Any]
@@ -61,12 +61,11 @@ def credit_not_reproduced(
     grader = _grader(
         cfg, patterns_path, loc=loc, preamble=preamble, campaign_type=campaign_type
     )
-    reproduced: set[int] = set()
+    left = set(range(len(grader.credited)))
     for number in range(len(grader.patterns)):
-        reproduced |= grader.detect(number, {})
-    return [
-        grader.credited[i] for i in range(len(grader.credited)) if i not in reproduced
-    ]
+        if left:
+            left -= grader.detect(number, {}, only=left)
+    return [grader.credited[i] for i in sorted(left)]
 
 
 def environment_dependent(
@@ -133,6 +132,26 @@ def core_dependent(
     return [grader.credited[i] for i in range(len(grader.credited)) if i not in robust]
 
 
+def _output_bits(module: dict[str, Any]) -> set[str]:
+    """The module's functional output bits by name, as a tester program names them."""
+    return {
+        bit_name
+        for name, port in module["ports"].items()
+        if port["direction"] == "output" and not name.startswith("__")
+        for bit_name in _positional_bus_bits(name, len(port["bits"]))
+    }
+
+
+def compared_outputs(pattern: Any, outputs: Collection[str]) -> list[str]:
+    """The functional outputs `pattern` compares at its capture: those of `outputs`
+    it gives a value. A launch pattern (transition faults) gives none of them one, a
+    known gap: what shows at an output alone is credited and never compared. All of
+    them for such a pattern, as the campaign grades it."""
+    if pattern.launch:
+        return sorted(outputs)
+    return sorted(set(pattern.capture_pi_values) & set(outputs))
+
+
 def _grader(
     cfg: Any,
     patterns_path: Path,
@@ -165,17 +184,7 @@ def _grader(
     view = json.loads(
         (cfg.intermediate_dir / "scan_atpg_view.json").read_text(encoding="utf-8")
     )
-    view_module = view["modules"][top]
-    masked = recorded_x_mask(view, top) or frozenset()
-    outputs = [
-        bit_name
-        for name, port in view_module["ports"].items()
-        if port["direction"] == "output"
-        and not name.startswith("__")
-        and name not in unobserved
-        for bit_name in _positional_bus_bits(name, len(port["bits"]))
-        if _net_of_name(view_module, bit_name) not in masked
-    ]
+    outputs = _output_bits(view["modules"][top]) - unobserved
     unsupported = cfg.simulation.unsupported_cells
     blackboxes = list(cfg.blackbox_instances)
     conn = sqlite3.connect(cfg.db_path)
@@ -200,10 +209,12 @@ def _grader(
         *,
         loads: Mapping[int, list[bool]] | None = None,
         shifts: int | None = None,
+        only: Collection[int] | None = None,
     ) -> set[int]:
         """Pattern `number`'s detections; `loads` and `shifts` instead of its own
         load and shift length. A chain it doesn't unload isn't compared."""
         pattern = patterns[number]
+        chosen = range(len(specs)) if only is None else sorted(only)
         assert not set(given) & set(pattern.capture_pi_values), "the pattern sets it"
         length = shifts or pattern.shift_length or int(manifest["max_chain_length"])
         mask = {
@@ -223,11 +234,11 @@ def _grader(
             scan_enable_port=str(manifest["scan_enable"]),
             scan_input_ports=[str(p) for p in manifest["scan_inputs"]],
             scan_output_ports=[str(p) for p in manifest["scan_outputs"]],
-            functional_output_ports=outputs,
+            functional_output_ports=compared_outputs(pattern, outputs),
             max_chain_length=length,
             load_seqs=dict(loads) if loads is not None else pattern.load_seqs,
             capture_pi_values={**pattern.capture_pi_values, **given},
-            faults=specs,
+            faults=[specs[i] for i in chosen],
             unsupported_policy=unsupported,
             loc_two_capture=loc,
             # A launch-on-shift pattern carries its launch shift.
@@ -245,7 +256,7 @@ def _grader(
             functional_scan_inputs=shared_scan_inputs(manifest),
         )
         return {
-            int(dict(lane)["fault_index"])
+            chosen[int(dict(lane)["fault_index"])]
             for batch in result["batches"]
             for lane in batch["lanes"]
             if dict(lane)["outcome"] == "pass"
@@ -288,15 +299,16 @@ def _composed_site_key(
     key: str, nets: dict[int, int], cells: str = f"{CORE_INSTANCE}__"
 ) -> str:
     """A core fault site's key in the composed netlist, its cells named `cells` +
-    the core's name."""
-    prefix, net, rest = key.split(":", 2)
+    the core's name. A constant (a negative net id) is the same net in both."""
+    prefix, core_net, rest = key.split(":", 2)
     assert prefix == "net", key
+    net = int(core_net) if int(core_net) < 0 else nets[int(core_net)]
     if rest == "stem":
-        return f"net:{nets[int(net)]}:stem"
+        return f"net:{net}:stem"
     kind, consumer = rest.split(":", 1)
     assert kind == "branch", key
     cell, pin = consumer.rsplit(":", 1)
-    return f"net:{nets[int(net)]}:branch:{cells}{cell}:{pin}"
+    return f"net:{net}:branch:{cells}{cell}:{pin}"
 
 
 def compressed_credit_not_reproduced(
@@ -356,15 +368,7 @@ def compressed_credit_not_reproduced(
     view = json.loads(
         (cfg.intermediate_dir / "scan_atpg_view.json").read_text(encoding="utf-8")
     )
-    view_module = view["modules"][top]
-    masked = recorded_x_mask(view, top) or frozenset()
-    outputs = [
-        bit_name
-        for name, port in view_module["ports"].items()
-        if port["direction"] == "output" and not name.startswith("__")
-        for bit_name in _positional_bus_bits(name, len(port["bits"]))
-        if _net_of_name(view_module, bit_name) not in masked
-    ]
+    outputs = _output_bits(view["modules"][top])
     cell_map = str(resolve_scan_cell_map(cfg))
     unsupported = cfg.simulation.unsupported_cells
     blackboxes = [f"{CORE_INSTANCE}__{name}" for name in cfg.blackbox_instances]
@@ -462,7 +466,7 @@ def compressed_credit_not_reproduced(
             bits = tuple(mask.get(chain, [True] * max_chain_length))
             by_mask.setdefault(bits, []).append(chain)
         observations: list[tuple[list[int], list[str], list[int]]] = [
-            ([], outputs, [capture])
+            ([], compared_outputs(pattern, outputs), [capture])
         ]
         for bits, chain_ids in by_mask.items():
             compared = [unloads[t] for t in range(max_chain_length) if bits[t]]

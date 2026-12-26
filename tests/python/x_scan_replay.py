@@ -175,9 +175,12 @@ def best_outcomes(
     patterns: list[Any],
     model: str,
     launch: str,
+    compared: bool = False,
 ) -> list[str]:
     """Per fault, its best X protocol outcome over `patterns` (the scalar
-    reference): definite, possible or none."""
+    reference): definite, possible or none. `compared`: at the outputs each pattern
+    compares alone (scan_credit.compared_outputs), not at every one."""
+    from scan_credit import compared_outputs
     from faultflow.scan.site_resolution import (
         build_site_key_index,
         fault_type_to_sa_code,
@@ -189,13 +192,16 @@ def best_outcomes(
     specs = [(index[key], fault_type_to_sa_code(kind)) for key, kind, _ in fault_rows]
     best = ["none"] * len(fault_rows)
     for pattern in patterns:
+        kwargs = proto.kwargs(pattern, model, launch)
+        if compared:
+            kwargs["functional_output_ports"] = compared_outputs(pattern, proto.outputs)
         result = proto.core.simulate_scan_protocol_faults_x(
             str(proto.netlist),
             proto.cell_map,
             faults=specs,
             unload_mask=pattern.unload_mask or {},
             reference=True,
-            **proto.kwargs(pattern, model, launch),
+            **kwargs,
         )
         for i, lane in enumerate(result["lanes"]):
             if RANK[str(lane["outcome"])] > RANK[best[i]]:
@@ -241,7 +247,12 @@ def not_reproduced(
     credited = faults(cfg, ("detected", "possible"))
     assert credited
     best = best_outcomes(
-        protocol(cfg, top, intest), credited, exported(patterns_path), model, launch
+        protocol(cfg, top, intest),
+        credited,
+        exported(patterns_path),
+        model,
+        launch,
+        compared=True,
     )
     return [
         (key, kind, status, best[i])

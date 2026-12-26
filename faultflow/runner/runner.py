@@ -511,6 +511,21 @@ def _port_names(
     return sorted(out)
 
 
+def _constant_output_bits(path: Path, top: str, constants: str = "01") -> list[str]:
+    """The top module's output bits tied to one of `constants` ("x", "z": nothing
+    drives it), which _port_names leaves out, each by position
+    (_positional_bus_bits)."""
+    _, module = _json_top_module(path, top)
+    return sorted(
+        bit_name
+        for name, port in module.get("ports", {}).items()
+        if isinstance(port, dict) and port.get("direction") == "output"
+        for bits in (port.get("bits", []),)
+        for bit_name, bit in zip(_positional_bus_bits(str(name), len(bits)), bits)
+        if isinstance(bit, str) and bit in constants
+    )
+
+
 def _flip_flop_instances(path: Path, top: str, cell_map: Path) -> list[str]:
     """The top module's instances whose cell the cell map makes a flip-flop
     (node_type FF), matched as the core matches them: the cells it compiles
@@ -4027,11 +4042,18 @@ class Runner:
             encoding="utf-8",
         )
         netlist = atpg_view_path
-        functional_output_order = [
+        # The outputs a constant drives too: the view observes them, so it credits
+        # the constant's stuck-at there, and the patterns compare them. Not one
+        # nothing drives, which the view ties off: it has no value to compare.
+        undriven = set(_constant_output_bits(generic_json, self.cfg.top, "xz"))
+        functional_output_order = sorted(
             port
-            for port in _port_names(netlist, self.cfg.top, "output", expand_buses=True)
-            if not port.startswith("__ppo_")
-        ]
+            for port in [
+                *_port_names(netlist, self.cfg.top, "output", expand_buses=True),
+                *_constant_output_bits(netlist, self.cfg.top),
+            ]
+            if not port.startswith("__ppo_") and port not in undriven
+        )
         # What a generated wrapper reads behind the TAP (the compression bypass, the
         # select of a SoC's channel network) is an output of the core, not of the chip.
         inner = {select_behind_tap(manifest), *inner_outputs(manifest)}

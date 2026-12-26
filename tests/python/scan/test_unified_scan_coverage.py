@@ -901,7 +901,8 @@ def test_fault_dropping_skips_faults_detected_by_an_earlier_candidate(
     def pass_every_lane(*_args: object, **kwargs: object) -> dict[str, object]:
         faults = kwargs["faults"]
         assert isinstance(faults, list)
-        return {"batches": [{"lanes": [{"outcome": "pass"} for _ in faults]}]}
+        lanes = [{"fault_index": i, "outcome": "pass"} for i in range(len(faults))]
+        return {"batches": [{"lanes": lanes}]}
 
     monkeypatch.setattr(core, "atpg_random_vectors", lambda *_a, **_k: [])
     monkeypatch.setattr(core, "solve_fault_atpg", solve_once)
@@ -2050,18 +2051,22 @@ def test_scan_colliding_sat_witness_does_not_permanently_stall_a_fault(
 
 @pytest.mark.unit
 @pytest.mark.golden
-def test_q_stem_sa_credited_from_reduced_functional_grade(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, require_cpp_core: None
+@pytest.mark.parametrize("outcome", ["pass", "fail"])
+def test_q_stem_sa_the_view_shows_is_the_protocols_to_credit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    require_cpp_core: None,
+    outcome: str,
 ) -> None:
     # Regression for the Q-stem PPO-bypass bug (dc559ca): a scan-FF Q-stem
     # stuck-at fault is observed in the reduced view because its Q net maps to a
-    # PPI that fans out to the PPOs/POs. That functional detection must be
-    # trusted directly -- it must NOT be discarded and re-graded by the
-    # capture-value-only shortcut. The old code did `reduced_trusted = tentative
-    # - qstem`, so a Q-stem fault whose own captured D equals the stuck value
-    # (here all inputs are 0, so captured D=0) was missed for SA0. With the fix
-    # both polarities are credited from the reduced grade, and the protocol sim
-    # is never invoked for them.
+    # PPI that fans out to the PPOs/POs. That functional detection must NOT be
+    # discarded for the capture-value-only shortcut: a Q-stem fault whose own
+    # captured D equals the stuck value (here all inputs are 0, so captured D=0)
+    # was missed for SA0. Nor is it trusted directly: the flops before this one
+    # shift out through the stuck Q, so the unload may lose it
+    # (test_q_stem_unload_credit.py). The full protocol decides it, and it alone:
+    # SA1 is credited by the captured value.
     import faultflow.runner.runner as runner_mod
 
     monkeypatch.chdir(tmp_path)
@@ -2083,10 +2088,11 @@ def test_q_stem_sa_credited_from_reduced_functional_grade(
     protocol_calls: list[object] = []
 
     def protocol_spy(*_args: object, **kwargs: object) -> dict[str, object]:
-        protocol_calls.append(kwargs.get("faults"))
         faults = kwargs.get("faults", [])
         assert isinstance(faults, list)
-        return {"batches": [{"lanes": [{"outcome": "fail"} for _ in faults]}]}
+        protocol_calls.append([sa for _, sa in faults])
+        lanes = [{"fault_index": i, "outcome": outcome} for i in range(len(faults))]
+        return {"batches": [{"lanes": lanes}]}
 
     monkeypatch.setattr(core, "atpg_random_vectors", lambda *_a, **_k: [])
     monkeypatch.setattr(
@@ -2130,12 +2136,9 @@ def test_q_stem_sa_credited_from_reduced_functional_grade(
         ).fetchall()
 
     statuses = {str(row["fault_type"]).lower(): str(row["status"]) for row in rows}
-    # Both polarities of the Q-stem detected via the reduced functional grade
-    # (under the old self-capture-only bypass, sa0 would be missed here)...
-    assert statuses.get("sa0") == "detected"
+    assert statuses.get("sa0") == ("detected" if outcome == "pass" else "undetected")
     assert statuses.get("sa1") == "detected"
-    # ...and the per-fault protocol sim was never needed to confirm them.
-    assert protocol_calls == []
+    assert protocol_calls and all(call == [0] for call in protocol_calls)
 
 
 def _classified_sites(

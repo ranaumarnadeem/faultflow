@@ -1282,6 +1282,8 @@ def _check_compaction_distinguishable(
                     lane_dict.get("diff_unload_seqs", {})
                 ).items()
             }
+            if str(lane_dict.get("outcome")) != "pass":
+                continue
             if not _fault_has_raw_scan_diff(diff_unload_seqs) or (
                 _compaction_diff_observable(
                     diff_unload_seqs,
@@ -1986,13 +1988,14 @@ def q_stem_credit(
 ) -> QStemCredit | None:
     """Scan stuck-at compaction's Q-stem credit (runner.compaction.compact_run's
     ``q_stems``): of the ``targets``, the scan flops' Q-stems, credited for a
-    vector as the forward pass credits one the reduced view doesn't show
-    (_process_scan_candidate). A stuck Q corrupts its own unload bit: stuck at 0
-    is detected when the flop captures 1, stuck at 1 when it captures 0; where
-    that value is unknown (a blackbox output's, or the X engine's), the full
-    protocol decides. And the full protocol alone, as the forward pass graded
-    its SAT target. The vector's pattern is built as compactor_visibility's is.
-    None without a Q-stem target."""
+    vector as the forward pass credits them (_process_scan_candidate). A stuck Q
+    corrupts its own unload bit: stuck at 0 is detected when the flop captures 1,
+    stuck at 1 when it captures 0; where that value is unknown (a blackbox
+    output's, or the X engine's), the full protocol decides. One the reduced view
+    shows and that bit doesn't, the full protocol decides too: the unload may hide
+    it. And the full protocol alone, as the forward pass graded its SAT target.
+    The vector's pattern is built as compactor_visibility's is. None without a
+    Q-stem target."""
     rows = {
         row.fault_id: row
         for row in targets
@@ -2074,29 +2077,36 @@ def q_stem_credit(
         return {f for i, f in enumerate(ids) if i in passed}, set()
 
     def capture(
-        vector: dict[str, bool], fault_ids: set[int]
+        vector: dict[str, bool], fault_ids: set[int], shown: bool = False
     ) -> tuple[set[int], set[int]]:
         ids = sorted(fault_ids & rows.keys())
         if not ids:
             return set(), set()
         materialized, unknown_outputs = outputs(vector)
         definite: set[int] = set()
-        unknown: list[int] = []
+        undecided: list[int] = []
         for fault_id in ids:
             row = rows[fault_id]
             ppo_port = scan_ctx.q_stem_to_ppo.get(row.fault_site_key)
             if ppo_port is None:
                 continue
             if ppo_port in scan_ctx.x_mask.ppo_ports or ppo_port in unknown_outputs:
-                unknown.append(fault_id)
+                undecided.append(fault_id)
             elif bool(materialized.get(ppo_port, False)) == (
                 fault_type_to_sa_code(row.fault_type) == 0
             ):
                 definite.add(fault_id)
-        if not unknown:
+            elif shown:
+                undecided.append(fault_id)
+        if not undecided:
             return definite, set()
-        shown, maybe = on_protocol(vector, materialized, unknown_outputs, unknown)
-        return definite | shown, maybe
+        seen, maybe = on_protocol(vector, materialized, unknown_outputs, undecided)
+        return definite | seen, maybe
+
+    def viewed(
+        vector: dict[str, bool], fault_ids: set[int]
+    ) -> tuple[set[int], set[int]]:
+        return capture(vector, fault_ids, shown=True)
 
     def protocol(
         vector: dict[str, bool], fault_ids: set[int]
@@ -2107,7 +2117,7 @@ def q_stem_credit(
         materialized, unknown_outputs = outputs(vector)
         return on_protocol(vector, materialized, unknown_outputs, ids)
 
-    return QStemCredit(frozenset(rows), capture, protocol)
+    return QStemCredit(frozenset(rows), viewed, capture, protocol)
 
 
 def campaign_q_stem_credit(
@@ -2652,21 +2662,20 @@ def _process_scan_candidate(
             )
         )
     # The reduced pseudo-PI/PO view grades a fault exactly as the full
-    # load+capture+unload scan protocol would: the shift is a fault-INDEPENDENT
-    # permutation, and the per-candidate golden gate above
-    # (reduced_protocol_matches) proves fault-free reduced==protocol on every
-    # unload bit + functional PO. This holds for FF Q-stem faults too -- each FF's
-    # Q net is rewired to a PPI whose stuck-at site maps to that PPI's compiled
-    # index (scan.site_resolution), so a Q-stem fault propagates through Q's
-    # fanout to the PPOs/POs and is observed by the reduced sim like any logic-
-    # cone fault. Stuck-at therefore TRUSTS those reduced detections directly.
-    # Transition Q-stem detection depends on the two-frame launch/capture
-    # transition rather than a single captured value, so for transition the
-    # reduced tentative is NOT authoritative and every active Q-stem fault is
-    # graded by the two-frame protocol sim below.
+    # load+capture+unload scan protocol would wherever the fault leaves the shift
+    # alone: the unload is then a fault-independent permutation of the captured
+    # bits, and the per-candidate golden gate above (reduced_protocol_matches)
+    # proves fault-free reduced==protocol on every unload bit + functional PO. A
+    # scan flop's Q-stem does not: the bits of the flops before it in the chain
+    # shift out through the stuck Q, so an effect the view shows only at their
+    # PPOs may never reach the scan output. Every active Q-stem fault is graded
+    # below instead, on what the unload shows; the view's other detections are
+    # trusted directly.
     qstem_active = set(_active_q_stem_fault_ids(active_rows, scan_ctx.q_stem_site_keys))
+    reduced_trusted = sorted(tentative - qstem_active)
+    # The Q-stems the view shows (the X engine: possibly too), for a stuck-at.
+    view_shown: set[int] = set()
     if transition:
-        reduced_trusted = sorted(tentative - qstem_active)
         # The X engine's possible detections too: the view powers each latch (and
         # loop) up unknown at the launch, where the load has left a value the
         # protocol knows -- a definite detection holds whatever that value is,
@@ -2675,11 +2684,9 @@ def _process_scan_candidate(
         view_possible = frozenset(possible)
         possible = set()  # the protocol grade decides them
     else:
-        reduced_trusted = sorted(tentative)
-        # Residual = Q-stem faults the reduced sim did not functionally observe;
-        # graded below by the capture-value chain-integrity credit, then a
-        # protocol-sim fallback for the SAT target only.
-        protocol_sim_fault_ids = sorted(qstem_active - tentative)
+        view_shown = qstem_active & (tentative | possible)
+        possible -= qstem_active
+        protocol_sim_fault_ids = sorted(qstem_active)
     # The X engine: a stuck-at's possible detection the protocol runs in the load
     # (off the scan path, in a graph holding a latch or a loop) is the protocol's
     # to decide, as a transition's is. The view powers each latch and loop up
@@ -2726,24 +2733,25 @@ def _process_scan_candidate(
         )
         return False, source == "sat", None
 
-    # Faults observed in the reduced view are trusted directly from the cheap grade.
+    # Faults the reduced view shows, Q-stems aside, are trusted from the cheap grade.
     passed_fault_ids: list[int] = list(reduced_trusted)
     protocol_sim_rejections: list[CandidateRejection] = []
     blocked: list[tuple[int, str]] = []
 
-    # Q-stem faults the reduced sim did not catch. Stuck-at: credit the scan-unload
-    # chain-integrity case from the capture value (a stuck Q corrupts its own
-    # unloaded bit, so SA0 is detected iff captured D=1 and SA1 iff captured D=0),
-    # then fall back to the full protocol sim for the SAT target only when it is
-    # still unresolved. Transition: full two-frame protocol sim for all.
+    # Q-stem faults. Stuck-at: credit the scan-unload chain-integrity case from the
+    # capture value (a stuck Q gives its own unloaded bit the stuck value, so SA0 is
+    # detected if the flop captured 1 and SA1 if it captured 0), then the full
+    # protocol sim for those it leaves that the view shows -- at an output, or in
+    # another flop, which the unload may hide -- and for the SAT target.
+    # Transition: full two-frame protocol sim for all.
     if protocol_sim_fault_ids:
         if not transition:
             row_by_id = {row.fault_id: row for row in active_rows}
-            # Left to the protocol sim: the SAT target when its capture value
-            # doesn't credit it, and every Q-stem of a flop that captures a
-            # blackbox output's unknown value. That flop's own unload bit is
-            # masked, but a stuck Q still corrupts each upstream bit it shifts
-            # out, and the protocol sim compares those.
+            # Left to the protocol sim: the SAT target and the ones the view shows
+            # when their capture value doesn't credit them, and every Q-stem of a
+            # flop that captures a blackbox output's unknown value. That flop's own
+            # unload bit is masked, but a stuck Q still corrupts each upstream bit
+            # it shifts out, and the protocol sim compares those.
             protocol_ids: list[int] = []
             for fault_id in protocol_sim_fault_ids:
                 row = row_by_id.get(fault_id)
@@ -2764,7 +2772,9 @@ def _process_scan_candidate(
                 )
                 if detected:
                     passed_fault_ids.append(fault_id)
-                elif source == "sat" and fault_id == sat_target_fault_id:
+                elif fault_id in view_shown or (
+                    source == "sat" and fault_id == sat_target_fault_id
+                ):
                     protocol_ids.append(fault_id)
             if protocol_ids:
                 specs: list[tuple[int, int]] = []
@@ -2807,6 +2817,7 @@ def _process_scan_candidate(
                             loc_two_capture=is_loc,
                             los_two_capture=is_los,
                             los_launch_scan_in=head_bits,
+                            sim_threads=sim_threads,
                             **protocol_fault_sim_kwargs,
                         )
                     )
@@ -2931,8 +2942,7 @@ def _process_scan_candidate(
         ):
             outcome = str(lane["outcome"])
             if outcome == "definite":
-                if fault_id not in passed_fault_ids:  # a Q-stem residual may be too
-                    passed_fault_ids.append(fault_id)
+                passed_fault_ids.append(fault_id)
             elif outcome == "possible":
                 possible.add(fault_id)
             elif source == "sat" and fault_id == sat_target_fault_id:

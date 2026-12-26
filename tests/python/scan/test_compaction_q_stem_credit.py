@@ -224,7 +224,7 @@ def _keep(
         kept,
         left,
         set(possible_ids),
-        QStemCredit(frozenset({1, 2, 3}), capture, protocol),
+        QStemCredit(frozenset({1, 2, 3}), _never, capture, protocol),
         visible,
     )
 
