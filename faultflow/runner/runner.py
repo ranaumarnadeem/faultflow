@@ -14,7 +14,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, NamedTuple, Sequence
 
 from faultflow.atpg import (
     PatternError,
@@ -26,6 +26,7 @@ from faultflow.atpg import (
 from faultflow.cell_map import load_cell_map, lookup_cell
 from faultflow.control_trace import port_bits
 from faultflow.config import (
+    BOTH_MODELS,
     FaultflowConfig,
     LEGACY_SCAN_DB_NAME,
     benchmark_synth_bench,
@@ -37,6 +38,7 @@ from faultflow.config import (
 from faultflow.db import (
     CAMPAIGN_TYPE_SCAN,
     CAMPAIGN_TYPE_SCAN_EXTEST,
+    CAMPAIGN_TYPE_SCAN_TRANSITION,
     SchemaError,
     abort_pending_candidates,
     campaign_type_of,
@@ -157,6 +159,7 @@ from faultflow.wrap.serial import (
 from faultflow.yosys import run_yosys
 
 if TYPE_CHECKING:
+    from faultflow.scan.combined import Half
     from faultflow.scan.detection_pipeline import ScanPipelineContext
     from faultflow.scan.protocol import ScanPattern
 
@@ -169,6 +172,19 @@ class RunnerError(RuntimeError):
 
 class FingerprintMismatchError(RunnerError):
     pass
+
+
+class ScanRun(NamedTuple):
+    """A finished scan campaign run, for what goes on from it."""
+
+    message: str
+    ctx: "ScanPipelineContext"
+    view: Path  # the ATPG view
+    input_order: list[str]
+    campaign_id: int
+    run_id: int  # whose vectors the campaign keeps
+    scan_context: dict[str, Any]  # write_reports' argument
+    report: tuple[Path, Path, dict[str, Any]]  # what write_reports returned
 
 
 # Internal pipeline-generation marker (distinct from the faultflow package
@@ -1862,6 +1878,11 @@ class Runner:
         frame's), of the fault net's faulty copy and of the observable
         differences, and the verdict on the file. ``site`` is the fault's site
         key or, when only one site has it, its net name."""
+        if self.cfg.fault_model.model == BOTH_MODELS:
+            raise RunnerError(
+                "write-cnf writes one fault model's CNF: set [fault_model] model to "
+                "stuck_at or transition"
+            )
         netlist = self._existing_json_netlist()
         if netlist is None:
             raise RunnerError(
@@ -3384,6 +3405,11 @@ class Runner:
                 "is not meaningful in this architecture. A scan-aware vector "
                 "format would be required."
             )
+        both_models = self.cfg.fault_model.model == BOTH_MODELS
+        if both_models:
+            from faultflow.scan.combined import refuse_run
+
+            refuse_run(self.cfg, scan=scan, export_patterns=export_patterns)
         if ext is not None and self.cfg.fault_model.model == "transition":
             # Each external vector is one combinational vector, not a
             # launch/capture pair: the core grades them for stuck-at faults,
@@ -3418,13 +3444,23 @@ class Runner:
                     "gate and doesn't run with --scan: the scan golden gate checks "
                     "every pattern instead"
                 )
-            return self._sim_scan(
+            if both_models:
+                from faultflow.scan.combined import run_both_models
+
+                return run_both_models(
+                    self.cfg,
+                    purge=purge,
+                    clean=clean,
+                    max_rounds=max_rounds,
+                    target_coverage=target_coverage,
+                )
+            return self.sim_scan(
                 purge=purge,
                 clean=clean,
                 max_rounds=max_rounds,
                 target_coverage=target_coverage,
                 export_patterns=export_patterns,
-            )
+            ).message
 
         total_start = time.perf_counter()
         self.cfg.ensure_workspace()
@@ -3832,7 +3868,7 @@ class Runner:
             raise RunnerError(str(exc)) from exc
         return setup
 
-    def _sim_scan(
+    def sim_scan(
         self,
         *,
         purge: bool = False,
@@ -3840,7 +3876,10 @@ class Runner:
         max_rounds: int | None = None,
         target_coverage: float | None = None,
         export_patterns: Path | None = None,
-    ) -> str:
+        half: "Half | None" = None,
+    ) -> ScanRun:
+        """Run the scan campaign of one fault model: a plain run, or a ``half`` of one
+        for both (faultflow.scan.combined)."""
         from faultflow.runner.progressive_atpg import (
             redundancy_model_id,
             run_progressive_native_atpg,
@@ -4072,6 +4111,10 @@ class Runner:
             setup=setup,
             capture_sets=capture_sets,
         )
+        if half is not None:
+            from faultflow.scan.combined import refuse_top_up
+
+            refuse_top_up(cfg, scan_pipeline_ctx)
 
         from faultflow.scan.atpg_view import ATPG_VIEW_SCHEMA_VER
 
@@ -4088,6 +4131,9 @@ class Runner:
             if scope == "extest" and not self.cfg.scan_bypass
             else None
         )
+        if half is not None:
+            fp["config_hash"] = half.config_hash
+            campaign_type = half.campaign_type
         earlier_patterns: list[Any] = []
         earlier_runs: set[int] = set()
         with self._db(scan=True) as conn:
@@ -4119,6 +4165,7 @@ class Runner:
                 campaign_type=CAMPAIGN_TYPE_SCAN,
                 scan_ctx=scan_pipeline_ctx,
                 scan_pattern_out=export_patterns,
+                launches=half.launches if half is not None else None,
             )
         )
         atpg_run_id = run_id  # compaction's run below keeps some of this one's
@@ -4155,7 +4202,10 @@ class Runner:
                 export_patterns,
                 as_chip_takes(json.loads(export_patterns.read_text("utf-8"))),
             )
-        if self.cfg.atpg.compaction != "none":
+        # Compaction grades a stuck-at vector as a single capture, which a half's
+        # launch-on-capture patterns aren't: they are kept as they are.
+        compacted = half is None or half.launches is None
+        if self.cfg.atpg.compaction != "none" and compacted:
             scan_cell_map = str(resolve_scan_cell_map(self.cfg))
             # The indices of the vectors compaction keeps, to cut the export to.
             kept: list[int] = []
@@ -4320,6 +4370,7 @@ class Runner:
                 scan_context=scan_context,
                 campaign_id=campaign_id,
                 unknown_cells=cfg.unknown_cells,
+                suffix=half.report_suffix if half is not None else "",
             )
 
         purge_note = f" purged_transients={removed}" if purge else ""
@@ -4329,7 +4380,7 @@ class Runner:
             if raw_vectors_scan != vectors.count
             else ""
         )
-        return (
+        message = (
             f"sim complete top={self.cfg.top} mode=scan "
             f"{self._access_note()}"
             f"vectors={vectors.count}{scan_compaction_note} "
@@ -4339,6 +4390,16 @@ class Runner:
             f"fault_sim_seconds={fault_sim_seconds:.3f} "
             f"atpg_terminal={atpg_stats.terminal_reason} "
             f"report={txt_path} json={json_path}{purge_note}{clean_note}"
+        )
+        return ScanRun(
+            message,
+            scan_pipeline_ctx,
+            netlist,
+            vectors.input_order,
+            campaign_id,
+            run_id,
+            scan_context,
+            (json_path, txt_path, report),
         )
 
     def _scan_patterns(
@@ -4372,8 +4433,19 @@ class Runner:
         return f"scan_access={BYPASS} " if self.cfg.scan_bypass else ""
 
     def status(self, scan: bool = False) -> str:
+        if scan and self.cfg.fault_model.model == BOTH_MODELS:
+            return "\n".join(
+                f"model={model} {self._campaign_status(True, campaign_type)}"
+                for model, campaign_type in (
+                    ("stuck_at", CAMPAIGN_TYPE_SCAN),
+                    ("transition", CAMPAIGN_TYPE_SCAN_TRANSITION),
+                )
+            )
+        return self._campaign_status(scan, self._campaign_type(scan))
+
+    def _campaign_status(self, scan: bool, campaign_type: str) -> str:
         with self._db(scan=scan) as conn:
-            campaign_id = latest_campaign_id(conn, self._campaign_type(scan))
+            campaign_id = latest_campaign_id(conn, campaign_type)
             if campaign_id is None:
                 return (
                     f"top={self.cfg.top} scan_mode={str(scan).lower()} "

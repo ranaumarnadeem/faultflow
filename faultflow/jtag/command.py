@@ -555,7 +555,8 @@ def run_jtag(
 
     if cfg.fault_model.model != "stuck_at":
         raise JtagError(
-            "ff.py jtag grades stuck-at faults only; fault_model is transition"
+            "ff.py jtag grades stuck-at faults only; fault_model is "
+            f"{cfg.fault_model.model}"
         )
     taps = {cfg.jtag.tck, cfg.jtag.tms, cfg.jtag.tdi, cfg.jtag.trst_n, cfg.jtag.tdo}
     for section, settings in (

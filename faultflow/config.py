@@ -349,8 +349,14 @@ def _compaction_config(parser: ConfigParser) -> "CompactionConfig":
     return cfg
 
 
+# [fault_model] model: one test set for both fault models (faultflow.scan.combined).
+BOTH_MODELS = "stuck_at,transition"
+FAULT_MODELS = ("stuck_at", "transition", BOTH_MODELS)
+
+
 @dataclass(frozen=True)
 class FaultModelConfig:
+    # One of FAULT_MODELS. With both, collapsing is the stuck-at list's alone.
     model: str = "stuck_at"
     launch: str = "loc"
     collapsing: bool = True
@@ -1535,13 +1541,17 @@ def _parse_config(parser: ConfigParser, cfg_path: Path, top: str) -> FaultflowCo
 
     # Fault model: `model` is canonical; `type` is a back-compat alias (older
     # configs carried `type = stuck_at`). Prefer `model` when both are present.
-    fault_model = parser.get(
+    given_model = parser.get(
         "fault_model",
         "model",
         fallback=parser.get("fault_model", "type", fallback="stuck_at"),
-    ).strip()
-    if fault_model not in {"stuck_at", "transition"}:
-        raise ConfigError("fault_model.model must be 'stuck_at' or 'transition'")
+    )
+    # Both models may be given in either order.
+    fault_model = ",".join(sorted(name.strip() for name in given_model.split(",")))
+    if fault_model not in FAULT_MODELS:
+        raise ConfigError(
+            f"fault_model.model must be 'stuck_at', 'transition' or '{BOTH_MODELS}'"
+        )
 
     fault_launch = parser.get("fault_model", "launch", fallback="loc").strip()
     if fault_launch not in {"loc", "los"}:

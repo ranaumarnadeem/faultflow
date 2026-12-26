@@ -1,5 +1,10 @@
-"""Stuck-at faults on launch-on-capture patterns, for one test set that covers both
-stuck-at and transition faults.
+"""One scan test set for both fault models ([fault_model] model = stuck_at,transition),
+and the stuck-at faults on launch-on-capture patterns it needs.
+
+run_both_models runs two campaigns, each with its own fault list and report. The
+transition one comes first, as a plain run's, compaction included. The stuck-at one
+adds to its patterns what they leave, and an added pattern that launches on capture is
+graded for the transition faults still open.
 
 The scan stuck-at ATPG takes the launch-on-capture patterns transition ATPG made
 (run_progressive_scan_atpg's ``launches``) in place of its random fill, and solves
@@ -19,12 +24,21 @@ show an effect the unload then loses."""
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
-from faultflow.config import FaultflowConfig, resolve_sim_threads
+from faultflow.config import BOTH_MODELS, FaultflowConfig, resolve_sim_threads
+from faultflow.db import (
+    CAMPAIGN_TYPE_SCAN,
+    CAMPAIGN_TYPE_SCAN_TRANSITION,
+    connect,
+    init_schema,
+    latest_campaign_id,
+)
 from faultflow.db.candidates import (
     CandidateCommit,
     append_vector_row,
@@ -32,7 +46,9 @@ from faultflow.db.candidates import (
     insert_pending_candidate,
 )
 from faultflow.runner.progressive_atpg import pattern_key
-from faultflow.runner.runner import RunnerError
+from faultflow.reporter import write_reports
+from faultflow.runner.runner import Runner, RunnerError, ScanRun, _load_core
+from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.detection_pipeline import (
     ScanPipelineContext,
     _applied_vector,
@@ -40,12 +56,15 @@ from faultflow.scan.detection_pipeline import (
     _FaultRow,
     _launch_scan_pattern,
     _observed_outputs,
+    _process_scan_candidate,
     _protocol_fault_sim_kwargs,
     _vector_outputs,
 )
 from faultflow.scan.protocol import ScanPattern
-from faultflow.scan.site_resolution import fault_type_to_sa_code
+from faultflow.scan.site_resolution import build_site_key_index, fault_type_to_sa_code
 from faultflow.scan.verify import reduced_protocol_matches
+
+log = logging.getLogger(__name__)
 
 
 def _refuse_unmodelled(scan_ctx: ScanPipelineContext) -> None:
@@ -54,7 +73,8 @@ def _refuse_unmodelled(scan_ctx: ScanPipelineContext) -> None:
         "the X engine": scan_ctx.cfg.simulation.engine == "x",
         "scan compression": scan_ctx.decompressor is not None,
         "response compaction": scan_ctx.compaction_map is not None,
-        "non-scan cells": scan_ctx.nonscan is not None,
+        # A held input alone makes a non-scan setup too.
+        "non-scan cells or held inputs": scan_ctx.nonscan is not None,
         "blackboxes": bool(scan_ctx.cfg.blackbox_instances),
         "unknown values": bool(scan_ctx.x_mask.nets),
     }
@@ -393,3 +413,240 @@ class LaunchFirst:
                 rows = [row for row in rows if row.fault_id not in found]
             tick(number)
         return kept
+
+
+@dataclass(frozen=True)
+class Half:
+    """One model's campaign of a run for both, as Runner.sim_scan runs it."""
+
+    campaign_type: str
+    # The config's, both models in it, so that no plain run resumes the campaign.
+    config_hash: str
+    report_suffix: str = ""
+    # The stuck-at half: the launch vectors its tests are added to.
+    launches: Sequence[dict[str, bool]] | None = None
+
+
+def refuse_run(
+    cfg: FaultflowConfig, *, scan: bool, export_patterns: Path | None
+) -> None:
+    """Refuse a run for both fault models this doesn't do yet, as far as its config
+    says (refuse_top_up: what the ATPG view says)."""
+    unmodelled = {
+        "a run without --scan": not scan,
+        "launch = los": cfg.fault_model.launch != "loc",
+        "the X engine": cfg.simulation.engine == "x",
+        f"{str(cfg.test_mode).upper()}": cfg.test_mode != "functional",
+        "the compression bypass": cfg.scan_bypass,
+        "scan compression": cfg.compression.enabled,
+        "response compaction": cfg.compaction.enabled,
+        "blackboxes": bool(cfg.blackbox_instances),
+        "non-scan cells or held inputs": bool(cfg.scan.nonscan_cells or cfg.scan.hold),
+        "[atpg] random_only": cfg.atpg.random_only,
+        "--export-patterns": export_patterns is not None,
+    }
+    for what, present in unmodelled.items():
+        if present:
+            raise RunnerError(
+                f"[fault_model] model = {BOTH_MODELS} doesn't support {what} yet"
+            )
+
+
+def _refuse_second_run(cfg: FaultflowConfig) -> None:
+    if not cfg.db_path.exists():
+        return
+    with connect(cfg.db_path) as conn:
+        init_schema(conn)
+        found = [
+            campaign_type
+            for campaign_type in (CAMPAIGN_TYPE_SCAN, CAMPAIGN_TYPE_SCAN_TRANSITION)
+            if latest_campaign_id(conn, campaign_type) is not None
+        ]
+    if found:
+        raise RunnerError(
+            f"{cfg.db_path} already holds a scan campaign, finished or interrupted, "
+            "and a run for both fault models doesn't resume one yet; re-run with "
+            "--clean"
+        )
+
+
+def _kept_patterns(db_path: Path, run: ScanRun) -> list[tuple[str, str]]:
+    """The patterns a campaign keeps, as (launch frame, capture frame) keys, the
+    launch frame empty for a single capture."""
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT launch_pattern, pattern FROM vectors "
+            "WHERE campaign_id = ? AND run_id = ? ORDER BY vector_index",
+            (run.campaign_id, run.run_id),
+        ).fetchall()
+    return [(str(row["launch_pattern"]), str(row["pattern"])) for row in rows]
+
+
+def _open_faults(conn: sqlite3.Connection, campaign_id: int) -> list[_FaultRow]:
+    """The faults a new pattern may still detect: every undetected one, those SAT's
+    tests failed on the scan protocol among them (_active_fault_rows drops them)."""
+    rows = conn.execute(
+        "SELECT id, fault_site_key, fault_type, net_id, "
+        "COALESCE(atpg_compiled_net_index, compiled_net_index) AS net_index "
+        "FROM faults WHERE campaign_id = ? AND status = 'undetected' "
+        "AND exclusion = 'none' AND collapsed_into IS NULL ORDER BY id",
+        (campaign_id,),
+    ).fetchall()
+    return [
+        _FaultRow(
+            fault_id=int(row["id"]),
+            fault_site_key=str(row["fault_site_key"]),
+            fault_type=str(row["fault_type"]),
+            net_index=int(row["net_index"]),
+            net_id=int(row["net_id"]),
+        )
+        for row in rows
+    ]
+
+
+def credit_transitions(run: ScanRun, loads: Sequence[dict[str, bool]]) -> int:
+    """Grade the launch-on-capture patterns loaded with ``loads`` on the transition
+    faults the finished transition campaign ``run`` left undetected. One that detects
+    any joins the patterns it keeps. Returns how many faults were detected."""
+    cfg = run.ctx.cfg
+    core = _load_core()
+    cell_map = str(resolve_scan_cell_map(cfg))
+    unsupported = cfg.simulation.graph_policy
+    credited = 0
+    with connect(cfg.db_path) as conn:
+        rows = _open_faults(conn, run.campaign_id)
+        if not rows or not loads:
+            return 0
+        sites = build_site_key_index(
+            core, run.ctx.generic_json, cell_map, unsupported, ()
+        )
+        kept, tried = (
+            int(conn.execute(sql, (run.campaign_id, run.run_id)).fetchone()[0])
+            for sql in (
+                "SELECT COALESCE(MAX(vector_index), 0) FROM vectors "
+                "WHERE campaign_id = ? AND run_id = ?",
+                "SELECT COALESCE(MAX(candidate_id), 0) FROM atpg_candidates "
+                "WHERE campaign_id = ? AND run_id = ?",
+            )
+        )
+        for number, load in enumerate(loads, tried + 1):
+            found: list[int] = []
+            accepted, _, _ = _process_scan_candidate(
+                core,
+                conn,
+                scan_ctx=run.ctx,
+                reduced_json_path=str(run.view),
+                reduced_cell_map=cell_map,
+                generic_cell_map=cell_map,
+                db_path=str(cfg.db_path),
+                campaign_id=run.campaign_id,
+                run_id=run.run_id,
+                candidate_id=number,
+                vector_index=kept + 1,
+                vector=load,
+                input_order=run.input_order,
+                source="stuck_at",
+                sat_target_fault_id=None,
+                active_rows=rows,
+                generic_site_index=sites,
+                unsupported=unsupported,
+                transition=True,
+                detections=found,
+            )
+            kept += accepted
+            credited += len(found)
+            rows = [row for row in rows if row.fault_id not in found]
+            if not rows:
+                break
+    return credited
+
+
+def run_both_models(
+    cfg: FaultflowConfig,
+    *,
+    purge: bool,
+    clean: bool,
+    max_rounds: int | None,
+    target_coverage: float | None,
+) -> str:
+    """The transition campaign, then the stuck-at campaign on top of its patterns.
+    Returns the run's summary."""
+    if not clean:
+        _refuse_second_run(cfg)
+    config_hash = Runner(cfg).config_hash()
+
+    def run(
+        model: str, half: Half, purge: bool = False, clean: bool = False
+    ) -> ScanRun:
+        # Stuck-at equivalence doesn't hold for transition faults.
+        collapsing = cfg.fault_model.collapsing and model == "stuck_at"
+        fault_model = replace(cfg.fault_model, model=model, collapsing=collapsing)
+        return Runner(replace(cfg, fault_model=fault_model)).sim_scan(
+            purge=purge,
+            clean=clean,
+            max_rounds=max_rounds,
+            target_coverage=target_coverage,
+            half=half,
+        )
+
+    def load(key: str, order: Sequence[str]) -> dict[str, bool]:
+        return dict(zip(order, (bit == "1" for bit in key)))
+
+    log.info("sim    both fault models: the transition faults first")
+    transition = run(
+        "transition",
+        Half(CAMPAIGN_TYPE_SCAN_TRANSITION, config_hash, "_transition"),
+        purge=purge,
+        clean=clean,
+    )
+    given = _kept_patterns(cfg.db_path, transition)
+    log.info(
+        "sim    both fault models: the stuck-at faults, on top of %d "
+        "launch-on-capture patterns",
+        len(given),
+    )
+    stuck_at = run(
+        "stuck_at",
+        Half(
+            CAMPAIGN_TYPE_SCAN,
+            config_hash,
+            launches=[load(launch, transition.input_order) for launch, _ in given],
+        ),
+    )
+    known = set(given)
+    added = [p for p in _kept_patterns(cfg.db_path, stuck_at) if p not in known]
+    launched = [launch for launch, _ in added if launch]
+    credited = credit_transitions(
+        transition, [load(launch, stuck_at.input_order) for launch in launched]
+    )
+    log.info(
+        "sim    both fault models: the stuck-at faults added %d launch-on-capture and "
+        "%d single-capture patterns, which detect %d more transition faults",
+        len(launched),
+        len(added) - len(launched),
+        credited,
+    )
+    if credited:
+        with connect(cfg.db_path) as conn:
+            transition = transition._replace(
+                report=write_reports(
+                    conn,
+                    transition.ctx.cfg,
+                    scan_context=transition.scan_context,
+                    campaign_id=transition.campaign_id,
+                    suffix="_transition",
+                )
+            )
+    two_clock = len(given) + len(launched)
+    lines = [
+        f"sim complete top={cfg.top} mode=scan patterns={len(given) + len(added)} "
+        f"two_clock={two_clock} one_clock={len(added) - len(launched)}"
+    ]
+    for model, finished in (("stuck_at", stuck_at), ("transition", transition)):
+        json_path, txt_path, report = finished.report
+        lines.append(
+            f"model={model} "
+            f"coverage={report['summary']['coverage_percent']:.3f}% "
+            f"report={txt_path} json={json_path}"
+        )
+    return "\n".join(lines)

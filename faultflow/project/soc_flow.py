@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from faultflow.config import FaultflowConfig
+from faultflow.config import BOTH_MODELS, FaultflowConfig
 from faultflow.control_trace import Netlist, port_bits
 from faultflow.db import campaign_type_of
 from faultflow.mbist.jtag import TAP_PORTS
@@ -1138,6 +1138,11 @@ def run_soc_project(
                 f"{key} applies to one chip's scan test; a project's blocks and SoC "
                 "each take their own, which a project doesn't set up yet"
             )
+    if base.fault_model.model == BOTH_MODELS:
+        raise ProjectError(
+            "a project tests one fault model at a time: [fault_model] model = "
+            "stuck_at or transition"
+        )
     if base.simulation.engine == "x":
         # The chip number credits detected faults only, and the SoC's fault sites
         # are read on the two-valued graph: an X-engine project would undercount

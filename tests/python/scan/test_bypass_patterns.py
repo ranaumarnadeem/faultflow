@@ -561,7 +561,7 @@ def test_an_older_database_takes_the_bypass_campaign(tmp_path: Path) -> None:
     from faultflow.db.sqlite import SCHEMA_INDICES, SCHEMA_V3, connect, init_schema
 
     path = tmp_path / "old.sqlite"
-    old = SCHEMA_V3.replace(", 'scan_bypass'", "")
+    old = SCHEMA_V3.replace(", 'scan_bypass', 'scan_transition'", "")
     assert old != SCHEMA_V3
     insert = (
         "INSERT INTO campaigns (campaign_type, top, netlist_hash, cell_lib_hash, "

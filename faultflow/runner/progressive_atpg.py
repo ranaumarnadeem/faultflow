@@ -713,6 +713,7 @@ def run_progressive_native_atpg(
     on_vector_accepted: Callable[[dict[str, bool], int | None], None] | None = None,
     scan_ctx: Any | None = None,
     scan_pattern_out: Path | None = None,
+    launches: Sequence[dict[str, bool]] | None = None,
 ) -> tuple[VectorSet, AtpgStats, int, float, float]:
     from faultflow.runner.runner import _atpg_pi_names, _load_core
 
@@ -740,6 +741,7 @@ def run_progressive_native_atpg(
             transition=cfg.fault_model.model == "transition",
             launch_mode=cfg.fault_model.launch,
             scan_pattern_out=scan_pattern_out,
+            launches=launches,
         )
 
     del scan_ctx

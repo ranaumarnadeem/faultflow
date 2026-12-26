@@ -664,7 +664,10 @@ def write_reports(
     scan_context: dict[str, Any] | None = None,
     campaign_id: int | None = None,
     unknown_cells: Sequence[str] = (),
+    suffix: str = "",
 ) -> tuple[Path, Path, dict[str, Any]]:
+    """Write a campaign's coverage report, as JSON and as text. ``suffix`` is added to
+    both files' names, for a campaign reported beside another one's."""
     cfg.ensure_workspace()
     top = cfg.top
     if campaign_id is None:
@@ -795,8 +798,10 @@ def write_reports(
         )
     _validate_report(report)
     run = cast(dict[str, Any], report["run"])
-    json_path = cfg.coverage_json_path
-    txt_path = cfg.coverage_report_path
+    json_path, txt_path = (
+        path.with_stem(path.stem + suffix)
+        for path in (cfg.coverage_json_path, cfg.coverage_report_path)
+    )
     json_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     txt = [

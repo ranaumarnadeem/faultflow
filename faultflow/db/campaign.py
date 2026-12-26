@@ -7,11 +7,15 @@ CAMPAIGN_TYPE_COMB = "comb"
 CAMPAIGN_TYPE_SCAN = "scan"
 CAMPAIGN_TYPE_SCAN_EXTEST = "scan_extest"
 CAMPAIGN_TYPE_SCAN_BYPASS = "scan_bypass"
+# The transition half of a run for both fault models, beside its stuck-at half, a
+# "scan" campaign (faultflow.scan.combined).
+CAMPAIGN_TYPE_SCAN_TRANSITION = "scan_transition"
 # Every scan campaign: the scan protocol's, whatever the chip's access.
 SCAN_CAMPAIGN_TYPES = (
     CAMPAIGN_TYPE_SCAN,
     CAMPAIGN_TYPE_SCAN_EXTEST,
     CAMPAIGN_TYPE_SCAN_BYPASS,
+    CAMPAIGN_TYPE_SCAN_TRANSITION,
 )
 EXPECTED_USER_VERSION = 10
 

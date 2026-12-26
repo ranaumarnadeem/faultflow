@@ -7,7 +7,7 @@ from typing import Any
 from faultflow.db.campaign import EXPECTED_USER_VERSION, SchemaError, require_v3_schema
 
 # The newest campaign type: a campaigns table whose CHECK has it has them all.
-_NEWEST_CAMPAIGN_TYPE = "'scan_bypass'"
+_NEWEST_CAMPAIGN_TYPE = "'scan_transition'"
 
 SCHEMA_V3 = """
 PRAGMA foreign_keys = ON;
@@ -15,7 +15,8 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS campaigns (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     campaign_type TEXT NOT NULL
-        CHECK (campaign_type IN ('comb', 'scan', 'scan_extest', 'scan_bypass')),
+        CHECK (campaign_type IN
+            ('comb', 'scan', 'scan_extest', 'scan_bypass', 'scan_transition')),
     top TEXT NOT NULL,
     netlist_hash TEXT NOT NULL,
     cell_lib_hash TEXT NOT NULL,
@@ -260,7 +261,7 @@ def _is_legacy_schema(conn: sqlite3.Connection) -> bool:
 
 def _migrate_campaigns_constraint(conn: sqlite3.Connection) -> None:
     """Rebuild the campaigns table if its CHECK constraint predates a campaign type
-    (scan_extest, then scan_bypass)."""
+    (scan_extest, scan_bypass, then scan_transition)."""
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='campaigns'"
     ).fetchone()
@@ -275,7 +276,8 @@ def _migrate_campaigns_constraint(conn: sqlite3.Connection) -> None:
         "    id INTEGER PRIMARY KEY AUTOINCREMENT,"
         "    campaign_type TEXT NOT NULL"
         "        CHECK (campaign_type IN"
-        "            ('comb', 'scan', 'scan_extest', 'scan_bypass')),"
+        "            ('comb', 'scan', 'scan_extest', 'scan_bypass',"
+        "             'scan_transition')),"
         "    top TEXT NOT NULL,"
         "    netlist_hash TEXT NOT NULL,"
         "    cell_lib_hash TEXT NOT NULL,"

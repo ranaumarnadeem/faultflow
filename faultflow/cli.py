@@ -120,8 +120,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     sim.add_argument(
         "--model",
-        choices=["stuck-at", "transition"],
-        help="Override [fault_model] model for this sim run",
+        choices=["stuck-at", "transition", "stuck-at,transition"],
+        help="Override [fault_model] model for this sim run; with both, one scan "
+        "run tests stuck-at and transition faults (requires --scan)",
     )
     sim.add_argument(
         "--engine",

@@ -1,6 +1,7 @@
-"""Finished stuck-at scan campaigns of small sky130 designs, for the tests of one test
-set for both fault models (tests/python/scan/test_stuck_at_on_launch.py,
-test_stuck_at_top_up.py), and the full scan protocol as their reference."""
+"""Finished scan campaigns of small sky130 designs, for the tests of one test set for
+both fault models (tests/python/scan/test_stuck_at_on_launch.py,
+test_stuck_at_top_up.py, test_both_models.py), and the full scan protocol as their
+reference."""
 
 from __future__ import annotations
 
@@ -90,26 +91,38 @@ class Campaign(NamedTuple):
     ctx: Any  # the scan run's ScanPipelineContext
     view: str
     order: list[str]
-    rows: list[Any]  # every gradable stuck-at
+    rows: list[Any]  # every gradable fault, a stuck-at or a transition
     sites: dict[str, int]  # the generic netlist's index of each site
     loads: list[dict[str, bool]]  # random launch vectors, as applied
 
 
-def finished_campaign(
-    work: Path, monkeypatch: pytest.MonkeyPatch, core: Any, name: str
-) -> Campaign:
-    from faultflow.runner.runner import _atpg_pi_names
-    from faultflow.scan import detection_pipeline as pipeline
-    from faultflow.scan.site_resolution import build_site_key_index
-
+def scanned(work: Path, monkeypatch: pytest.MonkeyPatch, name: str, model: str) -> Path:
+    """A design's config file with the [fault_model] lines ``model``, the design
+    scanned and checked, and the current directory in ``work``, its workspace."""
     monkeypatch.chdir(work)
     design, sections, faults, chains = DESIGNS[name]
     ofs = write_design(
         work,
         design(),
-        f"{sections}[fault_model]\nmodel = stuck_at\ncollapsing = false\n{faults}"
-        f"\n[scan]\nchains = {chains}\n",
+        f"{sections}[fault_model]\n{model}{faults}\n[scan]\nchains = {chains}\n",
     )
+    assert run_steps(ofs, ["init"], ["scan"], ["scan-check"]) == [0, 0, 0]
+    return ofs
+
+
+def finished_campaign(
+    work: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    core: Any,
+    name: str,
+    model: str = "model = stuck_at\ncollapsing = false\n",
+    options: Sequence[str] = (),
+) -> Campaign:
+    """A design's finished `sim --scan`, its [fault_model] lines ``model`` and its
+    command line's ``options``: the stuck-at campaign it leaves."""
+    from faultflow.scan import detection_pipeline as pipeline
+
+    ofs = scanned(work, monkeypatch, name, model)
     contexts: list[Any] = []
     build = pipeline.build_scan_pipeline_context
 
@@ -118,18 +131,26 @@ def finished_campaign(
         return contexts[-1]
 
     monkeypatch.setattr(pipeline, "build_scan_pipeline_context", recorded)
-    steps = (["init"], ["scan"], ["scan-check"], ["sim", "--scan"])
-    assert run_steps(ofs, *steps) == [0] * len(steps)
-    cfg = load_config(ofs, TOP)
-    ctx = contexts[-1]
-    view = cfg.intermediate_dir / "scan_atpg_view.json"
+    assert run_steps(ofs, ["sim", "--scan", *options]) == [0]
+    return campaign_in(work, core, name, load_config(ofs, TOP), contexts[-1], "scan")
+
+
+def campaign_in(
+    work: Path, core: Any, name: str, cfg: Any, ctx: Any, campaign_type: str
+) -> Campaign:
+    """The newest campaign of a type in ``work``'s database."""
+    from faultflow.runner.runner import _atpg_pi_names
+    from faultflow.scan import detection_pipeline as pipeline
+    from faultflow.scan.site_resolution import build_site_key_index
+
+    view = work / cfg.intermediate_dir / "scan_atpg_view.json"
     order = _atpg_pi_names(view, TOP)
-    with connect(cfg.db_path) as conn:
+    with connect(work / cfg.db_path) as conn:
         found = conn.execute(
             "SELECT id, fault_site_key, fault_type, net_id, "
             "COALESCE(atpg_compiled_net_index, compiled_net_index) AS net "
             "FROM faults WHERE campaign_id = ? AND exclusion = 'none'",
-            (latest_campaign_id(conn, "scan"),),
+            (latest_campaign_id(conn, campaign_type),),
         ).fetchall()
     rows = [
         pipeline._FaultRow(
