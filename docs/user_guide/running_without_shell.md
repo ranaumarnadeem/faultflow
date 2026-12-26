@@ -507,7 +507,8 @@ What the STIL holds:
   for its capture (the outputs strobed); then a last `load_unload` call for the
   last unload.
   An unload compares the expected bits, X where a flop captured an unknown value or
-  the decompressor's bits come out of a shorter chain. The preamble is a Loop, once
+  the decompressor's bits come out of a shorter chain. The first of those bits is
+  compared: the decompressor always shifts in a 0 first. The preamble is a Loop, once
   first, or before each pattern's load with `--no-overlap`.
 - With a test setup program, the `test_setup` macro (MacroDefs): a vector per cycle,
   each setting every signal, the clocks it pulses `P` and the others `0`, nothing
