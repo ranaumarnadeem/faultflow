@@ -1,7 +1,7 @@
 """Finished scan campaigns of small sky130 designs, for the tests of one test set for
 both fault models (tests/python/scan/test_stuck_at_on_launch.py,
-test_stuck_at_top_up.py, test_both_models.py), and the full scan protocol as their
-reference."""
+test_stuck_at_top_up.py, test_both_models.py, test_joint_compaction.py), and the full
+scan protocol as their reference."""
 
 from __future__ import annotations
 
@@ -75,6 +75,28 @@ def one_load() -> dict[str, Any]:
     return chip(cells, {"clk": 2, "d0": 4, "d1": 5}, {"y": 21})
 
 
+def one_load_each() -> dict[str, Any]:
+    """Three one_loads side by side: one pattern can be the load each of them needs,
+    though ATPG's patterns aim at one at a time."""
+    cells: dict[str, Any] = {}
+    inputs: dict[str, int] = {"clk": 2}
+    outputs: dict[str, int] = {}
+    for k in range(3):
+        one = one_load()["modules"][TOP]
+
+        def net(bit: int, k: int = k) -> int:
+            return bit if bit == 2 else bit + 30 * k
+
+        for name, found in one["cells"].items():
+            pins = {pin: net(bits[0]) for pin, bits in found["connections"].items()}
+            cells[f"{name}_{k}"] = cell(found["type"], **pins)
+        for name, port in one["ports"].items():
+            if name != "clk":
+                side = inputs if port["direction"] == "input" else outputs
+                side[f"{name}_{k}"] = net(port["bits"][0])
+    return chip(cells, inputs, outputs)
+
+
 # Each design, its config's extra sections and [fault_model] lines, its chains.
 DESIGNS = {
     "ring": (ring, "", "", 2),
@@ -83,6 +105,7 @@ DESIGNS = {
     "one chain": (against_the_shift, "", "", 1),
     "one load": (one_load, "", "", 1),
 }
+MERGING = {"one load each": (one_load_each, "", "", 1)}
 
 
 class Campaign(NamedTuple):
@@ -100,7 +123,7 @@ def scanned(work: Path, monkeypatch: pytest.MonkeyPatch, name: str, model: str) 
     """A design's config file with the [fault_model] lines ``model``, the design
     scanned and checked, and the current directory in ``work``, its workspace."""
     monkeypatch.chdir(work)
-    design, sections, faults, chains = DESIGNS[name]
+    design, sections, faults, chains = {**DESIGNS, **MERGING}[name]
     ofs = write_design(
         work,
         design(),
@@ -231,3 +254,103 @@ def launch_pattern(core: Any, c: Campaign, load: dict[str, bool]) -> Any:
         core, c.ctx, c.view, str(CELL_MAP_PATH), load, c.order, "fail", "loc", {}
     )
     return pattern
+
+
+class Fault(NamedTuple):
+    status: str
+    exclusion: str
+    collapsed: bool
+
+
+def faults(db: Path, campaign_type: str) -> dict[tuple[str, str], Fault]:
+    with connect(db) as conn:
+        rows = conn.execute(
+            "SELECT fault_site_key, fault_type, status, exclusion, collapsed_into "
+            "FROM faults WHERE campaign_id = ?",
+            (latest_campaign_id(conn, campaign_type),),
+        ).fetchall()
+    return {
+        (str(r["fault_site_key"]), str(r["fault_type"])): Fault(
+            str(r["status"]), str(r["exclusion"]), r["collapsed_into"] is not None
+        )
+        for r in rows
+    }
+
+
+def patterns(db: Path, campaign_type: str) -> list[tuple[str, str]]:
+    """(launch, capture frame) of each pattern a campaign keeps; no launch: a single
+    capture."""
+    with connect(db) as conn:
+        campaign_id = latest_campaign_id(conn, campaign_type)
+        rows = conn.execute(
+            "SELECT launch_pattern, pattern FROM vectors WHERE campaign_id = ? AND "
+            "run_id = (SELECT MAX(id) FROM runs WHERE campaign_id = ?) "
+            "ORDER BY vector_index",
+            (campaign_id, campaign_id),
+        ).fetchall()
+    return [(str(r["launch_pattern"]), str(r["pattern"])) for r in rows]
+
+
+def transitions_shown(
+    core: Any, c: Campaign, pattern: Any, rows: list[Any]
+) -> set[int]:
+    """The transition faults ``rows`` a launch-on-capture pattern detects by the full
+    scan protocol."""
+    from faultflow.scan import detection_pipeline as pipeline
+    from faultflow.scan.site_resolution import fault_type_to_sa_code
+
+    result = core.simulate_scan_protocol_faults(
+        str(c.ctx.generic_json),
+        str(CELL_MAP_PATH),
+        faults=[
+            (c.sites[r.fault_site_key], fault_type_to_sa_code(r.fault_type))
+            for r in rows
+        ],
+        unsupported_policy="fail",
+        loc_two_capture=True,
+        **pipeline._protocol_fault_sim_kwargs(c.ctx, pattern),
+    )
+    return {
+        rows[lane["fault_index"]].fault_id
+        for batch in result["batches"]
+        for lane in batch["lanes"]
+        if lane["outcome"] == "pass"
+    }
+
+
+def pattern_of(core: Any, c: Campaign, launch: str, capture: str) -> Any:
+    from faultflow.scan import detection_pipeline as pipeline
+
+    load = dict(zip(c.order, (bit == "1" for bit in launch or capture)))
+    args = (core, c.ctx, c.view, str(CELL_MAP_PATH), load, c.order, "fail")
+    if launch:
+        return pipeline._launch_scan_pattern(*args, "loc", {})[0]
+    return pipeline._vector_scan_pattern(*args)[0]
+
+
+def not_shown(
+    core: Any,
+    c: Campaign,
+    db: Path,
+    campaign_type: str,
+    kept: Sequence[tuple[str, str]],
+) -> list[Any]:
+    """The faults the campaign ``c`` of a run for both models credits that the patterns
+    ``kept`` don't detect on the full scan protocol."""
+    verdicts = faults(db, campaign_type)
+    left = [
+        r
+        for r in c.rows
+        if verdicts[r.fault_site_key, r.fault_type].status == "detected"
+    ]
+    assert left
+    for launch, capture in kept:
+        pattern = pattern_of(core, c, launch, capture)
+        if campaign_type == "scan":
+            shown = detected_on_protocol(core, c, pattern, left)
+        elif launch and left:
+            shown = transitions_shown(core, c, pattern, left)
+        else:
+            continue
+        left = [r for r in left if r.fault_id not in shown]
+    return left

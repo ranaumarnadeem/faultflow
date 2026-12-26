@@ -10,15 +10,21 @@ import json
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
 import pytest
 
-from clock_designs import CELL_MAP_PATH, TOP, run_steps
+from clock_designs import TOP, run_steps
 from faultflow.config import ConfigError, load_config
 from faultflow.db import connect, init_schema, latest_campaign_id
-from stuck_at_campaign import DESIGNS, Campaign, campaign_in, detected_on_protocol
-from stuck_at_campaign import finished_campaign, scanned
+from stuck_at_campaign import DESIGNS, campaign_in, faults, finished_campaign
+from stuck_at_campaign import (
+    not_shown,
+    pattern_of,
+    patterns,
+    scanned,
+    transitions_shown,
+)
 
 BOTH = "model = stuck_at,transition\n"
 PLAIN = {
@@ -37,41 +43,6 @@ def core() -> Any:
     return found
 
 
-class _Fault(NamedTuple):
-    status: str
-    exclusion: str
-    collapsed: bool
-
-
-def _faults(db: Path, campaign_type: str) -> dict[tuple[str, str], _Fault]:
-    with connect(db) as conn:
-        rows = conn.execute(
-            "SELECT fault_site_key, fault_type, status, exclusion, collapsed_into "
-            "FROM faults WHERE campaign_id = ?",
-            (latest_campaign_id(conn, campaign_type),),
-        ).fetchall()
-    return {
-        (str(r["fault_site_key"]), str(r["fault_type"])): _Fault(
-            str(r["status"]), str(r["exclusion"]), r["collapsed_into"] is not None
-        )
-        for r in rows
-    }
-
-
-def _patterns(db: Path, campaign_type: str) -> list[tuple[str, str]]:
-    """(launch, capture frame) of each pattern a campaign keeps; no launch: a single
-    capture."""
-    with connect(db) as conn:
-        campaign_id = latest_campaign_id(conn, campaign_type)
-        rows = conn.execute(
-            "SELECT launch_pattern, pattern FROM vectors WHERE campaign_id = ? AND "
-            "run_id = (SELECT MAX(id) FROM runs WHERE campaign_id = ?) "
-            "ORDER BY vector_index",
-            (campaign_id, campaign_id),
-        ).fetchall()
-    return [(str(r["launch_pattern"]), str(r["pattern"])) for r in rows]
-
-
 def _campaign_types(db: Path) -> list[str]:
     """The scan campaigns, oldest first (`ff.py init` starts a combinational one)."""
     with connect(db) as conn:
@@ -80,43 +51,6 @@ def _campaign_types(db: Path) -> list[str]:
             "ORDER BY id"
         )
         return [str(r["campaign_type"]) for r in rows]
-
-
-def _transitions_shown(
-    core: Any, c: Campaign, pattern: Any, rows: list[Any]
-) -> set[int]:
-    """The transition faults ``rows`` a launch-on-capture pattern detects by the full
-    scan protocol."""
-    from faultflow.scan import detection_pipeline as pipeline
-    from faultflow.scan.site_resolution import fault_type_to_sa_code
-
-    result = core.simulate_scan_protocol_faults(
-        str(c.ctx.generic_json),
-        str(CELL_MAP_PATH),
-        faults=[
-            (c.sites[r.fault_site_key], fault_type_to_sa_code(r.fault_type))
-            for r in rows
-        ],
-        unsupported_policy="fail",
-        loc_two_capture=True,
-        **pipeline._protocol_fault_sim_kwargs(c.ctx, pattern),
-    )
-    return {
-        rows[lane["fault_index"]].fault_id
-        for batch in result["batches"]
-        for lane in batch["lanes"]
-        if lane["outcome"] == "pass"
-    }
-
-
-def _pattern_of(core: Any, c: Campaign, launch: str, capture: str) -> Any:
-    from faultflow.scan import detection_pipeline as pipeline
-
-    load = dict(zip(c.order, (bit == "1" for bit in launch or capture)))
-    args = (core, c.ctx, c.view, str(CELL_MAP_PATH), load, c.order, "fail")
-    if launch:
-        return pipeline._launch_scan_pattern(*args, "loc", {})[0]
-    return pipeline._vector_scan_pattern(*args)[0]
 
 
 @pytest.mark.integration
@@ -135,42 +69,17 @@ def test_neither_model_loses_a_fault_its_own_campaign_detects(
         work = tmp_path / campaign_type
         work.mkdir()
         plain = finished_campaign(work, monkeypatch, core, name, model)
-        assert _faults(db, campaign_type) == _faults(work / plain.cfg.db_path, "scan")
+        assert faults(db, campaign_type) == faults(work / plain.cfg.db_path, "scan")
 
-    two_clock = _patterns(db, "scan_transition")
-    kept = dict.fromkeys([*two_clock, *_patterns(db, "scan")])
+    two_clock = patterns(db, "scan_transition")
     assert all(launch for launch, _ in two_clock)
-    with connect(db) as conn:
-        given = conn.execute(
-            "SELECT pattern FROM atpg_candidates WHERE source = 'transition' "
-            "AND campaign_id = ?",
-            (latest_campaign_id(conn, "scan"),),
-        ).fetchall()
-    loads = {str(r["pattern"]) for r in given}
-    assert loads and loads <= {launch for launch, _ in two_clock}
-    # A stuck-at campaign keeps the ones it was given as they are.
-    assert loads <= {launch for launch, _ in _patterns(db, "scan")}
+    # Each campaign's own patterns show its faults, without the other's.
     for campaign_type in PLAIN:
         c = campaign_in(
             tmp_path / "both", core, name, both.cfg, both.ctx, campaign_type
         )
-        verdicts = _faults(db, campaign_type)
-        left = [
-            r
-            for r in c.rows
-            if verdicts[r.fault_site_key, r.fault_type].status == "detected"
-        ]
-        assert left
-        for launch, capture in kept:
-            pattern = _pattern_of(core, c, launch, capture)
-            if campaign_type == "scan":
-                shown = detected_on_protocol(core, c, pattern, left)
-            elif launch and left:
-                shown = _transitions_shown(core, c, pattern, left)
-            else:
-                continue
-            left = [r for r in left if r.fault_id not in shown]
-        assert left == []
+        kept = patterns(db, campaign_type)
+        assert not_shown(core, c, db, campaign_type, kept) == []
 
 
 @pytest.mark.integration
@@ -189,7 +98,7 @@ def test_every_compaction_setting_keeps_both_models_coverage(
     for campaign_type in PLAIN:
         open_faults = [
             key
-            for key, fault in _faults(c.cfg.db_path, campaign_type).items()
+            for key, fault in faults(c.cfg.db_path, campaign_type).items()
             if fault.exclusion == "none"
             and not fault.collapsed
             and fault.status not in ("detected", "redundant")
@@ -218,20 +127,22 @@ def test_each_model_gets_its_report(
         (transition, texts[1], "transition", "scan_transition"),
     ):
         assert report["summary"]["fault_model"] == model
-        faults = _faults(c.cfg.db_path, campaign_type).values()
-        detected = sum(f.status == "detected" and not f.collapsed for f in faults)
+        found = faults(c.cfg.db_path, campaign_type).values()
+        detected = sum(f.status == "detected" and not f.collapsed for f in found)
         assert report["summary"]["detected"] == detected
+        assert report["run"]["vector_count"] == len(
+            patterns(c.cfg.db_path, campaign_type)
+        )
         assert f"fault_model:         {model}\n" in where.read_text("utf-8")
         assert f"{report['summary']['coverage_percent']:.3f}%" in said
         assert str(where) in said
-    patterns = {
-        *_patterns(c.cfg.db_path, "scan"),
-        *_patterns(c.cfg.db_path, "scan_transition"),
+    kept = {
+        *patterns(c.cfg.db_path, "scan"),
+        *patterns(c.cfg.db_path, "scan_transition"),
     }
-    singles = sum(not launch for launch, _ in patterns)
+    singles = sum(not launch for launch, _ in kept)
     assert (
-        f"patterns={len(patterns)} two_clock={len(patterns) - singles} "
-        f"one_clock={singles}"
+        f"patterns={len(kept)} two_clock={len(kept) - singles} " f"one_clock={singles}"
     ) in said
 
     assert run_steps(tmp_path / "chip.ofs", ["status", "--scan"]) == [0]
@@ -254,11 +165,11 @@ def test_a_second_run_asks_for_clean(
     assert run_steps(ofs, [*sim, "--model", "stuck-at"]) == [0]
 
     def refused(*options: str) -> None:
-        before = _campaign_types(db), _faults(db, "scan")
+        before = _campaign_types(db), faults(db, "scan")
         capsys.readouterr()
         assert run_steps(ofs, [*sim, *options]) != [0]
         assert "--clean" in capsys.readouterr().err
-        assert (_campaign_types(db), _faults(db, "scan")) == before
+        assert (_campaign_types(db), faults(db, "scan")) == before
 
     refused()  # a plain campaign is there
     assert run_steps(ofs, [*sim, "--clean"]) == [0]
@@ -354,9 +265,13 @@ def test_an_added_two_clock_pattern_is_credited_for_open_transition_faults(
     monkeypatch.setattr(combined, "credit_transitions", recorded)
     options = ["--set", f"atpg.compaction={compaction}"]
     both = finished_campaign(tmp_path, monkeypatch, core, "resets", BOTH, options)
-    (run,) = runs
+    with connect(both.cfg.db_path) as conn:
+        (newest,) = conn.execute(
+            "SELECT MAX(id) FROM runs WHERE campaign_id = ?", (runs[0].campaign_id,)
+        ).fetchone()
+    run = runs[0]._replace(run_id=newest)  # compacted since, unless there is none
     c = campaign_in(tmp_path, core, "resets", both.cfg, both.ctx, "scan_transition")
-    before = _patterns(both.cfg.db_path, "scan_transition")
+    before = patterns(both.cfg.db_path, "scan_transition")
     with connect(both.cfg.db_path) as conn:
         conn.execute(
             "UPDATE faults SET status = 'undetected' "
@@ -369,7 +284,7 @@ def test_an_added_two_clock_pattern_is_credited_for_open_transition_faults(
             (run.campaign_id,),
         )
         conn.commit()
-    verdicts = _faults(both.cfg.db_path, "scan_transition")
+    verdicts = faults(both.cfg.db_path, "scan_transition")
     left = [
         r
         for r in c.rows
@@ -380,7 +295,7 @@ def test_an_added_two_clock_pattern_is_credited_for_open_transition_faults(
     loads = [{pi: False for pi in c.order}, *c.loads[:4]]
     for load in loads:
         key = "".join("1" if load[pi] else "0" for pi in c.order)
-        shown = _transitions_shown(core, c, _pattern_of(core, c, key, ""), left)
+        shown = transitions_shown(core, c, pattern_of(core, c, key, ""), left)
         left = [r for r in left if r.fault_id not in shown]
         expected |= shown
         if shown:
@@ -398,11 +313,11 @@ def test_an_added_two_clock_pattern_is_credited_for_open_transition_faults(
             "SELECT vector_count FROM runs WHERE id = ?", (run.run_id,)
         ).fetchone()
     assert {int(r["id"]) for r in detected} == expected
-    after = _patterns(both.cfg.db_path, "scan_transition")
+    after = patterns(both.cfg.db_path, "scan_transition")
     assert after[: len(before)] == before and count == len(after)
     assert [launch for launch, _ in after[len(before) :]] == [k for k, _ in added]
     redundant = {k for k, f in verdicts.items() if f.status == "redundant"}
-    now = _faults(both.cfg.db_path, "scan_transition")
+    now = faults(both.cfg.db_path, "scan_transition")
     assert redundant == {k for k, f in now.items() if f.status == "redundant"}
 
 

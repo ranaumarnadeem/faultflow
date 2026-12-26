@@ -184,7 +184,6 @@ class ScanRun(NamedTuple):
     campaign_id: int
     run_id: int  # whose vectors the campaign keeps
     scan_context: dict[str, Any]  # write_reports' argument
-    report: tuple[Path, Path, dict[str, Any]]  # what write_reports returned
 
 
 # Internal pipeline-generation marker (distinct from the faultflow package
@@ -4203,7 +4202,8 @@ class Runner:
                 as_chip_takes(json.loads(export_patterns.read_text("utf-8"))),
             )
         # Compaction grades a stuck-at vector as a single capture, which a half's
-        # launch-on-capture patterns aren't: they are kept as they are.
+        # launch-on-capture patterns aren't: they are compacted with the other half's
+        # (faultflow.scan.joint_compaction).
         compacted = half is None or half.launches is None
         if self.cfg.atpg.compaction != "none" and compacted:
             scan_cell_map = str(resolve_scan_cell_map(self.cfg))
@@ -4399,7 +4399,6 @@ class Runner:
             campaign_id,
             run_id,
             scan_context,
-            (json_path, txt_path, report),
         )
 
     def _scan_patterns(

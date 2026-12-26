@@ -4,7 +4,8 @@ and the stuck-at faults on launch-on-capture patterns it needs.
 run_both_models runs two campaigns, each with its own fault list and report. The
 transition one comes first, as a plain run's, compaction included. The stuck-at one
 adds to its patterns what they leave, and an added pattern that launches on capture is
-graded for the transition faults still open.
+graded for the transition faults still open. The patterns of both are then compacted
+together (faultflow.scan.joint_compaction).
 
 The scan stuck-at ATPG takes the launch-on-capture patterns transition ATPG made
 (run_progressive_scan_atpg's ``launches``) in place of its random fill, and solves
@@ -470,7 +471,7 @@ def _refuse_second_run(cfg: FaultflowConfig) -> None:
         )
 
 
-def _kept_patterns(db_path: Path, run: ScanRun) -> list[tuple[str, str]]:
+def kept_patterns(db_path: Path, run: ScanRun) -> list[tuple[str, str]]:
     """The patterns a campaign keeps, as (launch frame, capture frame) keys, the
     launch frame empty for a single capture."""
     with connect(db_path) as conn:
@@ -482,15 +483,17 @@ def _kept_patterns(db_path: Path, run: ScanRun) -> list[tuple[str, str]]:
     return [(str(row["launch_pattern"]), str(row["pattern"])) for row in rows]
 
 
-def _open_faults(conn: sqlite3.Connection, campaign_id: int) -> list[_FaultRow]:
-    """The faults a new pattern may still detect: every undetected one, those SAT's
-    tests failed on the scan protocol among them (_active_fault_rows drops them)."""
+def fault_rows(
+    conn: sqlite3.Connection, campaign_id: int, status: str
+) -> list[_FaultRow]:
+    """A campaign's gradable faults with this status, the undetected ones SAT's tests
+    failed on the scan protocol among them (_active_fault_rows drops them)."""
     rows = conn.execute(
         "SELECT id, fault_site_key, fault_type, net_id, "
         "COALESCE(atpg_compiled_net_index, compiled_net_index) AS net_index "
-        "FROM faults WHERE campaign_id = ? AND status = 'undetected' "
+        "FROM faults WHERE campaign_id = ? AND status = ? "
         "AND exclusion = 'none' AND collapsed_into IS NULL ORDER BY id",
-        (campaign_id,),
+        (campaign_id, status),
     ).fetchall()
     return [
         _FaultRow(
@@ -514,7 +517,7 @@ def credit_transitions(run: ScanRun, loads: Sequence[dict[str, bool]]) -> int:
     unsupported = cfg.simulation.graph_policy
     credited = 0
     with connect(cfg.db_path) as conn:
-        rows = _open_faults(conn, run.campaign_id)
+        rows = fault_rows(conn, run.campaign_id, "undetected")
         if not rows or not loads:
             return 0
         sites = build_site_key_index(
@@ -599,7 +602,7 @@ def run_both_models(
         purge=purge,
         clean=clean,
     )
-    given = _kept_patterns(cfg.db_path, transition)
+    given = kept_patterns(cfg.db_path, transition)
     log.info(
         "sim    both fault models: the stuck-at faults, on top of %d "
         "launch-on-capture patterns",
@@ -614,7 +617,7 @@ def run_both_models(
         ),
     )
     known = set(given)
-    added = [p for p in _kept_patterns(cfg.db_path, stuck_at) if p not in known]
+    added = [p for p in kept_patterns(cfg.db_path, stuck_at) if p not in known]
     launched = [launch for launch, _ in added if launch]
     credited = credit_transitions(
         transition, [load(launch, stuck_at.input_order) for launch in launched]
@@ -626,24 +629,39 @@ def run_both_models(
         len(added) - len(launched),
         credited,
     )
-    if credited:
-        with connect(cfg.db_path) as conn:
-            transition = transition._replace(
-                report=write_reports(
-                    conn,
-                    transition.ctx.cfg,
-                    scan_context=transition.scan_context,
-                    campaign_id=transition.campaign_id,
-                    suffix="_transition",
-                )
-            )
-    two_clock = len(given) + len(launched)
+    if cfg.atpg.compaction != "none":
+        from faultflow.scan.joint_compaction import compact_both
+
+        transition, stuck_at = compact_both(
+            _load_core(),
+            transition,
+            stuck_at,
+            merge=cfg.atpg.compaction == "dynamic",
+            pack_orders=cfg.atpg.pack_orders,
+        )
+    kept = {
+        pattern
+        for finished in (transition, stuck_at)
+        for pattern in kept_patterns(cfg.db_path, finished)
+    }
+    one_clock = sum(not launch for launch, _ in kept)
     lines = [
-        f"sim complete top={cfg.top} mode=scan patterns={len(given) + len(added)} "
-        f"two_clock={two_clock} one_clock={len(added) - len(launched)}"
+        f"sim complete top={cfg.top} mode=scan patterns={len(kept)} "
+        f"two_clock={len(kept) - one_clock} one_clock={one_clock}"
     ]
-    for model, finished in (("stuck_at", stuck_at), ("transition", transition)):
-        json_path, txt_path, report = finished.report
+    for model, finished, suffix in (
+        ("stuck_at", stuck_at, ""),
+        ("transition", transition, "_transition"),
+    ):
+        # Written again: the credits and the patterns above are newer.
+        with connect(cfg.db_path) as conn:
+            json_path, txt_path, report = write_reports(
+                conn,
+                finished.ctx.cfg,
+                scan_context=finished.scan_context,
+                campaign_id=finished.campaign_id,
+                suffix=suffix,
+            )
         lines.append(
             f"model={model} "
             f"coverage={report['summary']['coverage_percent']:.3f}% "
