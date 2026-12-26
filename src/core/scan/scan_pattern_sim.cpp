@@ -570,6 +570,7 @@ ScanProtocolFaultSimResult simulate_scan_protocol_faults(
           observations_differ(result.golden, faulty_obs, request.unload_mask);
 
       if (request.capture_diffs) {
+        lane.po_differs = faulty_obs.real_po_values != result.golden.real_po_values;
         for (const auto& [chain_id, faulty_bits] : faulty_obs.unload_seqs) {
           const auto& golden_bits = result.golden.unload_seqs.at(chain_id);
           std::vector<bool> diff(faulty_bits.size());

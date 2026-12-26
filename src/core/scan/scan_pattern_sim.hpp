@@ -141,6 +141,9 @@ struct ScanProtocolFaultLaneResult {
   // map here so a caller can tell "no scan-chain diff exists" apart from "a
   // scan-chain diff exists but folds to zero through some fanout map".
   std::map<int, std::vector<bool>> diff_unload_seqs;
+  // capture_diffs only: whether a compared functional output differs at the
+  // capture. No compactor hides that, whatever the unload's differences fold to.
+  bool po_differs = false;
 };
 
 struct ScanProtocolFaultBatchResult {

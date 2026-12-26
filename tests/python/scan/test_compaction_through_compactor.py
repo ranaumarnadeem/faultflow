@@ -30,6 +30,7 @@ from faultflow.scan.detection_pipeline import (
     compactor_visibility,
 )
 from faultflow.scan.protocol import ScanPattern
+from stuck_at_campaign import finished_campaign
 
 _PATTERN = ScanPattern(load_seqs={}, capture_pi_values={}, expected_unload={})
 # Fault 1's differences cancel in the compactor (both chains, same cycle, one
@@ -69,7 +70,12 @@ class _Core:
         self, *args: Any, faults: list[Any], **kwargs: Any
     ) -> dict[str, Any]:
         lanes = [
-            {"fault_index": i, "outcome": "pass", "diff_unload_seqs": self.diffs[i]}
+            {
+                "fault_index": i,
+                "outcome": "pass",
+                "diff_unload_seqs": self.diffs[i],
+                "po_differs": False,
+            }
             for i in range(len(faults))
         ]
         return {"batches": [{"batch_index": 0, "lanes": lanes}]}
@@ -219,3 +225,47 @@ def test_no_credit_past_a_shorter_chains_end_with_a_decompressor(
     )
     assert seen == ([2] if compressed else [1, 2])
     assert lost == ([1] if compressed else []) and possible == set()
+
+
+@pytest.mark.integration
+def test_the_protocol_says_which_faults_an_output_shows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """po_differs is what the same pattern detects with no unload bit compared."""
+    from clock_designs import CELL_MAP_PATH
+    from faultflow.runner.runner import _load_core
+    from faultflow.scan.site_resolution import fault_type_to_sa_code
+
+    core = _load_core()
+    if core is None:
+        pytest.skip("needs the C++ core")
+    c = finished_campaign(tmp_path, monkeypatch, core, "resets")
+    specs = [
+        (c.sites[r.fault_site_key], fault_type_to_sa_code(r.fault_type)) for r in c.rows
+    ]
+    kinds = set()
+    for load in c.loads[:8]:
+        pattern, _ = dp._vector_scan_pattern(
+            core, c.ctx, c.view, str(CELL_MAP_PATH), load, c.order, "fail"
+        )
+        nothing = {k: [False] * len(v) for k, v in pattern.expected_unload.items()}
+
+        def lanes(mask: dict[int, list[bool]]) -> list[dict[str, Any]]:
+            kwargs = dp._protocol_fault_sim_kwargs(
+                c.ctx, replace(pattern, unload_mask=mask)
+            )
+            result = core.simulate_scan_protocol_faults(
+                str(c.ctx.generic_json),
+                str(CELL_MAP_PATH),
+                faults=specs,
+                unsupported_policy="fail",
+                capture_diffs=True,
+                **kwargs,
+            )
+            return [lane for batch in result["batches"] for lane in batch["lanes"]]
+
+        for whole, outputs_only in zip(lanes({}), lanes(nothing)):
+            assert whole["po_differs"] == (outputs_only["outcome"] == "pass")
+            unload = any(any(bits) for bits in whole["diff_unload_seqs"].values())
+            kinds.add((whole["po_differs"], unload))
+    assert len(kinds) == 4  # each alone, both, and neither

@@ -19,7 +19,6 @@ from faultflow.scan.detection_pipeline import (
     _FaultRow,
     _check_compaction_distinguishable,
     _compaction_diff_observable,
-    _fault_has_raw_scan_diff,
     _is_compaction_only_rejected,
     _reject_compaction_indistinguishable,
 )
@@ -45,13 +44,18 @@ def _ctx(compaction_map) -> ScanPipelineContext:
 class _FakeCore:
     """Stubs simulate_scan_protocol_faults, returning a canned
     diff_unload_seqs per lane (keyed by position in the `faults` list this
-    call receives, matching real ordering)."""
+    call receives, matching real ordering). `at_output`: a functional output
+    shows every fault too."""
 
     def __init__(
-        self, lane_diffs: list[dict[int, list[bool]]], outcome: str = "pass"
+        self,
+        lane_diffs: list[dict[int, list[bool]]],
+        outcome: str = "pass",
+        at_output: bool = False,
     ) -> None:
         self.lane_diffs = lane_diffs
         self.outcome = outcome
+        self.at_output = at_output
         self.calls: list[tuple[list, bool | None]] = []
 
     def simulate_scan_protocol_faults(self, *args, faults, **kwargs):
@@ -63,6 +67,7 @@ class _FakeCore:
                 "diff_unload_seqs": (
                     self.lane_diffs[i] if i < len(self.lane_diffs) else {}
                 ),
+                "po_differs": self.at_output,
             }
             for i in range(len(faults))
         ]
@@ -165,17 +170,6 @@ def test_check_compaction_distinguishable_honours_the_pattern_unload_mask(
 
 
 @pytest.mark.unit
-def test_fault_has_raw_scan_diff_false_for_all_false_or_empty() -> None:
-    assert _fault_has_raw_scan_diff({}) is False
-    assert _fault_has_raw_scan_diff({0: [False, False], 1: [False]}) is False
-
-
-@pytest.mark.unit
-def test_fault_has_raw_scan_diff_true_for_any_true() -> None:
-    assert _fault_has_raw_scan_diff({0: [False, True]}) is True
-
-
-@pytest.mark.unit
 def test_check_compaction_distinguishable_all_observable(
     _stub_kwargs: None,
 ) -> None:
@@ -211,14 +205,19 @@ def test_check_compaction_distinguishable_all_observable(
 
 
 @pytest.mark.unit
-def test_check_compaction_distinguishable_po_only_diff_always_included(
-    _stub_kwargs: None,
+@pytest.mark.parametrize(
+    "diff",
+    [{}, {0: [True, True], 1: [True, True]}],
+    ids=["no unload difference", "unload differences that cancel"],
+)
+def test_check_compaction_distinguishable_keeps_what_an_output_shows(
+    _stub_kwargs: None, diff: dict[int, list[bool]]
 ) -> None:
-    # An all-empty diff map means "no scan-chain diff at all" (PO-only
-    # detection) -- always compaction-safe, regardless of fanout.
+    # The compactor never touches a functional output, whatever the unload's
+    # differences fold to.
     compaction_map = CompactionMap(1, [[0, 1]])
     ctx = _ctx(compaction_map)
-    core = _FakeCore(lane_diffs=[{}])
+    core = _FakeCore(lane_diffs=[diff], at_output=True)
     active_rows = [
         _FaultRow(fault_id=1, fault_site_key="s1", fault_type="sa0", net_index=0),
     ]

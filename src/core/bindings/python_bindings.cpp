@@ -928,6 +928,7 @@ py::dict simulate_scan_protocol_faults_py(
         diff_unload[py::int_(chain_id)] = bits;
       }
       lane_dict["diff_unload_seqs"] = diff_unload;
+      lane_dict["po_differs"] = lane.po_differs;
       lanes.append(lane_dict);
     }
     batch_dict["lanes"] = lanes;

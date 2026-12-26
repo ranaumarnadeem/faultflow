@@ -1157,16 +1157,6 @@ def _twin_result(
     return str(solved["result"])
 
 
-def _fault_has_raw_scan_diff(diff_unload_seqs: dict[int, list[bool]]) -> bool:
-    """True iff a fault's faulty/golden unload sequences differ at ANY
-    (chain, cycle) at all -- i.e. it was actually observed via the real
-    scan-chain unload path, not solely via a functional PO the compactor
-    never touches. A PO-only detection is always compaction-safe regardless
-    of what _compaction_diff_observable's fold would compute on an all-zero
-    map -- there is nothing to fold, so it should never be flagged."""
-    return any(any(bits) for bits in diff_unload_seqs.values())
-
-
 def _decompressed_lengths(scan_ctx: ScanPipelineContext) -> dict[int, int] | None:
     """Each chain's length with a decompressor in front of them, None without one.
     Past its own length a chain unloads what was shifted into it meanwhile: the
@@ -1300,14 +1290,13 @@ def _check_compaction_distinguishable(
             }
             if str(lane_dict.get("outcome")) != "pass":
                 continue
-            if not _fault_has_raw_scan_diff(diff_unload_seqs) or (
-                _compaction_diff_observable(
-                    diff_unload_seqs,
-                    fanout,
-                    max_chain_length,
-                    scan_pattern.unload_mask,
-                    lengths,
-                )
+            # The compactor hides nothing a functional output shows.
+            if lane_dict["po_differs"] or _compaction_diff_observable(
+                diff_unload_seqs,
+                fanout,
+                max_chain_length,
+                scan_pattern.unload_mask,
+                lengths,
             ):
                 observable.add(fault_id)
 
