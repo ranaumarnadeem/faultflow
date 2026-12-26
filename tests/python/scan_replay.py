@@ -15,14 +15,15 @@ from __future__ import annotations
 import json
 import subprocess
 from collections import defaultdict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
+from itertools import chain
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 from faultflow.jtag.verify import _stubs
 from faultflow.scan.stil import write_stil
-from faultflow.scan.tester_program import Chip, Cycle, chip_of, cycles
+from faultflow.scan.tester_program import Chip, Cycle, chip_of, pattern_blocks
 from stil_expand import expand, model
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -194,7 +195,8 @@ def replay_on_cells(
     unknown_inputs: Collection[str] = (),
 ) -> list[str]:
     """Every exported pattern, one after another from power-up, on the chip's
-    cells, both ways a tester applies them: each pattern alone, as FaultFlow
+    cells, a run for both fault models' two-clock ones first (pattern_blocks), both
+    ways a tester applies them: each pattern alone, as FaultFlow
     grades it, and each load overlapping the unload before. Each compared output
     that differs (differences) -- an X one included; empty when every one
     matches. `unknown_inputs` are X all along: a wrapped block's INTEST
@@ -211,29 +213,33 @@ def replay_on_cells(
     chip = chip_of(manifest)
     problems: list[str] = []
     for overlap in (False, True):
-        program = cycles(chip, patterns, overlap=overlap)
+        blocks = pattern_blocks(chip, patterns, overlap=overlap)
+        program = list(chain.from_iterable(blocks.values()))
         where = work / ("overlapped" if overlap else "alone")
         testbench = bench(chip, program, unknown_inputs)
         lines = run(chip, testbench, where, set(cfg.blackbox_instances), _models(cfg))
         mode = "overlapped: " if overlap else ""
         problems += [mode + p for p in differences(program, lines)]
-        problems += [mode + p for p in stil_problems(manifest, chip, program, where)]
+        problems += [mode + p for p in stil_problems(manifest, chip, blocks, where)]
     return problems
 
 
 def stil_problems(
-    manifest: dict[str, Any], chip: Chip, program: list[Cycle], work: Path
+    manifest: dict[str, Any],
+    chip: Chip,
+    blocks: Mapping[str, Sequence[Cycle]],
+    work: Path,
 ) -> list[str]:
-    """What is wrong with the STIL of `program`: expanded by STIL's rules it must
-    give exactly the cycles replayed on the cells, whichever signal states a
+    """What is wrong with the STIL of the pattern `blocks`: expanded by STIL's rules
+    it must give exactly the cycles replayed on the cells, whichever signal states a
     reader gives a procedure (stil_expand.expand), and an independent parser
     (Semi-ATE-STIL) must take it."""
-    text = write_stil(chip, program, chains=manifest.get("chains", []))
+    text = write_stil(chip, blocks, chains=manifest.get("chains", []))
     work.mkdir(parents=True, exist_ok=True)
     path = work / "patterns.stil"
     path.write_text(text, encoding="utf-8")
     problems: list[str] = []
-    wanted = model(program)
+    wanted = model(list(chain.from_iterable(blocks.values())))
     for inherit in (False, True):
         expanded = expand(text, inherit=inherit)
         if expanded == wanted:

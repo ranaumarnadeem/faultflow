@@ -12,7 +12,7 @@ import pytest
 
 from faultflow.scan.errors import ScanError
 from faultflow.scan.setup import setup_from_list
-from faultflow.scan.tester_program import chip_of, cycles
+from faultflow.scan.tester_program import chip_of, cycles, pattern_blocks
 
 CORE_PORTS = {
     "clk": {"direction": "input", "bits": [2]},
@@ -281,6 +281,36 @@ def test_overlapped_a_capture_without_the_decompressors_clock_arms_nothing(
     plain = replace(chip, reseed_clock="")
     overlapped = cycles(plain, patterns, overlap=True)
     assert [c.phase for c in overlapped].count("preamble") == 1
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_a_run_for_both_models_gives_a_block_per_kind_of_pattern(
+    tmp_path: Path, overlap: bool
+) -> None:
+    """The two-clock patterns' block, then the one-clock ones', whatever order the file
+    has them in: each a program of its own, a pattern keeping its number in the file."""
+    chip = chip_of(_manifest(tmp_path))
+    one = {**PATTERN, "models": ["stuck_at"]}
+    two = {**PATTERN, "launch": "loc", "models": ["stuck_at", "transition"]}
+    blocks = pattern_blocks(chip, [one, two, two, one], overlap=overlap)
+    assert list(blocks) == ["two_clock", "one_clock"]
+    for name, alike, numbers in (
+        ("two_clock", two, (1, 2)),
+        ("one_clock", one, (0, 3)),
+    ):
+        block = blocks[name]
+        assert list(dict.fromkeys(c.pattern for c in block)) == list(numbers)
+        own = cycles(chip, [alike, alike], overlap=overlap)
+        assert [(c.phase, c.inputs, c.expect) for c in block] == [
+            (c.phase, c.inputs, c.expect) for c in own
+        ]
+        assert [c.unloading for c in block] == [
+            None if c.unloading is None else numbers[c.unloading] for c in own
+        ]
+    assert list(pattern_blocks(chip, [two, two])) == ["two_clock"]
+    # A plain run's patterns, all of one kind and not tagged, are one block.
+    plain = pattern_blocks(chip, [PATTERN, PATTERN], overlap=overlap)
+    assert plain == {"_pattern_": cycles(chip, [PATTERN, PATTERN], overlap=overlap)}
 
 
 def test_a_pattern_loading_one_chain_shifts_its_length(tmp_path: Path) -> None:

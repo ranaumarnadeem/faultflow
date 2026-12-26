@@ -201,10 +201,13 @@ class FlowService:
         output: Path,
         *,
         overlap: bool = True,
+        split: bool = False,
     ) -> OperationResult:
         log.info("patterns start  top=%s", cfg.top)
         runner = self._runner(cfg)
-        message = str(runner.write_patterns(patterns, output, overlap=overlap))
+        message = str(
+            runner.write_patterns(patterns, output, overlap=overlap, split=split)
+        )
         return OperationResult("write-patterns", cfg.top, message)
 
     def shell_coverage(

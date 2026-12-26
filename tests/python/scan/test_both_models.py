@@ -213,8 +213,6 @@ def test_what_it_does_not_model_is_refused_before_it_starts(
             Runner(config).sim(scan=True)
     with pytest.raises(RunnerError, match="--scan"):
         Runner(cfg).sim()
-    with pytest.raises(RunnerError, match="--export-patterns"):
-        Runner(cfg).sim(scan=True, export_patterns=tmp_path / "patterns.json")
     with pytest.raises(RunnerError, match="write-cnf"):
         Runner(cfg).write_cnf("net", "sa0", tmp_path / "out.cnf")
     assert _campaign_types(cfg.db_path) == []

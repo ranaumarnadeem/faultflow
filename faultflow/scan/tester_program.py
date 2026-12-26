@@ -30,6 +30,14 @@ from faultflow.scan.manifest import manifest_clock_net_ids, manifest_clock_off_s
 from faultflow.scan.setup import SetupCycle, setup_from_list
 from faultflow.scan.sharing import shared_scan_inputs
 
+# The pattern blocks of a run for both fault models (faultflow.scan.combined), whose
+# patterns name their models: the ones with a launch and a capture pulse, for either
+# model, and those with a capture alone, for the stuck-at faults no launch leaves
+# visible. A run for one model has patterns of one kind, in one block.
+TWO_CLOCK = "two_clock"
+ONE_CLOCK = "one_clock"
+ONE_BLOCK = "_pattern_"
+
 # A pattern's phases, in the order its cycles come.
 PHASES = ("setup", "preamble", "load", "launch", "capture", "unload")
 
@@ -386,6 +394,40 @@ class Cycle:
     # When the cycle pulses only some of the scan clocks (a setup cycle may),
     # those, sorted; None: all of them.
     clocks: tuple[str, ...] | None = None
+
+
+def for_both_models(patterns: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether a run for both fault models exported them: each names its models."""
+    return any(pattern.get("models") for pattern in patterns)
+
+
+def pattern_blocks(
+    chip: Chip, patterns: Sequence[Mapping[str, Any]], *, overlap: bool = False
+) -> dict[str, list[Cycle]]:
+    """The exported patterns' cycles (`cycles`) by pattern block, in the order a tester
+    applies them: a run for both fault models' two-clock patterns, then its one-clock
+    ones, each kind it has; else the one block of a run for one model. Each block is a
+    program of its own, so it can be applied without the other, and a pattern keeps
+    its number in `patterns`."""
+    if not for_both_models(patterns):
+        return {ONE_BLOCK: cycles(chip, patterns, overlap=overlap)}
+    kinds: dict[str, list[int]] = {TWO_CLOCK: [], ONE_CLOCK: []}
+    for number, pattern in enumerate(patterns):
+        kinds[TWO_CLOCK if pattern.get("launch") else ONE_CLOCK].append(number)
+    return {
+        name: [
+            replace(
+                cycle,
+                pattern=numbers[cycle.pattern],
+                unloading=(
+                    None if cycle.unloading is None else numbers[cycle.unloading]
+                ),
+            )
+            for cycle in cycles(chip, [patterns[i] for i in numbers], overlap=overlap)
+        ]
+        for name, numbers in kinds.items()
+        if numbers
+    }
 
 
 def cycles(

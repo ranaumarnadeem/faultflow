@@ -329,9 +329,14 @@ proc {name} {{args}} {{
         if options.get("bypass") and not scan:
             raise ShellError("run_atpg -bypass needs -scan", "CONFIG", "INVALID_OPTION")
         if stuck_at and transition_model is not None:
-            raise ShellError(
-                "run_atpg takes -sa or -tf, not both", "CONFIG", "INVALID_OPTION"
-            )
+            # One pattern set for both fault models (faultflow.scan.combined).
+            if not scan or transition_model != "broadside":
+                raise ShellError(
+                    "run_atpg takes -sa or -tf, not both, but for one scan pattern "
+                    "set for both fault models: -scan -sa -tf broadside",
+                    "CONFIG",
+                    "INVALID_OPTION",
+                )
         if stuck_at:
             options["stuck_at"] = True
         return self.session.run_atpg(
@@ -1004,11 +1009,15 @@ proc {name} {{args}} {{
         patterns: Path | None = None
         output: Path | None = None
         overlap = True
+        split = False
         index = 0
         while index < len(args):
             key = args[index]
             if key == "-no_overlap":
                 overlap = False
+                index += 1
+            elif key == "-split":
+                split = True
                 index += 1
             elif key == "-patterns" and index + 1 < len(args):
                 patterns = Path(args[index + 1])
@@ -1025,12 +1034,12 @@ proc {name} {{args}} {{
         if patterns is None or output is None:
             raise ShellError(
                 "usage: write_patterns -patterns <file.json> -o <file.stil> "
-                "[-no_overlap]",
+                "[-no_overlap] [-split]",
                 "CONFIG",
                 "INVALID_OPTION",
             )
         return self.session.write_patterns(
-            patterns=patterns, output=output, overlap=overlap
+            patterns=patterns, output=output, overlap=overlap, split=split
         )
 
     def _write_cnf(self, args: list[str]) -> Any:

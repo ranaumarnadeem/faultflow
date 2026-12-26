@@ -135,9 +135,9 @@ libraries) and the decompressor's and compactor's, each mapping only onto
 
 | Key | Allowed values | Default | Meaning |
 |---|---|---|---|
-| `model` (alias `type`) | `stuck_at`, `transition` | `stuck_at` | Fault model. `model` is preferred; `type` is a back-compat alias |
+| `model` (alias `type`) | `stuck_at`, `transition`, `stuck_at,transition` | `stuck_at` | Fault model. `model` is preferred; `type` is a back-compat alias. Both, in either order, make one pattern set for the two (see [One pattern set for both fault models](#one-pattern-set-for-both-fault-models)) |
 | `launch` | `loc`, `los` | `loc` | Transition launch style for **scan** transition ATPG. `los` (launch-on-shift) is supported for the scan flow only; combinational broadside transition rejects `los`. LOS rests on assumptions faultflow doesn't check (see [How far to trust launch-on-shift](../getting_started/concepts.md#how-far-to-trust-launch-on-shift)); use `loc` for the number you sign off on |
-| `collapsing` | bool | `true` (see note) | Enable equivalence-only fault collapsing — never dominance, so coverage is provably unchanged (see [Collapsing rules](../collapsing_rules.md)). `transition` + `collapsing=true` is an error |
+| `collapsing` | bool | `true` (see note) | Enable equivalence-only fault collapsing — never dominance, so coverage is provably unchanged (see [Collapsing rules](../collapsing_rules.md)). `transition` + `collapsing=true` is an error; in a run for both models it applies to the stuck-at faults alone |
 | `include_clock_faults` | bool | `false` | Count clock-net faults in the denominator |
 | `include_reset_faults` | bool | `false` | Grade async reset/set-tree faults via implication instead of excluding them. In a scan test a pattern may then set a reset input active, in the capture only: the input stays inactive while the chains shift (`shift_pi_values` in exported patterns). Fingerprinted — toggling it forces a fresh campaign |
 | `possible_credit` | 0 to 100 | `50` | With `[simulation] engine = x`: the coverage credit, in percent of a detection, of a fault only possibly detected (see below). Changes the percentages only, never a fault's status, so it is not fingerprinted |
@@ -148,6 +148,42 @@ libraries) and the decompressor's and compactor's, each mapping only onto
 explicitly, so out-of-the-box runs have collapsing **off** — but deleting that
 line rather than setting it turns collapsing back on.
 ```
+
+### One pattern set for both fault models
+
+```ini
+[fault_model]
+model  = stuck_at,transition
+launch = loc
+```
+
+`sim --scan` then makes one scan test for both, with fewer patterns than a stuck-at and
+a transition run need between them, and loses no fault either would detect:
+
+1. transition ATPG, as a transition run's;
+2. its patterns are graded for the stuck-at faults;
+3. stuck-at ATPG on what is left. Each test it finds is first tried with a launch clock
+   added, so that it can serve both models, and kept with its single capture when the
+   extra clock hides the fault;
+4. the patterns of both are compacted together: one goes only if neither model needs it.
+   With `[atpg] compaction = dynamic`, patterns with a launch merge with each other, and
+   the ones without with each other.
+
+So the set has two kinds of pattern. A `two_clock` pattern is load, launch, capture,
+unload, and tests both models. A `one_clock` pattern is load, capture, unload, and is
+there only for stuck-at faults no `two_clock` pattern shows. Stuck-at coverage needs both
+kinds; transition coverage needs the `two_clock` ones alone.
+
+Each model keeps a campaign and a report of its own, and a summary covers the two
+([Outputs](outputs.md#coverage_summaryrpt)). `--export-patterns` writes one file, each
+pattern with the `models` it is for, and
+[`write-patterns`](running_without_shell.md#write-patterns) one STIL file with a pattern
+block per kind, or with `--split` a file per kind.
+
+It covers plain scan runs, launch on capture, on the two-valued engine. A run with launch
+on shift, scan compression or response compaction, the compression bypass, INTEST or
+EXTEST, blackboxes, non-scan cells, held inputs or `engine = x` is refused, and so is a
+second run without `--clean`: these runs don't resume.
 
 ## `[simulation]`
 

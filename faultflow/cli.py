@@ -644,6 +644,13 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Apply each pattern alone, its unload not overlapping the next load",
     )
+    write_patterns.add_argument(
+        "--split",
+        action="store_true",
+        help="Patterns of a run for both fault models: a file for the two-clock ones "
+        "(<output>_two_clock) and one for the one-clock ones (<output>_one_clock), not "
+        "one file with a pattern block each",
+    )
 
     write_cnf = sub.add_parser(
         "write-cnf",
@@ -1191,7 +1198,11 @@ def main(argv: list[str] | None = None) -> int:
             print(service.shell_coverage(cfg, args.patterns, args.output).message)
         elif args.command == "write-patterns":
             written = service.write_patterns(
-                cfg, args.patterns, args.output, overlap=not args.no_overlap
+                cfg,
+                args.patterns,
+                args.output,
+                overlap=not args.no_overlap,
+                split=args.split,
             )
             print(written.message)
         elif args.command == "write-cnf":

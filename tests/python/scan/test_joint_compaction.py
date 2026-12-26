@@ -139,7 +139,7 @@ def test_a_pattern_neither_model_needs_goes(
     assert sum(_kinds(db)) < total
     _check(core, tmp_path, c)
     with connect(db) as conn:
-        for old, new, had in zip(runs, after, before):
+        for old, new, had in zip(runs, (after.transition, after.stuck_at), before):
             assert new.run_id > old.run_id and new.campaign_id == old.campaign_id
             rows = conn.execute(
                 "SELECT launch_pattern, pattern FROM vectors WHERE run_id = ? "

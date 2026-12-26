@@ -363,7 +363,7 @@ def test_write_patterns_needs_its_files_and_a_scanned_design(tmp_path: Path) -> 
     with pytest.raises(ShellError) as exc:
         bridge.call("write_patterns", "-patterns", "patterns.json")
     assert exc.value.code == ("FAULTFLOW", "CONFIG", "INVALID_OPTION")
-    for flags in ([], ["-no_overlap"]):
+    for flags in ([], ["-no_overlap"], ["-split"]):
         with pytest.raises(ShellError) as exc:
             bridge.call("write_patterns", "-patterns", "p.json", "-o", "x.stil", *flags)
         assert exc.value.code == ("FAULTFLOW", "PRECONDITION", "SCAN_REQUIRED")

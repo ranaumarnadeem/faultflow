@@ -122,7 +122,14 @@ from faultflow.scan.sharing import (
     shared_scan_inputs,
 )
 from faultflow.scan.stil import write_stil
-from faultflow.scan.tester_program import check_chip_setup, chip_of, cycles
+from faultflow.scan.tester_program import (
+    ONE_CLOCK,
+    TWO_CLOCK,
+    check_chip_setup,
+    chip_of,
+    for_both_models,
+    pattern_blocks,
+)
 from faultflow.scan.shift_controls import (
     shift_control_message,
     shift_control_violations,
@@ -1847,12 +1854,19 @@ class Runner:
         )
 
     def write_patterns(
-        self, patterns: Path, output: Path, *, overlap: bool = True
+        self,
+        patterns: Path,
+        output: Path,
+        *,
+        overlap: bool = True,
+        split: bool = False,
     ) -> str:
         """Scan patterns `sim --scan --export-patterns` exported, as STIL: the
         cycles a tester applies to the chip (faultflow.scan.tester_program), the
         scanned netlist or the one compression or compaction composed -- each
-        load overlapping the unload before, or each pattern alone."""
+        load overlapping the unload before, or each pattern alone. A run for both
+        fault models has a pattern block per kind of pattern, in one file, or with
+        ``split`` a file each, beside ``output`` and named after it and the kind."""
         manifest_path = self._scan_manifest_path()
         if not manifest_path.exists():
             raise RunnerError(f"scan manifest not found: {manifest_path}")
@@ -1860,6 +1874,12 @@ class Runner:
             raise RunnerError(f"exported patterns not found: {patterns}")
         manifest = load_manifest(manifest_path)
         exported = json.loads(patterns.read_text(encoding="utf-8"))
+        if split and not for_both_models(exported):
+            raise RunnerError(
+                "--split writes a file per kind of pattern, which only a run for both "
+                f"fault models ([fault_model] model = {BOTH_MODELS}) has: {patterns} "
+                "holds one model's"
+            )
         try:
             # WS_EXTEST's patterns shift the chip's serial chain.
             manifest = for_patterns(
@@ -1868,20 +1888,40 @@ class Runner:
         except (ScanError, WrapError) as exc:
             raise RunnerError(str(exc)) from exc
         chains = manifest.get("chains", [])
+        if not isinstance(chains, list):
+            chains = []
         try:
             chip = chip_of(manifest)
-            program = cycles(chip, exported, overlap=overlap)
-            text = write_stil(
-                chip, program, chains=chains if isinstance(chains, list) else []
-            )
+            blocks = pattern_blocks(chip, exported, overlap=overlap)
+            files = {output: blocks}
+            if split:
+                files = {
+                    output.with_name(f"{output.stem}_{name}{output.suffix}"): {
+                        name: blocks[name]
+                    }
+                    for name in (TWO_CLOCK, ONE_CLOCK)
+                    if name in blocks
+                }
+            texts = {
+                path: write_stil(chip, held, chains=chains)
+                for path, held in files.items()
+            }
         except ScanError as exc:
             raise RunnerError(str(exc)) from exc
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(text, encoding="utf-8")
+        if split:
+            for name in (TWO_CLOCK, ONE_CLOCK):
+                # An earlier split's, when these patterns have none of the kind.
+                stale = output.with_name(f"{output.stem}_{name}{output.suffix}")
+                if stale not in texts:
+                    stale.unlink(missing_ok=True)
+        for path, text in texts.items():
+            path.write_text(text, encoding="utf-8")
         return (
             f"patterns written top={self.cfg.top} chip={chip.top} "
-            f"patterns={len(exported)} cycles={len(program)} "
-            f"overlapped={'yes' if overlap else 'no'} stil={output}"
+            f"patterns={len(exported)} cycles={sum(map(len, blocks.values()))} "
+            f"overlapped={'yes' if overlap else 'no'} "
+            + " ".join(f"stil={path}" for path in texts)
         )
 
     def write_cnf(self, site: str, fault_type: str, output: Path) -> str:
@@ -3423,7 +3463,7 @@ class Runner:
         if both_models:
             from faultflow.scan.combined import refuse_run
 
-            refuse_run(self.cfg, scan=scan, export_patterns=export_patterns)
+            refuse_run(self.cfg, scan=scan)
         if ext is not None and self.cfg.fault_model.model == "transition":
             # Each external vector is one combinational vector, not a
             # launch/capture pair: the core grades them for stuck-at faults,
@@ -3467,6 +3507,7 @@ class Runner:
                     clean=clean,
                     max_rounds=max_rounds,
                     target_coverage=target_coverage,
+                    export_patterns=export_patterns,
                 )
             return self.sim_scan(
                 purge=purge,

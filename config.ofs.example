@@ -19,6 +19,7 @@ yosys_ver = 0.61+129
 # model = stuck_at | transition  (`type` is accepted as a back-compat alias).
 # transition is two-pattern (STR/STF) ATPG: combinational broadside plus scan LOC/LOS.
 # It requires collapsing = false.
+# model = stuck_at,transition: one scan pattern set for both (sim --scan, launch = loc).
 model                = stuck_at
 # launch = loc | los  (launch-on-capture, or launch-on-shift for the scan flow).
 launch               = loc

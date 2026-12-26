@@ -1,7 +1,7 @@
 """Finished scan campaigns of small sky130 designs, for the tests of one test set for
 both fault models (tests/python/scan/test_stuck_at_on_launch.py,
-test_stuck_at_top_up.py, test_both_models.py, test_joint_compaction.py), and the full
-scan protocol as their reference."""
+test_stuck_at_top_up.py, test_both_models.py, test_joint_compaction.py,
+test_both_models_export.py), and the full scan protocol as their reference."""
 
 from __future__ import annotations
 

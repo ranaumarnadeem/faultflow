@@ -5,7 +5,9 @@ run_both_models runs two campaigns, each with its own fault list and report. The
 transition one comes first, as a plain run's, compaction included. The stuck-at one
 adds to its patterns what they leave, and an added pattern that launches on capture is
 graded for the transition faults still open. The patterns of both are then compacted
-together (faultflow.scan.joint_compaction).
+together (faultflow.scan.joint_compaction), exported to one file, each tagged with
+the models whose campaign keeps it, and summed up beside the two reports
+(faultflow.reporter.both_models).
 
 The scan stuck-at ATPG takes the launch-on-capture patterns transition ATPG made
 (run_progressive_scan_atpg's ``launches``) in place of its random fill, and solves
@@ -48,7 +50,14 @@ from faultflow.db.candidates import (
 )
 from faultflow.runner.progressive_atpg import pattern_key
 from faultflow.reporter import write_reports
-from faultflow.runner.runner import Runner, RunnerError, ScanRun, _load_core
+from faultflow.reporter.both_models import Made, write_summary
+from faultflow.runner.runner import (
+    Runner,
+    RunnerError,
+    ScanRun,
+    _load_core,
+    _replace_json,
+)
 from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.detection_pipeline import (
     ScanPipelineContext,
@@ -60,7 +69,9 @@ from faultflow.scan.detection_pipeline import (
     _process_scan_candidate,
     _protocol_fault_sim_kwargs,
     _vector_outputs,
+    _vector_scan_pattern,
 )
+from faultflow.scan.pattern_export import scan_pattern_to_dict
 from faultflow.scan.protocol import ScanPattern
 from faultflow.scan.site_resolution import build_site_key_index, fault_type_to_sa_code
 from faultflow.scan.verify import reduced_protocol_matches
@@ -294,8 +305,8 @@ class LaunchFirst:
     def _pattern(
         self, vector: dict[str, bool], captured: dict[str, bool]
     ) -> ScanPattern:
-        """The scan pattern loaded with ``vector``, the outputs' values at its capture
-        among its expected ones, checked on the scanned netlist (the golden gate)."""
+        """The scan pattern loaded with ``vector``, checked on the scanned netlist
+        (the golden gate)."""
         ctx = self.scan_ctx
         pattern, _ = _launch_scan_pattern(
             self.core,
@@ -308,14 +319,6 @@ class LaunchFirst:
             "loc",
             {},
         )
-        observed = _observed_outputs(ctx)
-        pattern = replace(
-            pattern,
-            capture_pi_values={
-                **pattern.capture_pi_values,
-                **{name: captured[name] for name in observed},
-            },
-        )
         try:
             reduced_protocol_matches(
                 ctx.cfg,
@@ -323,7 +326,7 @@ class LaunchFirst:
                 ctx.generic_json,
                 pattern,
                 reduced_vector=captured,
-                functional_output_order=observed,
+                functional_output_order=_observed_outputs(ctx),
                 loc_two_capture=True,
             )
         except Exception as exc:
@@ -428,9 +431,7 @@ class Half:
     launches: Sequence[dict[str, bool]] | None = None
 
 
-def refuse_run(
-    cfg: FaultflowConfig, *, scan: bool, export_patterns: Path | None
-) -> None:
+def refuse_run(cfg: FaultflowConfig, *, scan: bool) -> None:
     """Refuse a run for both fault models this doesn't do yet, as far as its config
     says (refuse_top_up: what the ATPG view says)."""
     unmodelled = {
@@ -444,7 +445,6 @@ def refuse_run(
         "blackboxes": bool(cfg.blackbox_instances),
         "non-scan cells or held inputs": bool(cfg.scan.nonscan_cells or cfg.scan.hold),
         "[atpg] random_only": cfg.atpg.random_only,
-        "--export-patterns": export_patterns is not None,
     }
     for what, present in unmodelled.items():
         if present:
@@ -564,6 +564,51 @@ def credit_transitions(run: ScanRun, loads: Sequence[dict[str, bool]]) -> int:
     return credited
 
 
+def _shown_by_transitions(run: ScanRun) -> int:
+    """How many stuck-ats the transition campaign's patterns detected in the stuck-at
+    campaign, before its ATPG added any (LaunchFirst.accept_given)."""
+    with connect(run.ctx.cfg.db_path) as conn:
+        (count,) = conn.execute(
+            "SELECT COUNT(*) FROM fault_detections d "
+            "JOIN vectors v ON v.campaign_id = d.campaign_id AND v.run_id = d.run_id "
+            "AND v.vector_index = d.vector_index "
+            "JOIN atpg_candidates c ON c.accepted_vector_id = v.id "
+            "WHERE d.campaign_id = ? AND d.run_id = ? AND c.source = 'transition'",
+            (run.campaign_id, run.run_id),
+        ).fetchone()
+    return int(count)
+
+
+def _export(path: Path, transition: ScanRun, stuck_at: ScanRun) -> None:
+    """Write the patterns the two campaigns keep as one file: the two-clock ones, then
+    the one-clock ones, each with the ``models`` whose campaign keeps it."""
+    core = _load_core()
+    cfg = stuck_at.ctx.cfg
+    cell_map = str(resolve_scan_cell_map(cfg))
+    models: dict[tuple[str, str], list[str]] = {}
+    for model, run in (("stuck_at", stuck_at), ("transition", transition)):
+        for key in kept_patterns(cfg.db_path, run):
+            models.setdefault(key, []).append(model)
+    exported = []
+    for launch, capture in sorted(models, key=lambda key: not key[0]):
+        load = dict(
+            zip(stuck_at.input_order, (bit == "1" for bit in launch or capture))
+        )
+        args = (core, stuck_at.ctx, str(stuck_at.view), cell_map, load)
+        policy = cfg.simulation.graph_policy
+        if launch:
+            pattern, _ = _launch_scan_pattern(
+                *args, stuck_at.input_order, policy, "loc", {}
+            )
+        else:
+            pattern, _ = _vector_scan_pattern(*args, stuck_at.input_order, policy)
+        exported.append(
+            {**scan_pattern_to_dict(pattern), "models": models[launch, capture]}
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _replace_json(path, exported)
+
+
 def run_both_models(
     cfg: FaultflowConfig,
     *,
@@ -571,11 +616,15 @@ def run_both_models(
     clean: bool,
     max_rounds: int | None,
     target_coverage: float | None,
+    export_patterns: Path | None = None,
 ) -> str:
     """The transition campaign, then the stuck-at campaign on top of its patterns.
     Returns the run's summary."""
     if not clean:
         _refuse_second_run(cfg)
+    if export_patterns is not None:
+        # Never a file an earlier run left, should this one stop.
+        export_patterns.unlink(missing_ok=True)
     config_hash = Runner(cfg).config_hash()
 
     def run(
@@ -629,26 +678,37 @@ def run_both_models(
         len(added) - len(launched),
         credited,
     )
-    if cfg.atpg.compaction != "none":
-        from faultflow.scan.joint_compaction import compact_both
+    from faultflow.scan.joint_compaction import compact_both, only_on_one_clock
 
-        transition, stuck_at = compact_both(
+    made = Made(
+        for_transitions=len(given),
+        stuck_ats_on_those=_shown_by_transitions(stuck_at),
+        two_clock=len(launched),
+        one_clock=len(added) - len(launched),
+    )
+    if cfg.atpg.compaction == "none":
+        only = only_on_one_clock(_load_core(), transition, stuck_at)
+    else:
+        transition, stuck_at, only = compact_both(
             _load_core(),
             transition,
             stuck_at,
             merge=cfg.atpg.compaction == "dynamic",
             pack_orders=cfg.atpg.pack_orders,
         )
-    kept = {
-        pattern
-        for finished in (transition, stuck_at)
-        for pattern in kept_patterns(cfg.db_path, finished)
+    if export_patterns is not None:
+        _export(export_patterns, transition, stuck_at)
+    own = {
+        "stuck_at": kept_patterns(cfg.db_path, stuck_at),
+        "transition": kept_patterns(cfg.db_path, transition),
     }
+    kept = {*own["stuck_at"], *own["transition"]}
     one_clock = sum(not launch for launch, _ in kept)
     lines = [
         f"sim complete top={cfg.top} mode=scan patterns={len(kept)} "
         f"two_clock={len(kept) - one_clock} one_clock={one_clock}"
     ]
+    reports: dict[str, tuple[Path, dict[str, Any]]] = {}
     for model, finished, suffix in (
         ("stuck_at", stuck_at, ""),
         ("transition", transition, "_transition"),
@@ -662,9 +722,11 @@ def run_both_models(
                 campaign_id=finished.campaign_id,
                 suffix=suffix,
             )
+        reports[model] = txt_path, report["summary"]
         lines.append(
             f"model={model} "
             f"coverage={report['summary']['coverage_percent']:.3f}% "
             f"report={txt_path} json={json_path}"
         )
+    lines.append(f"summary={write_summary(cfg, own, reports, made, only)}")
     return "\n".join(lines)

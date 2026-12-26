@@ -3,7 +3,10 @@ rules: every signal keeps its last waveform character; a condition statement (C)
 sets characters without a cycle; each vector (V) is one cycle; Loop repeats; a
 procedure call runs the procedure with its arguments, each '#' taking the next
 character of each of its signals' data, the Shift repeating until the data is used
-up; a macro (the test setup program's) runs in its caller's place.
+up; a macro (the test setup program's) runs in its caller's place. The burst's pattern
+blocks run in the order its PatList gives, each from every signal undefined: STIL
+would carry the block before's characters on, which a block written to its own file
+(write-patterns --split) can't count on.
 
 Readers differ on the signal states a procedure starts from and leaves. As a
 subroutine with its own states, it starts with every signal undefined and its
@@ -117,7 +120,19 @@ def expand(text: str, *, inherit: bool = False) -> list[ExpandedCycle]:
         _name(s.words[0]): s.body or []
         for s in (blocks["MacroDefs"].body or [] if "MacroDefs" in blocks else [])
     }
-    pattern = next(s for s in top if s.words and s.words[0] == "Pattern")
+    patterns = {
+        _name(s.words[1]): s.body or []
+        for s in top
+        if s.words and s.words[0] == "Pattern"
+    }
+    listed = [
+        _name(entry.words[0])
+        for statement in blocks["PatternBurst"].body or []
+        if statement.words == ["PatList"]
+        for entry in statement.body or []
+    ]
+    if sorted(listed) != sorted(patterns):
+        raise ValueError(f"STIL: the burst lists {listed}, not {sorted(patterns)}")
     state: dict[str, str | None] = dict.fromkeys(direction)
     cycles: list[ExpandedCycle] = []
 
@@ -219,7 +234,9 @@ def expand(text: str, *, inherit: bool = False) -> list[ExpandedCycle]:
             else:
                 raise ValueError(f"STIL: statement {words} isn't expanded here")
 
-    run(pattern.body or [], {})
+    for name in listed:
+        state.update(dict.fromkeys(state))
+        run(patterns[name], {})
     return cycles
 
 

@@ -9,6 +9,8 @@ deliverables live at the top of that directory; transient internal state lives i
 ```text
 output/<top>/
 ├── coverage.rpt           # human-readable coverage report
+├── coverage_transition.rpt # the transition faults' (model = stuck_at,transition)
+├── coverage_summary.rpt   # both models at a glance (model = stuck_at,transition)
 ├── rule_check.rpt         # DFT rule-check report (rule_check command)
 ├── report.rpt             # unified report (shell `report` command)
 ├── <top>_wrapped.v        # wrap deliverable: the design in its IEEE 1500 wrapper, sky130 cells
@@ -63,6 +65,23 @@ A plain-text summary of the campaign: the coverage headline, the fault classific
 counts, the policy in effect, and per-node detail. The file name is set by
 `[report] output`. (The interactive shell additionally writes `report.rpt`, a unified
 report with a scan-focused headline; the batch CLI flow produces `coverage.rpt`.)
+
+## `coverage_summary.rpt`
+
+Written by a run for both fault models
+([`model = stuck_at,transition`](configuration.md#one-pattern-set-for-both-fault-models)),
+whose `coverage.rpt` is the stuck-at faults' report and `coverage_transition.rpt` the
+transition faults'. It gives the patterns of each kind (`two_clock`, `one_clock`), and per
+model its coverage and the patterns it needs. Then it says what the `one_clock` patterns
+are there for: how many detected stuck-at faults show on no `two_clock` pattern. Last come
+the patterns ATPG made for each model, before both were compacted together.
+
+`.faultflow/intermediate/coverage_summary.json` holds the same: `patterns` (`total`,
+`two_clock`, `one_clock`), `models` (per model `coverage_percent`, `detected`,
+`denominator`, its `patterns` by kind and its `report`; the stuck-at one also
+`only_on_one_clock`) and `atpg` (`for_transitions`, the patterns made for the transition
+faults; `stuck_ats_on_those`, the stuck-at faults they detect too; `two_clock` and
+`one_clock`, the patterns added for the rest).
 
 ## `coverage_report.json`
 
@@ -162,6 +181,10 @@ and each chain's `launch_scan_in` bit at its scan input. In a design with more t
 capture set (see [`[clocks]`](configuration.md)), every pattern carries
 `capture_clocks`, the scan clocks its launch and capture pulse: the others stay at their
 off levels, their flops holding the load, while the load and unload shift every chain.
+A run for both fault models
+exports its patterns with a launch first, then the ones without, each with `models`: the
+fault models that need it (`stuck_at`, `transition`). A model's patterns alone show every
+fault its report counts.
 `capture_pi_values` holds the
 primary inputs' values and the primary outputs' expected values at the capture
 (but an output a blackbox's unknown value reaches); a bus port's bits are named

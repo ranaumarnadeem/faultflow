@@ -457,11 +457,12 @@ COMMAND_HELP = {
         "[-max ROUNDS] [-target PERCENT] [-export-patterns PATH]",
         "Run native SAT ATPG",
         "Runs combinational ATPG for the config's fault model (stuck-at unless "
-        "fault_model.model says transition); -sa forces stuck-at. Use -scan for "
+        "fault_model.model says otherwise); -sa forces stuck-at. Use -scan for "
         "scan-protocol "
         "ATPG (needs a fresh scan check). -bypass runs it through the compression "
         "bypass, the chains on their plain pins, as a campaign of its own. "
         "-tf broadside|los switches to transition-fault ATPG (los is scan-only). "
+        "-scan -sa -tf broadside makes one pattern set for both fault models. "
         "-serial_ref runs isolated serial-reference diagnostics without updating "
         "production coverage. "
         "-export-patterns PATH writes scan pattern JSON, consumed by "
@@ -501,13 +502,15 @@ COMMAND_HELP = {
     ),
     "write_patterns": CommandHelp(
         "Output",
-        "write_patterns -patterns <file.json> -o <file.stil> [-no_overlap]",
+        "write_patterns -patterns <file.json> -o <file.stil> [-no_overlap] [-split]",
         "Write exported scan patterns as STIL",
         "The patterns run_atpg -export-patterns wrote, as the cycles a tester "
         "applies to the chip -- the scanned netlist, or the one scan compression "
         "or compaction composed -- in STIL (IEEE 1450), loads and unloads calls of "
         "one load_unload procedure. Each load also unloads the pattern before; "
-        "-no_overlap applies each pattern alone, as FaultFlow grades it. No WGL.",
+        "-no_overlap applies each pattern alone, as FaultFlow grades it. Patterns of "
+        "a run for both fault models are two pattern blocks, two_clock and one_clock; "
+        "-split writes a file for each. No WGL.",
         "add_scan, and patterns exported from this scan campaign.",
         "write_patterns -patterns patterns.json -o chip.stil",
     ),

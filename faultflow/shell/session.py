@@ -9,6 +9,7 @@ from typing import Any, Callable, Mapping
 
 from faultflow.command_args import describe_options
 from faultflow.config import (
+    BOTH_MODELS,
     OPTION_SECTIONS,
     SKY130_CELL_LIB,
     WALL_CLOCK_SAT_KEYS,
@@ -725,10 +726,17 @@ class ProjectSession:
         cfg = self.materialize_config()
         if bool(options.pop("bypass", False)):
             cfg = replace(cfg, scan_bypass=True)
-        if bool(options.pop("stuck_at", False)):
+        stuck_at = bool(options.pop("stuck_at", False))
+        if stuck_at and transition_model is not None:
+            # -sa -tf broadside: one pattern set for both, launched on capture.
+            cfg = replace(
+                cfg,
+                fault_model=replace(cfg.fault_model, model=BOTH_MODELS, launch="loc"),
+            )
+        elif stuck_at:
             # -sa: stuck-at even when the config's fault_model.model is transition.
             cfg = replace(cfg, fault_model=replace(cfg.fault_model, model="stuck_at"))
-        if transition_model is not None:
+        elif transition_model is not None:
             if cfg.fault_model.collapsing:
                 raise unsupported(
                     "fault collapsing is not supported for transition ATPG; "
@@ -849,12 +857,17 @@ class ProjectSession:
         )
 
     def write_patterns(
-        self, *, patterns: Path, output: Path, overlap: bool = True
+        self,
+        *,
+        patterns: Path,
+        output: Path,
+        overlap: bool = True,
+        split: bool = False,
     ) -> OperationResult:
         if not self.scan_inserted:
             raise precondition("run add_scan first", "SCAN_REQUIRED")
         return self.service.write_patterns(
-            self.materialize_config(), patterns, output, overlap=overlap
+            self.materialize_config(), patterns, output, overlap=overlap, split=split
         )
 
     def scan_compress(self, options: Mapping[str, str]) -> OperationResult:

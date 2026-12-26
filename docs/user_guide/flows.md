@@ -63,7 +63,7 @@ Every grading command takes the same choices, which are options, not steps:
 
 | Option | Values |
 |---|---|
-| `--model` | `stuck-at`, `transition` |
+| `--model` | `stuck-at`, `transition`; with `sim --scan` also `stuck-at,transition`, [one pattern set for both](configuration.md#one-pattern-set-for-both-fault-models) |
 | `--launch` | `loc`, `los` (scan transition only) |
 | `--engine` | `two_valued`, `x` (latches, combinational loops, tristate buses) |
 | `--export-patterns` | write the patterns `write-patterns` turns into STIL |

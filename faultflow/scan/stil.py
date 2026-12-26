@@ -13,7 +13,8 @@ starts from its caller's characters and leaves its own, or starts afresh and giv
 its caller's back, so the STIL relies on neither: the procedure sets every signal
 itself, a call passing the inputs' values, and after a call the writer sets again
 every group the next cycle needs. Otherwise a condition statement sets only what
-changes. The procedure leaves every output but the scan outputs uncompared (X),
+changes. A Pattern block counts on nothing the block before left, so each can be
+run alone. The procedure leaves every output but the scan outputs uncompared (X),
 and only the capture vectors and the shifts' scan outputs compare anything.
 
 With scan compression, the scan inputs are the compression channels: a call passes
@@ -34,13 +35,19 @@ from itertools import groupby
 from typing import Any, Mapping, Sequence
 
 from faultflow.scan.errors import ScanError
-from faultflow.scan.tester_program import Chip, Cycle
+from faultflow.scan.tester_program import ONE_BLOCK, ONE_CLOCK, TWO_CLOCK, Chip, Cycle
 
 WAVEFORM_TABLE = "_wft_"
 PROCEDURE = "load_unload"
 SETUP_MACRO = "test_setup"
-PATTERN = "_pattern_"
 BURST = "_burst_"
+# What the header says of a run for both fault models' Pattern blocks.
+BLOCK_NOTES = {
+    TWO_CLOCK: "a launch and a capture pulse after each load, for transition and "
+    "stuck-at faults.",
+    ONE_CLOCK: "one capture pulse after each load, for the stuck-at faults the "
+    f"{TWO_CLOCK} patterns don't show: stuck-at coverage needs both.",
+}
 
 
 @dataclass(frozen=True)
@@ -117,25 +124,31 @@ def _assign(pairs: Sequence[tuple[str, str]]) -> str:
 
 def write_stil(
     chip: Chip,
-    program: Sequence[Cycle],
+    program: Sequence[Cycle] | Mapping[str, Sequence[Cycle]],
     *,
     chains: Sequence[Mapping[str, Any]] = (),
     title: str = "",
     timing: Timing = Timing(),
 ) -> str:
-    """`program` (tester_program.cycles on `chip`) as STIL. `chains` are the scan
-    manifest's chains, for ScanStructures."""
+    """`program` (tester_program.cycles on `chip`, or its pattern_blocks: a Pattern
+    block each, in one burst) as STIL. `chains` are the scan manifest's chains, for
+    ScanStructures."""
+    blocks = program if isinstance(program, Mapping) else {ONE_BLOCK: program}
+    applied_cycles = [cycle for block in blocks.values() for cycle in block]
     groups = _groups(chip)
     lines = ["STIL 1.0;", "", "Header {"]
     lines.append(
         f"    Title {_quoted(title or f'FaultFlow scan patterns: {chip.top}')};"
     )
-    overlapped = any(cycle.unloading not in (None, cycle.pattern) for cycle in program)
-    setup = _setup_run(program)
+    overlapped = any(
+        cycle.unloading not in (None, cycle.pattern) for cycle in applied_cycles
+    )
+    setup = _setup_run(applied_cycles)
     applied = (
         "Each load also unloads the pattern before; the "
         + ("test_setup macro and the " if setup else "")
-        + "preamble are given once, first, and a last unload ends the patterns."
+        + "preamble are given once, first, and a last unload ends the patterns"
+        + (" of each Pattern block." if len(blocks) > 1 else ".")
         if overlapped
         else "Each pattern alone: its "
         + ("test_setup macro, " if setup else "")
@@ -144,6 +157,11 @@ def write_stil(
     lines += [
         '    Source "FaultFlow";',
         f"    Ann {{* {applied} *}}",
+        *(
+            f"    Ann {{* {name}: {BLOCK_NOTES[name]} *}}"
+            for name in blocks
+            if name in BLOCK_NOTES
+        ),
         "}",
         "",
         "Signals {",
@@ -193,7 +211,7 @@ def write_stil(
     held += [("_se", "1"), ("_po", "X" * len(groups.po))]
     lines += [
         f"PatternBurst {_quoted(BURST)} {{",
-        f"    PatList {{ {_quoted(PATTERN)}; }}",
+        f"    PatList {{ {' '.join(f'{_quoted(name)};' for name in blocks)} }}",
         "}",
         "",
         "PatternExec {",
@@ -218,9 +236,10 @@ def write_stil(
             f"        V {{ {_assign(_full_vector(cycle, groups))} }}" for cycle in setup
         ]
         lines += ["    }", "}", ""]
-    lines += [f"Pattern {_quoted(PATTERN)} {{", f"    W {_quoted(WAVEFORM_TABLE)};"]
-    lines += _Patterns(chip, groups, setup).write(program)
-    lines += ["}", ""]
+    for name, block in blocks.items():
+        lines += [f"Pattern {_quoted(name)} {{", f"    W {_quoted(WAVEFORM_TABLE)};"]
+        lines += _Patterns(chip, groups, setup).write(block)
+        lines += ["}", ""]
     return "\n".join(lines)
 
 

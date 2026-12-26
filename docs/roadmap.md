@@ -23,6 +23,12 @@ Implemented today:
 - **Transition faults** — slow-to-rise / slow-to-fall, two-frame combinational broadside
   plus scan launch-on-capture (LOC) and launch-on-shift (LOS), with a two-frame iverilog
   verification gate.
+- **One pattern set for stuck-at and transition faults** (`model = stuck_at,transition`):
+  the transition patterns are graded for stuck-at faults, stuck-at ATPG adds only what
+  they leave, as launch-on-capture patterns where that still detects the fault, and the
+  whole set is compacted for both models at once. Each model has its own coverage report,
+  every exported pattern names the models that need it, and the STIL has one pattern block
+  with a launch clock and one without, or a file each.
 - **IEEE 1500 wrapper test modes** (functional / INTEST / EXTEST), a native shiftable
   wrapper boundary register, hierarchical block-to-SoC coverage aggregation, and
   scan-pattern retargeting.
@@ -111,19 +117,17 @@ Each item links to its GitHub issue; contributions are welcome there. First, eve
 feature on `dev` gets benchmark numbers so `dev` can be merged into `main`
 ([#31](https://github.com/ranaumarnadeem/faultflow/issues/31)).
 
-Then one test set graded and topped up across several fault models. Today a campaign
-targets one model (`[fault_model] model`, stuck-at or transition); no open tool grades
-one pattern set against several models, credits each detection to every model it
-serves, tops up only what is left and compacts without losing any model's coverage.
-In build order:
+Then one test set graded and topped up across more fault models. Stuck-at and transition
+faults share one today (`[fault_model] model = stuck_at,transition`): each detection is
+credited to every model it serves, only what is left is topped up, and compaction loses no
+model's coverage. The models below join it. In build order:
 
 - **Detection counts** ([#13](https://github.com/ranaumarnadeem/faultflow/issues/13)). Each fault keeps how many patterns detect it, not only the
   first. That gives n-detect grading, the nmin and navg metrics, and a bridging-coverage
   estimate with no new fault list.
-- **One stuck-at and transition set** ([#14](https://github.com/ranaumarnadeem/faultflow/issues/14)). Transition (launch-on-capture) ATPG first, its
-  patterns graded for stuck-at, then stuck-at ATPG on what is left as broadside
-  patterns, so the whole file has one format. Compaction keeps each model's coverage,
-  and each pattern is tagged with the models it serves.
+- **The rest of the stuck-at and transition set** ([#14](https://github.com/ranaumarnadeem/faultflow/issues/14)). It covers plain scan runs today. Next
+  come compression and response compaction, then blackboxes and non-scan cells, the X
+  engine and the wrapper modes.
 - **A conditional stuck-at fault type** in the SAT encoder ([#15](https://github.com/ranaumarnadeem/faultflow/issues/15)): a stuck-at that counts only
   under a condition on other nets. Built once, it carries the three models below.
 - **Bridging faults** ([#16](https://github.com/ranaumarnadeem/faultflow/issues/16), [#17](https://github.com/ranaumarnadeem/faultflow/issues/17)). A bridge list weighted by critical area, extracted from the

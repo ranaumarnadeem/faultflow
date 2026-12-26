@@ -67,6 +67,7 @@ def _campaign_lines(title: str, data: dict[str, Any] | None) -> list[str]:
 def write_unified_report(cfg: FaultflowConfig) -> Path:
     cfg.ensure_workspace()
     scan: dict[str, Any] | None = None
+    transition: dict[str, Any] | None = None
     comb: dict[str, Any] | None = None
     if cfg.db_path.exists():
         # Policy connect(): busy_timeout=30000 so a report generated beside a
@@ -75,6 +76,8 @@ def write_unified_report(cfg: FaultflowConfig) -> Path:
         conn = connect(cfg.db_path)
         try:
             scan = _campaign(conn, "scan")
+            # A run for both fault models has its transition faults in one of their own.
+            transition = _campaign(conn, "scan_transition")
             comb = _campaign(conn, "comb")
         finally:
             conn.close()
@@ -113,6 +116,13 @@ def write_unified_report(cfg: FaultflowConfig) -> Path:
             ]
         )
     lines.extend(_campaign_lines("scan campaign (headline)", scan))
+    if transition is not None:
+        lines.extend(
+            _campaign_lines(
+                "scan transition campaign (the same test's other fault model)",
+                transition,
+            )
+        )
     lines.extend(_campaign_lines("combinational campaign (comparison only)", comb))
     lines.append(
         "note: combinational and scan counts are not added because their "

@@ -131,8 +131,26 @@ def test_run_atpg_sa_is_stuck_at_even_when_the_config_says_transition(
     assert "stuck_at" not in options
     bridge._run_atpg([])
     assert service.captured[0].fault_model.model == "transition"
+    for args in (["-sa", "-tf", "los"], ["-sa", "-tf", "broadside"]):
+        with pytest.raises(ShellError, match="not both"):
+            bridge._run_atpg(args)
+
+
+def test_run_atpg_scan_takes_both_models_for_one_pattern_set(tmp_path: Path) -> None:
+    """-scan -sa -tf broadside: collapsing stays, for the stuck-at faults."""
+    service = _CapturingService()
+    session = _ready_session(tmp_path, service)
+    session.scan_inserted = session.scan_checked = True
+    session._scan_check_is_fresh = lambda: True  # type: ignore[method-assign]
+    bridge = TclBridge(session)
+
+    bridge._run_atpg(["-scan", "-sa", "-tf", "broadside"])
+    cfg, scan, options = service.captured
+    assert scan and options == {}
+    assert cfg.fault_model.model == "stuck_at,transition"
+    assert (cfg.fault_model.launch, cfg.fault_model.collapsing) == ("loc", True)
     with pytest.raises(ShellError, match="not both"):
-        bridge._run_atpg(["-sa", "-tf", "los"])
+        bridge._run_atpg(["-scan", "-sa", "-tf", "los"])
 
 
 def test_session_run_atpg_defaults_to_stuck_at(tmp_path: Path) -> None:

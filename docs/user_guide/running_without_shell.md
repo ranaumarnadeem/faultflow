@@ -60,7 +60,7 @@ command.
 | `--bypass` | With `--scan`: through the [compression bypass](configuration.md#bypass), the chains on their plain pins, as without compression. A campaign of its own, beside the compressed one |
 | `--serial-ref` | Run isolated serial reference diagnostics; does not update production coverage. Cannot be combined with `--ext` |
 | `-t PCT` | Target coverage percent at which to stop ATPG (default: `[report] threshold`); must be in `(0, 100]` |
-| `--model {stuck-at,transition}` | Override `[fault_model] model` for this run. `transition` with `collapsing = true` is rejected |
+| `--model {stuck-at,transition,"stuck-at,transition"}` | Override `[fault_model] model` for this run. `transition` with `collapsing = true` is rejected. Both, with `--scan`, make [one pattern set for the two](configuration.md#one-pattern-set-for-both-fault-models) |
 | `--engine {two_valued,x}` | Override `[simulation] engine` for this run ([the X engine](configuration.md)) |
 | `--launch {loc,los}` | Override `[fault_model] launch` for this run: a scan transition test launches on capture or on shift |
 | `--export-patterns PATH` | Export scan ATPG patterns as JSON to `PATH` (requires `--scan`); input for `write-patterns --patterns`. With `[atpg] compaction` (`reverse` by default) only the patterns compaction kept, in their order; with `compaction = none`, every pattern ATPG accepted. A resumed campaign's export holds its earlier runs' patterns too (carried from their export, then this run's), so it always reproduces the campaign's coverage; if no unchanged export of the earlier runs exists, the run is refused and asks for `--clean` |
@@ -467,13 +467,24 @@ The chip is the scanned netlist, or with scan compression or compaction the one
 `scan-compress` or `scan-compact` wrote (with both, the compacted one). Patterns of a
 `--bypass` run go through its plain pins, the bypass pin at 1; a file holds either those
 or the compressed ones, not both.
-The Tcl shell's `write_patterns -patterns PATH -o PATH [-no_overlap]` does the same.
+The patterns of a run for
+[both fault models](configuration.md#one-pattern-set-for-both-fault-models) are two
+pattern blocks in one burst: `two_clock`, the patterns with a launch and a capture pulse,
+then `one_clock`, the ones with a capture alone. Each block is complete in itself, its
+first load and its last unload included, so a tester can run either alone, and a
+pattern's number is its place in the exported file. With `--split` each block is a file:
+`-o chip.stil` gives `chip_two_clock.stil` and `chip_one_clock.stil` (none when no
+pattern is of that kind). The patterns are compacted before they are split, so two files
+and one file with two blocks are the same test.
+The Tcl shell's `write_patterns -patterns PATH -o PATH [-no_overlap] [-split]` does the
+same.
 
 | Option | Required | Meaning |
 |---|---|---|
 | `--patterns PATH` | yes | The patterns `sim --scan --export-patterns` wrote for this scan campaign |
 | `-o PATH`, `--output PATH` | yes | The STIL file to write |
 | `--no-overlap` | no | Apply each pattern alone: its unload doesn't overlap the next load |
+| `--split` | no | Patterns of a run for both fault models: a file for the two-clock patterns and one for the one-clock ones |
 
 What the STIL holds:
 

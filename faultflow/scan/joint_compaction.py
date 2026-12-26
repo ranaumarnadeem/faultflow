@@ -354,6 +354,18 @@ def _kept(graded: Patterns, patterns: Sequence[Pattern]) -> dict[int, set[int]]:
     return kept
 
 
+def _no_two_clock_shows(
+    graded: Patterns, patterns: Iterable[Pattern], stuck_ats: set[int]
+) -> set[int]:
+    """Those of the detected ``stuck_ats`` none of the two-clock ``patterns`` shows."""
+    for load, two_clock in patterns:
+        if not stuck_ats:
+            break
+        if two_clock:
+            stuck_ats = stuck_ats - graded.credited(load, two_clock, stuck_ats)
+    return stuck_ats
+
+
 def _merged(
     graded: Patterns,
     contributions: Sequence[tuple[dict[str, bool], set[int]]],
@@ -383,9 +395,53 @@ def _merged(
     return [Pattern(load, two_clock) for load in min(packings, key=len)]
 
 
+class Compacted(NamedTuple):
+    transition: ScanRun
+    stuck_at: ScanRun
+    only_on_one_clock: int  # the detected stuck-ats no two-clock pattern shows
+
+
+def _graded(
+    core: Any, transition: ScanRun, stuck_at: ScanRun
+) -> tuple[Patterns, dict[int, _FaultRow], dict[int, _FaultRow]]:
+    """The grading of the two campaigns' patterns, and each one's detected faults."""
+    with connect(stuck_at.ctx.cfg.db_path) as conn:
+        transitions, stuck_ats = (
+            {row.fault_id: row for row in fault_rows(conn, run.campaign_id, "detected")}
+            for run in (transition, stuck_at)
+        )
+    graded = Patterns.of(
+        core, stuck_at.ctx, stuck_at.view, stuck_at.input_order, transitions, stuck_ats
+    )
+    return graded, transitions, stuck_ats
+
+
+def _patterns(keys: Iterable[tuple[str, str]], order: Sequence[str]) -> list[Pattern]:
+    return [
+        Pattern(
+            dict(zip(order, (bit == "1" for bit in launch or capture))), bool(launch)
+        )
+        for launch, capture in keys
+    ]
+
+
+def only_on_one_clock(core: Any, transition: ScanRun, stuck_at: ScanRun) -> int:
+    """How many detected stuck-ats no two-clock pattern shows, of an uncompacted run
+    for both fault models."""
+    db_path = stuck_at.ctx.cfg.db_path
+    keys = dict.fromkeys(
+        [*kept_patterns(db_path, transition), *kept_patterns(db_path, stuck_at)]
+    )
+    if all(launch for launch, _ in keys):
+        return 0
+    graded, _, stuck_ats = _graded(core, transition, stuck_at)
+    patterns = _patterns(keys, stuck_at.input_order)
+    return len(_no_two_clock_shows(graded, patterns, set(stuck_ats)))
+
+
 def compact_both(
     core: Any, transition: ScanRun, stuck_at: ScanRun, *, merge: bool, pack_orders: int
-) -> tuple[ScanRun, ScanRun]:
+) -> Compacted:
     """Compact the patterns the two campaigns of a run for both fault models keep,
     together. Each campaign gets a new run with the patterns its own faults need, and
     keeps the ones before. Returns the campaigns as they then are. ``merge``: dynamic
@@ -396,23 +452,13 @@ def compact_both(
     keys = dict.fromkeys(
         [*kept_patterns(db_path, transition), *kept_patterns(db_path, stuck_at)]
     )
-    with connect(db_path) as conn:
-        rows = [
-            {row.fault_id: row for row in fault_rows(conn, run.campaign_id, "detected")}
-            for run in (transition, stuck_at)
-        ]
-    graded = Patterns.of(core, stuck_at.ctx, stuck_at.view, order, *rows)
+    graded, *rows = _graded(core, transition, stuck_at)
 
     def pool(patterns: Iterable[Pattern]) -> list[Pattern]:
         """In the pass's order, which starts at the end: the two-clock ones last."""
         return sorted(patterns, key=lambda pattern: pattern.two_clock)
 
-    patterns = pool(
-        Pattern(
-            dict(zip(order, (bit == "1" for bit in launch or capture))), bool(launch)
-        )
-        for launch, capture in keys
-    )
+    patterns = pool(_patterns(keys, order))
     kept = _kept(graded, patterns)
     if merge:
         merged = [
@@ -461,4 +507,8 @@ def compact_both(
         len(kept),
         time.perf_counter() - started,
     )
-    return after[0], after[1]
+    single = [found for i, found in kept.items() if not patterns[i].two_clock]
+    only = _no_two_clock_shows(
+        graded, [patterns[i] for i in kept], set().union(*single) & rows[1].keys()
+    )
+    return Compacted(after[0], after[1], len(only))
