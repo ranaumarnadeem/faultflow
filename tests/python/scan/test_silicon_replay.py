@@ -17,7 +17,11 @@ from typing import Any
 import pytest
 
 from faultflow.config import load_config
+from faultflow.db import connect
+from faultflow.scan import detection_pipeline as dp
+from faultflow.scan.pattern_export import scan_pattern_from_dict
 from scan_replay import parser_verdict, replay_on_cells
+from stuck_at_campaign import Fault, campaign_in, detected_on_protocol, faults
 
 ROOT = Path(__file__).resolve().parents[3]
 CELL_MAP_PATH = ROOT / "cells/sky130/sky130_fd_sc_hd.json"
@@ -82,6 +86,35 @@ def _five_flops() -> dict[str, Any]:
     }
     module["ports"]["z"] = {"direction": "output", "bits": [24]}
     return chip
+
+
+def _four_flops_and_one() -> dict[str, Any]:
+    """clk_a 2 clocks a0 to a3, a shift register from d0 through d1's gates; clk_b 3
+    clocks b0 alone, which reads d1 and drives an output."""
+    cells = {
+        "g_0": _gate("xor2", 4, 21, 14),
+        "a0": _cell(DFXTP, CLK=2, D=14, Q=15),
+        "g_1": _gate("and2", 15, 5, 16),
+        "a1": _cell(DFXTP, CLK=2, D=16, Q=17),
+        "g_2": _gate("or2", 17, 5, 18),
+        "a2": _cell(DFXTP, CLK=2, D=18, Q=19),
+        "g_3": _gate("xor2", 19, 15, 20),
+        "a3": _cell(DFXTP, CLK=2, D=20, Q=21),
+        "g_b": _gate("xor2", 4, 5, 22),
+        "b0": _cell(DFXTP, CLK=3, D=22, Q=23),
+    }
+    inputs = {"clk_a": 2, "clk_b": 3, "d0": 4, "d1": 5}
+    return _chip(cells, inputs, {"y": 21, "z": 23})
+
+
+def _core() -> Any:
+    from faultflow.runner.runner import _load_core
+
+    return _load_core()
+
+
+def _seen(fault: Fault) -> bool:
+    return fault.status == "detected"
 
 
 def _two_domains() -> dict[str, Any]:
@@ -404,29 +437,82 @@ def test_compressed_and_compacted_patterns_replay_on_the_whole_chip(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compaction", ["none", "dynamic"])
-def test_what_is_credited_through_chains_of_two_lengths_shows_on_the_chip(
-    tmp_path: Path, flow_tools: None, compaction: str
+@pytest.mark.parametrize("compacted", [False, True], ids=["compressed", "both"])
+@pytest.mark.parametrize("name", ["one clock", "two clocks"])
+def test_each_pattern_shows_on_the_chip_what_it_is_credited_for(
+    tmp_path: Path, flow_tools: None, name: str, compacted: bool
 ) -> None:
-    """Five flops in chains of three and two, the decompressor in front and both
-    chains on one compactor channel: in the unload's last shift the shorter chain
-    shows the decompressor's bits, and no tester compares the channel then."""
+    """Behind a decompressor, chains of three flops and two, or of four and one, a clock
+    each. A shorter chain ends its unload with what the decompressor shifts into it:
+    first a 0, then bits no tester compares. Every fault the full protocol credits to a
+    pattern, taken alone, must show on the composed chip by what a tester compares of
+    that pattern -- a stuck flop output shows in those bits -- and the campaign misses
+    no fault it finds without compression."""
     from scan_credit import chip_credit_not_reproduced
 
+    design, clocks, clock = {
+        "one clock": (_five_flops(), "", ""),
+        "two clocks": (
+            _four_flops_and_one(),
+            "[clocks]\nports = clk_a, clk_b\n\n",
+            "clock = clk_a\n",
+        ),
+    }[name]
+    plain = f"{clocks}[atpg]\ncompaction = none\n\n[scan]\nchains = 2\n\n"
+    steps = ["scan-compress"] + (["scan-compact"] if compacted else [])
+    extra = "[compaction]\nenabled = true\nchannels = 1\n" if compacted else ""
+    built: list[Any] = []
+    build = dp.build_scan_pipeline_context
+
+    def recorded(*args: Any, **kwargs: Any) -> Any:
+        built.append(build(*args, **kwargs))
+        return built[-1]
+
     with pytest.MonkeyPatch.context() as patch:
-        patch.chdir(tmp_path)
+        patch.setattr(dp, "build_scan_pipeline_context", recorded)
+        (tmp_path / "plain").mkdir()
+        patch.chdir(tmp_path / "plain")
+        cfg, _ = _flow(tmp_path / "plain", design, plain)
+        found = {k for k, f in faults(cfg.db_path, "scan").items() if _seen(f)}
+        (tmp_path / "chip").mkdir()
+        patch.chdir(tmp_path / "chip")
         cfg, patterns = _flow(
-            tmp_path,
-            _five_flops(),
-            f"[atpg]\ncompaction = {compaction}\n\n[scan]\nchains = 2\n\n"
-            f"{COMPRESSION}\n"
-            "[compaction]\nenabled = true\nchannels = 1\n",
-            compose=("scan-compress", "scan-compact"),
+            tmp_path / "chip",
+            design,
+            f"{plain}{COMPRESSION}{clock}\n{extra}",
+            compose=tuple(steps),
         )
-        manifest = json.loads(cfg.scan_manifest_path.read_text(encoding="utf-8"))
-        assert {c["length"] for c in manifest["chains"]} == {3, 2}
-        assert chip_credit_not_reproduced(cfg, patterns) == []
+        c = campaign_in(tmp_path / "chip", _core(), name, cfg, built[-1], "scan")
         assert replay_on_cells(cfg, patterns, tmp_path / "replay") == []
+        assert chip_credit_not_reproduced(cfg, patterns) == []
+        verdicts = faults(cfg.db_path, "scan")
+        lost = {k for k, f in verdicts.items() if k in found and not _seen(f)}
+        if name == "one clock":
+            assert not lost
+        exported = json.loads(patterns.read_text(encoding="utf-8"))
+        alone = tmp_path / "alone.json"
+        for raw in exported:
+            alone.write_text(json.dumps([raw]), encoding="utf-8")
+            pattern = scan_pattern_from_dict(raw)
+            credited, _, _ = dp._seen_through_compactor(
+                _core(),
+                c.ctx,
+                pattern,
+                str(CELL_MAP_PATH),
+                "fail",
+                c.rows,
+                c.sites,
+                sorted(detected_on_protocol(_core(), c, pattern, c.rows)),
+            )
+            assert credited
+            with connect(cfg.db_path) as conn:
+                conn.execute("UPDATE faults SET status = 'undetected'")
+                conn.executemany(
+                    "UPDATE faults SET status = 'detected' WHERE id = ?",
+                    [(fault_id,) for fault_id in credited],
+                )
+                conn.commit()
+            assert chip_credit_not_reproduced(cfg, alone) == []
 
 
 @pytest.mark.integration

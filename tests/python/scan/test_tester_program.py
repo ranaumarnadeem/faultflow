@@ -5,6 +5,7 @@ replay (test_silicon_replay) checks the same cycles on the cells of every flow."
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -175,6 +176,47 @@ def test_a_compressed_pattern_drives_its_channel_words_in_the_load(
     with pytest.raises(ScanError, match="channel 3"):
         short = {k: v for k, v in channel_seqs.items() if k != "3"}
         cycles(chip, [{**PATTERN, "channel_seqs": short}])
+
+
+def test_the_first_bit_shifted_into_a_shorter_chain_is_compared(tmp_path: Path) -> None:
+    """Chains of two flops and one, the pattern shifting three. The decompressor clears
+    its ring on the unload's first shift, so what a chain shows right past its own
+    flops is a 0; what follows depends on the next load's words. Without the
+    decompressor's clock in the manifest, nobody knows the ring is cleared."""
+    ports = {**CORE_PORTS, "tdi": {"direction": "input", "bits": [12]}}
+    ports = {k: v for k, v in ports.items() if not k.startswith("scan_in")}
+    manifest = _manifest(tmp_path)
+    manifest["max_chain_length"] = 3
+    manifest["compression"] = {
+        **_composed(tmp_path, "chip", ports),
+        "architecture": "continuous",
+        "num_channels": 1,
+        "warmup": 1,
+        "clock_port": "clk",
+    }
+    chip = chip_of(manifest)
+    pattern = {
+        **PATTERN,
+        "expected_unload": {"0": [True, True, False], "1": [True, False, False]},
+        "unload_mask": None,
+        "channel_seqs": {"0": [False] * 4},
+    }
+
+    def unloads(chip: Any) -> list[dict[str, Any]]:
+        return [
+            {p: v for p, v in c.expect.items() if p.startswith("scan_out")}
+            for c in cycles(chip, [pattern])
+            if c.phase == "unload"
+        ]
+
+    own: list[dict[str, int | None]] = [
+        {"scan_out_0": 1, "scan_out_1": 1},
+        {"scan_out_0": 1, "scan_out_1": 0},
+    ]
+    assert unloads(chip) == [*own, {"scan_out_0": 0, "scan_out_1": None}]
+    own[1]["scan_out_1"] = None
+    other = replace(chip, reseed_clock="")
+    assert unloads(other) == [*own, {"scan_out_0": None, "scan_out_1": None}]
 
 
 def test_a_compacted_unload_is_compared_on_the_channels(tmp_path: Path) -> None:

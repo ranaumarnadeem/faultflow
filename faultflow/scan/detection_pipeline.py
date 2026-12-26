@@ -97,6 +97,7 @@ from faultflow.scan.setup import SetupCycle, setup_request
 from faultflow.scan.sharing import shared_scan_inputs
 from faultflow.scan.shift_controls import reset_holds
 from faultflow.scan.ring_generator import SeedProgram, continuous_seed_program
+from faultflow.scan.tester_program import shifted_in_known
 from faultflow.scan.verify import reduced_protocol_matches
 from faultflow.scan.x_mask import (
     XMask,
@@ -817,7 +818,9 @@ def _decompressed(
     the words are solved for from the vector. Every chain's scan-in at every load
     cycle is the words', the cycles whose bits pass through a shorter chain included,
     and every position is care (load_care): a tester applies only the words, so this
-    is exactly what the chip loads. Raises ScanError when no words give these values:
+    is exactly what the chip loads. Nor does a tester compare what the unload shifts
+    into a shorter chain past what it knows of it (shifted_in_known): unload_mask
+    leaves those bits don't-care. Raises ScanError when no words give these values:
     every compressed candidate comes from words (the seeded SAT solve,
     _seeded_random_vectors), so that would be a bug."""
     decompressor = scan_ctx.decompressor
@@ -863,8 +866,22 @@ def _decompressed(
                 "its decompressor row is for"
             )
     channels = decompressor.num_channels
+    lengths = {int(c["index"]): int(c["length"]) for c in scan_ctx.manifest["chains"]}
+    clocks = pattern.capture_clocks
+    reseeds = clocks is None or decompressor.clock_port in clocks
+    unload_mask = dict(pattern.unload_mask or {})
+    for chain, bits in pattern.expected_unload.items():
+        unknown = [
+            t
+            for t in range(len(bits))
+            if not shifted_in_known(t, lengths[chain], reseeds)
+        ]
+        if unknown:
+            own = unload_mask.get(chain, [True] * len(bits))
+            unload_mask[chain] = [bit and t not in unknown for t, bit in enumerate(own)]
     return replace(
         pattern,
+        unload_mask=unload_mask or None,
         load_seqs=load_seqs,
         load_care=tuple(
             (chain, cycle)
@@ -1157,36 +1174,21 @@ def _twin_result(
     return str(solved["result"])
 
 
-def _decompressed_lengths(scan_ctx: ScanPipelineContext) -> dict[int, int] | None:
-    """Each chain's length with a decompressor in front of them, None without one.
-    Past its own length a chain unloads what was shifted into it meanwhile: the
-    decompressor's bits, which no tester compares (tester_program._unloaded), or
-    without one the zeros of the load's padding."""
-    if scan_ctx.decompressor is None:
-        return None
-    return {int(c["index"]): int(c["length"]) for c in scan_ctx.manifest["chains"]}
-
-
 def _compaction_diff_observable(
     diff_unload_seqs: dict[int, list[bool]],
     fanout: list[list[int]],
     max_chain_length: int,
     unload_mask: dict[int, list[bool]] | None = None,
-    lengths: Mapping[int, int] | None = None,
 ) -> bool:
     """Pure GF(2) evaluation, no simulation, no C++ call, no solve (there is
     nothing to search for -- the diff is already known). True iff at least
     one compacted output bit (fanout[o] = chain indices XORed into output o)
     differs from golden at at least one cycle. A compacted bit that folds in
     a chain bit `unload_mask` leaves don't-care is itself unknown -- the XOR
-    of an unknown value -- so it can't show a difference. Nor can one that folds
-    in a chain past its end, given the chains' ``lengths``
-    (_decompressed_lengths)."""
+    of an unknown value -- so it can't show a difference."""
     mask = unload_mask or {}
 
     def known(chain_id: int, cycle: int) -> bool:
-        if lengths is not None and cycle >= lengths.get(chain_id, 0):
-            return False
         bits = mask.get(chain_id)
         return bits is None or cycle >= len(bits) or bits[cycle]
 
@@ -1273,7 +1275,6 @@ def _check_compaction_distinguishable(
     covered: set[int] = set()
     observable: set[int] = set()
     fanout = scan_ctx.compaction_map.fanout
-    lengths = _decompressed_lengths(scan_ctx)
     for batch in result.get("batches", []):
         for lane in batch.get("lanes", []):
             lane_dict = dict(lane)
@@ -1296,7 +1297,6 @@ def _check_compaction_distinguishable(
                 fanout,
                 max_chain_length,
                 scan_pattern.unload_mask,
-                lengths,
             ):
                 observable.add(fault_id)
 
@@ -1507,14 +1507,12 @@ def _compaction_fold_x(
     fanout: list[list[int]],
     max_chain_length: int,
     unload_mask: dict[int, list[bool]] | None,
-    lengths: Mapping[int, int] | None = None,
 ) -> str:
     """_compaction_diff_observable on the X engine, for one lane: "definite" if a
     compacted output bit has a known good and a known, different faulty value
     (or a functional output does), "possible" if none does but one has a known
     good and an X faulty value, else "none". A compacted bit is known when every
-    chain bit it folds in is known and compared, and within its chain where
-    ``lengths`` are given (_decompressed_lengths)."""
+    chain bit it folds in is known and compared."""
     if str(lane.get("outcome", "none")) == "none":
         # Nothing compared shows the fault. (A compacted bit can't show what no
         # chain bit does; and a transition lane whose launch the good machine
@@ -1534,8 +1532,6 @@ def _compaction_fold_x(
         return bool(bits and cycle < len(bits) and bits[cycle])
 
     def compared(chain_id: int, cycle: int) -> bool:
-        if lengths is not None and cycle >= lengths.get(chain_id, 0):
-            return False
         bits = mask.get(chain_id)
         return bits is None or cycle >= len(bits) or bits[cycle]
 
@@ -1605,7 +1601,6 @@ def _check_compaction_distinguishable_x(
         for chain, bits in dict(result.get("golden_unload_seqs", {})).items()
     }
     max_chain_length = int(scan_ctx.manifest.get("max_chain_length", 0))
-    lengths = _decompressed_lengths(scan_ctx)
     for fault_id, lane in zip(ids, result.get("lanes", [])):
         verdict[fault_id] = _compaction_fold_x(
             dict(lane),
@@ -1613,7 +1608,6 @@ def _check_compaction_distinguishable_x(
             scan_ctx.compaction_map.fanout,
             max_chain_length,
             scan_pattern.unload_mask,
-            lengths,
         )
     return verdict
 

@@ -578,9 +578,11 @@ def _pattern_cycles(
         raise ScanError(f"pattern {index}: unknown launch {launch!r}")
     strobed = {n: int(v) for n, v in given.items() if n in outputs}
     own.append(Cycle(index, "capture", dict(capture), dict(strobed), clocks=pulsed))
+    # Known only with the decompressor's clock, which an older manifest leaves out.
+    reseeds = bool(chip.reseed_clock) and _arms_reseed(chip, own[-1:])
     for t in range(shifts):
         shifting = _shifting(chip, shift, {}, t)
-        unload = _unloaded(chip, pattern, t)
+        unload = _unloaded(chip, pattern, t, reseeds)
         own.append(Cycle(index, "unload", shifting, unload, unloading=index))
     return own
 
@@ -723,17 +725,30 @@ def _shifting(
     return shifted
 
 
-def _unloaded(chip: Chip, pattern: Mapping[str, Any], t: int) -> dict[str, int | None]:
+def shifted_in_known(t: int, length: int, reseeds: bool) -> bool:
+    """Whether a tester knows what a chain of this length behind a decompressor shows
+    at the unload's cycle t. Past its own flops that is what the unload shifts in: a 0
+    first, the decompressor's ring cleared on that shift when the pattern's capture
+    armed it (``reseeds``, _arms_reseed), then bits an overlapped load's own words
+    make, which no tester compares."""
+    return t < length or (t == length and reseeds)
+
+
+def _unloaded(
+    chip: Chip, pattern: Mapping[str, Any], t: int, reseeds: bool
+) -> dict[str, int | None]:
     """The unload's expected values at cycle t: each scan out's, or each
-    compaction channel's, the XOR of the bits it reads."""
+    compaction channel's, the XOR of the bits it reads. `reseeds`: the captures
+    before it clear the decompressor's ring on its first shift."""
     masks = pattern.get("unload_mask") or {}
 
     def known(chain: int) -> int | None:
         mask = masks.get(str(chain))
         if mask is not None and t < len(mask) and not mask[t]:
             return None  # a flop that captured an unknown value
-        if chip.channel_ins and t >= chip.chain_lengths.get(chain, 0):
-            return None  # what the decompressor shifts through a shorter chain
+        length = chip.chain_lengths.get(chain)
+        if chip.channel_ins and (length is None or t >= length):
+            return 0 if length == t and reseeds else None
         bits = pattern["expected_unload"].get(str(chain), [])
         return int(bits[t]) if t < len(bits) else None
 

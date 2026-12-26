@@ -191,42 +191,6 @@ def test_a_lane_the_launch_check_credits_nothing_folds_to_nothing() -> None:
     assert _compaction_fold_x(lane, golden_unknown, [[0]], 2, None) == "none"
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("engine", ["two_valued", "x"])
-@pytest.mark.parametrize("compressed", [False, True])
-def test_no_credit_past_a_shorter_chains_end_with_a_decompressor(
-    _stubs: None, engine: str, compressed: bool
-) -> None:
-    """Chain 1 is one flop long, chain 0 two. In the unload's second shift chain 1 shows
-    what was shifted into it: a 0 the tester knows without a decompressor, and the
-    decompressor's own bits with one, so no compacted bit it feeds is compared then
-    (tester_program._unloaded). A fault seen only there is not detected."""
-    decompressor: Any = object() if compressed else None
-    ctx = replace(
-        _ctx(engine),
-        manifest={
-            "max_chain_length": 2,
-            "scan_inputs": ["si0", "si1"],
-            "chains": [{"index": 0, "length": 2}, {"index": 1, "length": 1}],
-        },
-        decompressor=decompressor,
-    )
-    late = {0: [False, True], 1: [False, False]}
-    early = {0: [True, False], 1: [False, False]}
-    seen, possible, lost = dp._seen_through_compactor(
-        _Core([late, early]),
-        ctx,
-        _PATTERN,
-        "map.json",
-        "fail",
-        _ROWS,
-        {"s1": 0, "s2": 1},
-        [1, 2],
-    )
-    assert seen == ([2] if compressed else [1, 2])
-    assert lost == ([1] if compressed else []) and possible == set()
-
-
 @pytest.mark.integration
 def test_the_protocol_says_which_faults_an_output_shows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
