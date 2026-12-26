@@ -3041,12 +3041,24 @@ def run_progressive_scan_atpg(
     transition: bool = False,
     launch_mode: str = "loc",
     scan_pattern_out: Path | None = None,
+    launches: Sequence[dict[str, bool]] | None = None,
 ) -> tuple[VectorSet, AtpgStats, int, float, float]:
+    """The scan ATPG loop. `launches` (a stuck-at run only): the launch vectors of
+    launch-on-capture patterns this run's tests are added to. They are graded in
+    place of the random fill, and each test solved after them is kept as launch on
+    capture where that detects its target (faultflow.scan.combined)."""
     from faultflow.runner.runner import _atpg_pi_names, _load_core
 
     # Accepted block-level scan patterns, collected for export when
     # scan_pattern_out is set (used by SoC retargeting). One per accepted vector.
     accepted_patterns: list[ScanPattern] = []
+
+    if launches is not None:
+        from faultflow.scan.combined import LaunchFirst, refuse_top_up
+
+        if transition:
+            raise RunnerError("launch-on-capture patterns top up a stuck-at run only")
+        refuse_top_up(cfg, scan_ctx)
 
     los = transition and launch_mode == "los"
     los_couple_ports: list[tuple[str, str]] = []
@@ -3688,6 +3700,40 @@ def run_progressive_scan_atpg(
     # Random fill runs ONCE (round 1): up to random_vectors patterns, or until
     # fault coverage crosses random_stop_coverage -- then SAT mode for the rest.
     switched_to_sat = False
+    launch_first: LaunchFirst | None = None
+    if launches is not None:
+        launch_first = LaunchFirst(
+            core=core,
+            scan_ctx=scan_ctx,
+            reduced_json_path=reduced_json_path,
+            reduced_cell_map=reduced_cell_map,
+            generic_cell_map=generic_cell_map,
+            input_order=input_order,
+            generic_site_index=generic_site_index,
+            unsupported=unsupported,
+            campaign_id=campaign_id,
+            run_id=run_id,
+        )
+        sim_started = time.perf_counter()
+        given = launch_first.accept_given(
+            candidate_conn,
+            launches,
+            _initial_active,
+            GradeHeartbeat(
+                log,
+                0,
+                len(launches),
+                lambda: _live_detected(effective_db_path, campaign_id),
+            ).tick,
+        )
+        fault_sim_seconds += time.perf_counter() - sim_started
+        vectors += [_applied_vector(scan_ctx, v, input_order) for v, _ in given]
+        accepted_patterns += [pattern for _, pattern in given]
+        candidate_counter = len(launches)
+        stats.generated_vectors += len(launches)
+        stats.accepted_vectors += len(given)
+        stats.rejected_candidates += len(launches) - len(given)
+        switched_to_sat = True
     for round_idx in range(1, effective_max_rounds + 1):
         stats.rounds = round_idx
         round_tracker = _RoundTracker()
@@ -3982,42 +4028,62 @@ def run_progressive_scan_atpg(
                 vector_index = len(vectors) + 1
                 sim_started = time.perf_counter()
                 candidate_detections: list[int] = []
-                with candidate_conn as conn:
-                    accepted, protocol_no_progress, accepted_pattern = (
-                        _process_scan_candidate(
-                            core,
-                            conn,
-                            scan_ctx=scan_ctx,
-                            reduced_json_path=reduced_json_path,
-                            reduced_cell_map=reduced_cell_map,
-                            generic_cell_map=generic_cell_map,
-                            db_path=effective_db_path,
-                            campaign_id=campaign_id,
-                            run_id=run_id,
-                            candidate_id=candidate_counter,
-                            vector_index=vector_index,
-                            vector=candidate,
-                            input_order=input_order,
-                            source="sat",
-                            sat_target_fault_id=fault_id,
-                            active_rows=active_rows,
-                            generic_site_index=generic_site_index,
-                            unsupported=unsupported,
-                            transition=transition,
-                            launch_mode=launch_mode,
-                            los_head_scan_in=los_head_scan_in_sat,
-                            candidate_key=key if los else None,
-                            seed=solved.get("seed") or None,
-                            sat_possible=sat_possible,
-                            new_blocks=new_blocks,
-                            detections=candidate_detections,
-                        )
+                launched = (
+                    launch_first.accept(
+                        candidate_conn,
+                        candidate,
+                        [r for r in active_rows if r.fault_id in current_active_ids],
+                        candidate_id=candidate_counter,
+                        vector_index=vector_index,
+                        target=fault_id,
                     )
+                    if launch_first is not None
+                    else None
+                )
+                if launched is not None:
+                    accepted, protocol_no_progress = True, False
+                    accepted_pattern, found_ids = launched
+                    candidate_detections.extend(found_ids)
+                else:
+                    with candidate_conn as conn:
+                        accepted, protocol_no_progress, accepted_pattern = (
+                            _process_scan_candidate(
+                                core,
+                                conn,
+                                scan_ctx=scan_ctx,
+                                reduced_json_path=reduced_json_path,
+                                reduced_cell_map=reduced_cell_map,
+                                generic_cell_map=generic_cell_map,
+                                db_path=effective_db_path,
+                                campaign_id=campaign_id,
+                                run_id=run_id,
+                                candidate_id=candidate_counter,
+                                vector_index=vector_index,
+                                vector=candidate,
+                                input_order=input_order,
+                                source="sat",
+                                sat_target_fault_id=fault_id,
+                                active_rows=active_rows,
+                                generic_site_index=generic_site_index,
+                                unsupported=unsupported,
+                                transition=transition,
+                                launch_mode=launch_mode,
+                                los_head_scan_in=los_head_scan_in_sat,
+                                candidate_key=key if los else None,
+                                seed=solved.get("seed") or None,
+                                sat_possible=sat_possible,
+                                new_blocks=new_blocks,
+                                detections=candidate_detections,
+                            )
+                        )
                 fault_sim_seconds += time.perf_counter() - sim_started
                 if sat_possible:
                     settle_possible(row, tier, _sat_outcomes)
                 if accepted:
-                    seen_patterns.add(key)
+                    # A load applied as launch on capture (launch_first) may still
+                    # come back as another fault's single capture.
+                    if launched is None:
+                        seen_patterns.add(key)
                     vectors.append(_applied_vector(scan_ctx, candidate, input_order))
                     stats.accepted_vectors += 1
                     round_tracker.sat_outcomes.append(result)
