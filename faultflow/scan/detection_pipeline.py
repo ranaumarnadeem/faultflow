@@ -2197,6 +2197,25 @@ def _loc_capture_unknown(
     )
 
 
+def _launch_values(
+    scan_ctx: ScanPipelineContext,
+    vector: dict[str, bool],
+    captured: dict[str, bool],
+) -> dict[str, bool]:
+    """What a transition pattern is serialized from: the launch vector V1, which
+    it loads and whose inputs it holds, and what the capture frame gives
+    (`captured`) -- the functional outputs' values, compared at the capture as the
+    campaign grades them, and each flop's, unloaded."""
+    observed = set(scan_ctx.functional_output_order)
+    for entry in scan_ctx.pseudo_port_map.values():
+        if entry.get("ppo_port") is not None:
+            observed.add(str(entry["ppo_port"]))
+    return {
+        **vector,
+        **{name: bool(v) for name, v in captured.items() if name in observed},
+    }
+
+
 def _launch_kwargs(
     is_loc: bool, is_los: bool, head_bits: dict[int, bool]
 ) -> dict[str, Any]:
@@ -2447,14 +2466,7 @@ def _process_scan_candidate(
                 scan_ctx.pseudo_port_map,
                 unsupported,
             )
-        # serialize: load from V1's PPIs, unload-expectation from active PPOs.
-        serialize_input = dict(vector)
-        for entry in scan_ctx.pseudo_port_map.values():
-            ppo = entry.get("ppo_port")
-            if ppo is not None:
-                serialize_input[str(ppo)] = bool(
-                    reduced_expectation.get(str(ppo), False)
-                )
+        serialize_input = _launch_values(scan_ctx, vector, reduced_expectation)
         vector_pattern = pattern_key(capture_vector, input_order)
         launch_pattern = pattern_key_str
     else:
@@ -4485,8 +4497,8 @@ def _launch_scan_pattern(
     head_bits: dict[int, bool],
 ) -> tuple[ScanPattern, frozenset[str]]:
     """A launch vector's scan pattern, as the forward pass builds it: loaded with V1,
-    unloading what the capture frame captures; and the outputs that frame leaves
-    unknown (the X engine's; none on the two-valued one)."""
+    comparing the capture frame's outputs and unloading what it captures; and the
+    outputs that frame leaves unknown (the X engine's; none on the two-valued one)."""
     capture, capture_unknown = _launch_capture(
         core,
         scan_ctx,
@@ -4523,12 +4535,9 @@ def _launch_scan_pattern(
             scan_ctx.pseudo_port_map,
             unsupported,
         )
-    unloaded = {
-        str(entry["ppo_port"]): bool(captured.get(str(entry["ppo_port"]), False))
-        for entry in scan_ctx.pseudo_port_map.values()
-        if entry.get("ppo_port") is not None
-    }
-    pattern = _serialize(scan_ctx, {**vector, **unloaded}, unknown_outputs)
+    pattern = _serialize(
+        scan_ctx, _launch_values(scan_ctx, vector, captured), unknown_outputs
+    )
     if scan_ctx.decompressor is not None:
         pattern = _decompressed(scan_ctx, vector, pattern, head_bits)
     chains = range(len(scan_ctx.manifest.get("scan_inputs", [])))

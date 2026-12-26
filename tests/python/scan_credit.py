@@ -144,11 +144,7 @@ def _output_bits(module: dict[str, Any]) -> set[str]:
 
 def compared_outputs(pattern: Any, outputs: Collection[str]) -> list[str]:
     """The functional outputs `pattern` compares at its capture: those of `outputs`
-    it gives a value. A launch pattern (transition faults) gives none of them one, a
-    known gap: what shows at an output alone is credited and never compared. All of
-    them for such a pattern, as the campaign grades it."""
-    if pattern.launch:
-        return sorted(outputs)
+    it gives a value."""
     return sorted(set(pattern.capture_pi_values) & set(outputs))
 
 
