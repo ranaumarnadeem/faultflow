@@ -63,20 +63,21 @@ void append_clock_pulse(TestVector& vec, const ParsedGraph& parsed,
 
 void append_launch_pulse(TestVector& vec, const ParsedGraph& parsed,
                          const ScanPatternRequest& req,
-                         std::map<std::string, bool> values) {
-  // LOC launch: one functional clock with the fault INACTIVE establishes the
-  // launched (frame-0) state. Sample at the inactive clock level so the
+                         std::map<std::string, bool> values, bool fault_active) {
+  // LOC launch: one functional clock establishes the launched (frame-0) state,
+  // with a transition fault INACTIVE (a stuck-at acts in it:
+  // ScanProtocolFaultRequest::stuck_at). Sample at the inactive clock level so the
   // transition qualifier can read the good-machine pre-transition value at the
   // fault net; functional POs are read at the capture pulse, not here.
   // Only active-domain clocks are pulsed; others hold at their off-state.
   for (size_t i = 0; i < req.clock_ports.size(); ++i)
     values[req.clock_ports[i]] = clock_off(req, i);
   vec.cycles.push_back(
-      make_cycle(parsed, req.clock_ports, req.clock_off_states, values, true, false));
+      make_cycle(parsed, req.clock_ports, req.clock_off_states, values, true, fault_active));
   for (size_t i = 0; i < req.clock_ports.size(); ++i)
     values[req.clock_ports[i]] = is_active(req, i) ? !clock_off(req, i) : clock_off(req, i);
   vec.cycles.push_back(
-      make_cycle(parsed, req.clock_ports, req.clock_off_states, values, false, false));
+      make_cycle(parsed, req.clock_ports, req.clock_off_states, values, false, fault_active));
 }
 
 void append_launch_shift(TestVector& vec, const ParsedGraph& parsed,
@@ -193,8 +194,11 @@ bool sample_bit(const std::map<int, bool>& sample, const ParsedGraph& parsed,
   return it->second;
 }
 
+// `stuck_at`, `fault_free_unload`: ScanProtocolFaultRequest's.
 TestVector build_scan_pattern_vector(const ParsedGraph& parsed,
-                                     const ScanPatternRequest& request) {
+                                     const ScanPatternRequest& request,
+                                     bool stuck_at = false,
+                                     bool fault_free_unload = false) {
   if (request.max_chain_length < 0) {
     throw std::runtime_error("max_chain_length must be >= 0");
   }
@@ -247,7 +251,7 @@ TestVector build_scan_pattern_vector(const ParsedGraph& parsed,
           "loc_two_capture and los_two_capture are mutually exclusive");
     }
     if (request.loc_two_capture) {
-      append_launch_pulse(vec, parsed, request, values);
+      append_launch_pulse(vec, parsed, request, values, stuck_at);
     } else if (request.los_two_capture) {
       append_launch_shift(vec, parsed, request, values);
     }
@@ -259,7 +263,8 @@ TestVector build_scan_pattern_vector(const ParsedGraph& parsed,
   // Q, which every bit behind it shifts through, would be credited for corrupting
   // the shift. A stuck-at acts in the unload too.
   const bool unload_faults =
-      !(request.loc_two_capture || request.los_two_capture);
+      !fault_free_unload &&
+      (stuck_at || !(request.loc_two_capture || request.los_two_capture));
   for (int offset = 0; offset < request.max_chain_length; ++offset) {
     std::map<std::string, bool> values = base_values(request);
     values[request.scan_enable_port] = true;
@@ -322,6 +327,27 @@ bool lane_bit(uint64_t word, int bit) {
 
 bool two_captures(const ScanPatternRequest& request) {
   return request.loc_two_capture || request.los_two_capture;
+}
+
+// Whether the request's faults are transitions, credited only where the good
+// machine makes the edge.
+bool grades_transitions(const ScanProtocolFaultRequest& request) {
+  if (request.stuck_at && request.pattern.los_two_capture) {
+    throw std::invalid_argument(
+        "a stuck-at can't be graded on a launch-on-shift pattern: its launch is "
+        "part of the load, which runs fault-free");
+  }
+  return two_captures(request.pattern) && !request.stuck_at;
+}
+
+void refuse_unmodelled_x(const ScanProtocolFaultRequest& request) {
+  if (request.stuck_at && two_captures(request.pattern)) {
+    throw std::invalid_argument(
+        "a stuck-at on a launch-on-capture pattern isn't graded on the X engine");
+  }
+  if (request.fault_free_unload) {
+    throw std::invalid_argument("the X engine has no fault-free unload for stuck-ats");
+  }
 }
 
 // The nets a replay of the pattern reads at each sampled cycle: a transition pattern's
@@ -470,8 +496,10 @@ ScanProtocolFaultSimResult simulate_scan_protocol_faults(
   const ParsedGraph& parsed = graph.parsed;
   const CompiledSimGraph& cg = graph.cg;
 
-  const TestVector vec = build_scan_pattern_vector(parsed, request.pattern);
-  const bool transition = two_captures(request.pattern);
+  const bool transition = grades_transitions(request);
+  const TestVector vec =
+      build_scan_pattern_vector(parsed, request.pattern, request.stuck_at,
+                                request.fault_free_unload);
   std::vector<uint32_t> fault_nets;
   for (const ScanProtocolFaultSpec& spec : request.faults) {
     if (spec.compiled_net_index >= static_cast<uint32_t>(cg.net_count)) {
@@ -590,7 +618,10 @@ std::vector<ScanProtocolFaultOutcome> simulate_scan_protocol_faults_reference(
   const ParsedGraph& parsed = graph.parsed;
   const CompiledSimGraph& cg = graph.cg;
 
-  const TestVector vec = build_scan_pattern_vector(parsed, request.pattern);
+  const bool transition = grades_transitions(request);
+  const TestVector vec =
+      build_scan_pattern_vector(parsed, request.pattern, request.stuck_at,
+                                request.fault_free_unload);
   const std::vector<int> yids = scan_sample_yids(parsed, request.pattern);
   GoldenRefSim sim;
   // Every net, for the transition qualifier: a fanout branch carries its
@@ -598,8 +629,6 @@ std::vector<ScanProtocolFaultOutcome> simulate_scan_protocol_faults_reference(
   const auto fault_free = sim.simulate_sequence_fault_free(cg, vec);
   const ScanPatternResult golden =
       extract_scan_observations(parsed, request.pattern, fault_free);
-  const bool transition =
-      request.pattern.loc_two_capture || request.pattern.los_two_capture;
 
   std::vector<ScanProtocolFaultOutcome> outcomes;
   outcomes.reserve(request.faults.size());
@@ -882,6 +911,7 @@ ScanProtocolFaultSimResultX simulate_scan_protocol_faults_x(
     const ScanProtocolFaultRequest& request, const std::string& unsupported_policy,
     int sim_threads, const std::vector<std::string>& blackbox_instances,
     const std::vector<int>& unknown_nets) {
+  refuse_unmodelled_x(request);
   const CachedGraph& graph = load_cached_graph(json_path, cell_map_path,
                                                unsupported_policy, blackbox_instances);
   const CompiledSimGraph& cg = graph.cg;
@@ -1004,6 +1034,7 @@ std::vector<XDetection> simulate_scan_protocol_faults_x_reference(
     const ScanProtocolFaultRequest& request, const std::string& unsupported_policy,
     const std::vector<std::string>& blackbox_instances,
     const std::vector<int>& unknown_nets) {
+  refuse_unmodelled_x(request);
   const CachedGraph& graph = load_cached_graph(json_path, cell_map_path,
                                                unsupported_policy, blackbox_instances);
   const CompiledSimGraph& cg = graph.cg;

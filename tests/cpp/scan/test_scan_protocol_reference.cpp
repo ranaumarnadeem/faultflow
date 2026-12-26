@@ -19,7 +19,7 @@ using namespace faultflow::scan;
 // outputs, the scan-outs and, for LOC/LOS, the batch's fault nets). Every lane
 // of every batch must match the scalar per-fault oracle, for every net of the
 // fixture (scan-outs, flop Q stems, the lowest net ids) stuck at 0 and at 1,
-// under stuck-at, LOC and LOS patterns.
+// under stuck-at, LOC and LOS patterns, and the stuck-ats on LOC patterns.
 
 namespace {
 
@@ -45,7 +45,7 @@ std::vector<ScanProtocolFaultSpec> every_fault(const std::string& fixture) {
   return faults;
 }
 
-enum class Mode { STUCK_AT, LOC, LOS };
+enum class Mode { STUCK_AT, LOC, LOS, STUCK_AT_ON_LOC, FLOP_PIN_ON_LOC };
 
 ScanPatternRequest pattern(const std::string& fixture, Mode mode, Bits& bits) {
   ScanPatternRequest request;
@@ -78,13 +78,13 @@ ScanPatternRequest pattern(const std::string& fixture, Mode mode, Bits& bits) {
   for (const std::string& pi : pis) {
     request.capture_pi_values[pi] = bits.next();
   }
-  request.loc_two_capture = mode == Mode::LOC;
+  request.loc_two_capture = mode != Mode::STUCK_AT && mode != Mode::LOS;
   request.los_two_capture = mode == Mode::LOS;
   return request;
 }
 
 void check_against_reference(const std::string& fixture, Mode mode) {
-  Bits bits{mode == Mode::STUCK_AT ? 1u : mode == Mode::LOC ? 2u : 3u};
+  Bits bits{1u + static_cast<uint32_t>(mode)};
   const auto faults = every_fault(fixture);
   size_t detected = 0;
   for (int p = 0; p < 8; ++p) {
@@ -93,6 +93,8 @@ void check_against_reference(const std::string& fixture, Mode mode) {
     // A fault-free preamble lengthens the prefix every batch shares.
     request.pattern.preamble_cycles = p % 3;
     request.faults = faults;
+    request.stuck_at = mode == Mode::STUCK_AT_ON_LOC || mode == Mode::FLOP_PIN_ON_LOC;
+    request.fault_free_unload = mode == Mode::FLOP_PIN_ON_LOC;
     const auto graded = simulate_scan_protocol_faults(
         test::fixture_path(fixture), test::cell_map_path(), request, "fail");
     const auto reference = simulate_scan_protocol_faults_reference(
@@ -138,6 +140,81 @@ TEST_CASE("scan protocol grade == scalar oracle, every fault, LOS",
           "[scan][reference][los]") {
   check_against_reference("tiny_scan_chain.json", Mode::LOS);
   check_against_reference("tiny_scan_multichain.json", Mode::LOS);
+}
+
+TEST_CASE("scan protocol grade == scalar oracle, every fault, stuck-at on LOC",
+          "[scan][reference][loc]") {
+  check_against_reference("tiny_scan_chain.json", Mode::STUCK_AT_ON_LOC);
+  check_against_reference("tiny_scan_multichain.json", Mode::STUCK_AT_ON_LOC);
+  check_against_reference("tiny_scan_chain.json", Mode::FLOP_PIN_ON_LOC);
+  check_against_reference("tiny_scan_multichain.json", Mode::FLOP_PIN_ON_LOC);
+}
+
+// A stuck-at on a launch-on-capture pattern needs no transition, and acts in the
+// launch and the unload too: every net the transition grade credits it also shows,
+// and more.
+TEST_CASE("a stuck-at on a LOC pattern is graded without the transition qualifier",
+          "[scan][loc]") {
+  const std::string fixture = "tiny_scan_multichain.json";
+  Bits bits{5u};
+  ScanProtocolFaultRequest request;
+  request.faults = every_fault(fixture);
+  size_t transition_only = 0;
+  size_t stuck_at_only = 0;
+  for (int p = 0; p < 16; ++p) {
+    request.pattern = pattern(fixture, Mode::LOC, bits);
+    request.stuck_at = false;
+    const auto transition = simulate_scan_protocol_faults_reference(
+        test::fixture_path(fixture), test::cell_map_path(), request, "fail");
+    request.stuck_at = true;
+    const auto stuck_at = simulate_scan_protocol_faults_reference(
+        test::fixture_path(fixture), test::cell_map_path(), request, "fail");
+    for (size_t i = 0; i < request.faults.size(); ++i) {
+      const bool t = transition[i] == ScanProtocolFaultOutcome::PASS;
+      const bool s = stuck_at[i] == ScanProtocolFaultOutcome::PASS;
+      transition_only += t && !s;
+      stuck_at_only += s && !t;
+    }
+  }
+  REQUIRE(transition_only == 0);
+  REQUIRE(stuck_at_only > 0);
+}
+
+TEST_CASE("stuck_at changes nothing on a single-capture pattern", "[scan]") {
+  const std::string fixture = "tiny_scan_chain.json";
+  Bits bits{6u};
+  ScanProtocolFaultRequest request;
+  request.pattern = pattern(fixture, Mode::STUCK_AT, bits);
+  request.faults = every_fault(fixture);
+  const auto plain = simulate_scan_protocol_faults_reference(
+      test::fixture_path(fixture), test::cell_map_path(), request, "fail");
+  request.stuck_at = true;
+  REQUIRE(simulate_scan_protocol_faults_reference(test::fixture_path(fixture),
+                                                  test::cell_map_path(), request,
+                                                  "fail") == plain);
+}
+
+TEST_CASE("a stuck-at on a launch-on-shift pattern, or on the X engine, is refused",
+          "[scan][los]") {
+  const std::string fixture = "tiny_scan_chain.json";
+  Bits bits{7u};
+  ScanProtocolFaultRequest request;
+  request.pattern = pattern(fixture, Mode::LOS, bits);
+  request.faults = {{0, 0}};
+  request.stuck_at = true;
+  const std::string json = test::fixture_path(fixture);
+  const std::string map = test::cell_map_path();
+  REQUIRE_THROWS_AS(simulate_scan_protocol_faults(json, map, request, "fail"),
+                    std::invalid_argument);
+  REQUIRE_THROWS_AS(simulate_scan_protocol_faults_reference(json, map, request, "fail"),
+                    std::invalid_argument);
+  request.pattern = pattern(fixture, Mode::LOC, bits);
+  REQUIRE_THROWS_AS(
+      simulate_scan_protocol_faults_x(json, map, request, "fail+x", 1, {}, {}),
+      std::invalid_argument);
+  REQUIRE_THROWS_AS(
+      simulate_scan_protocol_faults_x_reference(json, map, request, "fail+x", {}, {}),
+      std::invalid_argument);
 }
 
 // The scan golden gate (faultflow/scan/verify.py) replays each candidate's full

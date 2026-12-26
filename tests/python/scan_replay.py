@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import subprocess
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -47,7 +47,10 @@ def _refs(ports: dict[str, Any]) -> dict[str, str]:
 
 
 def bench(
-    chip: Chip, program: list[Cycle], unknown_inputs: Collection[str] = ()
+    chip: Chip,
+    program: list[Cycle],
+    unknown_inputs: Collection[str] = (),
+    before: Mapping[int, str] | None = None,
 ) -> str:
     """A testbench applying `program` to `chip`: per cycle its inputs with the
     clocks at their off levels (chip.clock_off, low by default), each compared
@@ -55,7 +58,7 @@ def bench(
     it pulses to the other level and back again, within the cycle (the STIL's
     waveform: a falling-edge flop takes the cycle's inputs).
     `unknown_inputs` (bit names) are X throughout, whatever the program gives
-    them."""
+    them. `before`: a statement run before a cycle (its number in the program)."""
     ports = chip.module["ports"]
     refs = _refs(ports)
     lines = ["`timescale 1ns/1ps", "module tb;"]
@@ -73,6 +76,8 @@ def bench(
     lines += [f"    {refs[name]}= 1'bx;" for name in unknown_inputs]
     applied: dict[str, int] = {}
     for number, cycle in enumerate(program):
+        if before and number in before:
+            lines.append(f"    {before[number]}")
         for name, value in cycle.inputs.items():
             if name in unknown_inputs:
                 continue

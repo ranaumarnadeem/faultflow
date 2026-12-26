@@ -100,6 +100,19 @@ struct ScanProtocolFaultSpec {
 struct ScanProtocolFaultRequest {
   ScanPatternRequest pattern;
   std::vector<ScanProtocolFaultSpec> faults;
+  // The faults are stuck-ats even if the pattern launches on capture, whose
+  // faults are otherwise transitions: each acts from the launch through the
+  // unload (the load stays fault-free, as for a single capture) and needs no
+  // transition in the good machine. No effect on a single-capture pattern.
+  // Refused with a launch on shift, whose launch is part of the load, and by
+  // the X engine.
+  bool stuck_at = false;
+  // The faults don't act in the unload: they are on scan flops' data pins, which
+  // aren't read while the chains shift, or on their clear and preset pins, which this
+  // simulator switches off then. Where one net feeds a flop's data and scan-in pins (a
+  // shift register) the two are one fault site, and a data-pin fault would else
+  // corrupt the shift. Refused by the X engine.
+  bool fault_free_unload = false;
   // Opt-in, default false, fully backward-compatible with every existing
   // caller. When true, each lane's per-chain, per-cycle faulty-vs-golden
   // unload diff is additionally retained in ScanProtocolFaultLaneResult

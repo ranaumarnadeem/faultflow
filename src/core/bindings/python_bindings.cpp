@@ -864,8 +864,11 @@ py::dict simulate_scan_protocol_faults_py(
     int preamble_cycles = 0,
     const std::map<std::string, bool>& shift_pi_values = {},
     const std::vector<SetupCyclePy>& setup_cycles = {},
-    const std::vector<std::string>& functional_scan_inputs = {}) {
+    const std::vector<std::string>& functional_scan_inputs = {},
+    bool stuck_at = false, bool fault_free_unload = false) {
   scan::ScanProtocolFaultRequest request;
+  request.stuck_at = stuck_at;
+  request.fault_free_unload = fault_free_unload;
   request.pattern.functional_scan_inputs = functional_scan_inputs;
   request.capture_diffs = capture_diffs;
   request.unload_mask = unload_mask;
@@ -2116,7 +2119,8 @@ PYBIND11_MODULE(_faultflow_core, m) {
         py::arg("preamble_cycles") = 0,
         py::arg("shift_pi_values") = std::map<std::string, bool>{},
         py::arg("setup_cycles") = std::vector<faultflow::SetupCyclePy>{},
-        py::arg("functional_scan_inputs") = std::vector<std::string>{});
+        py::arg("functional_scan_inputs") = std::vector<std::string>{},
+        py::arg("stuck_at") = false, py::arg("fault_free_unload") = false);
   m.def("simulate_scan_pattern_x", &faultflow::simulate_scan_pattern_x_py,
         py::arg("json_path"), py::arg("cell_map_path"), py::arg("clock_ports"),
         py::arg("clock_off_states") = std::vector<bool>{},
