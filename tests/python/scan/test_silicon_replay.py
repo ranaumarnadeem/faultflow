@@ -69,6 +69,21 @@ def _ring() -> dict[str, Any]:
     return _chip(cells, {"clk": 2, "d0": 4, "d1": 5}, {"y": 20})
 
 
+def _five_flops() -> dict[str, Any]:
+    """_ring with two more flops, r3 = r2 ^ d1 and r4 = r3 & r0, each read by an
+    output of its own."""
+    chip = _ring()
+    module = chip["modules"][TOP]
+    module["cells"] |= {
+        "g_p": _gate("xor2", 19, 5, 21),
+        "r3": _cell(DFXTP, CLK=2, D=21, Q=22),
+        "g_q": _gate("and2", 22, 15, 23),
+        "r4": _cell(DFXTP, CLK=2, D=23, Q=24),
+    }
+    module["ports"]["z"] = {"direction": "output", "bits": [24]}
+    return chip
+
+
 def _two_domains() -> dict[str, Any]:
     """clk_a 2 clocks a0 and a1, clk_b 3 clocks b0 and b1; a1 feeds b0."""
     cells = {
@@ -385,6 +400,32 @@ def test_compressed_and_compacted_patterns_replay_on_the_whole_chip(
             module["cells"]
         )
         assert json.loads(patterns.read_text(encoding="utf-8"))
+        assert replay_on_cells(cfg, patterns, tmp_path / "replay") == []
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compaction", ["none", "dynamic"])
+def test_what_is_credited_through_chains_of_two_lengths_shows_on_the_chip(
+    tmp_path: Path, flow_tools: None, compaction: str
+) -> None:
+    """Five flops in chains of three and two, the decompressor in front and both
+    chains on one compactor channel: in the unload's last shift the shorter chain
+    shows the decompressor's bits, and no tester compares the channel then."""
+    from scan_credit import chip_credit_not_reproduced
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(tmp_path)
+        cfg, patterns = _flow(
+            tmp_path,
+            _five_flops(),
+            f"[atpg]\ncompaction = {compaction}\n\n[scan]\nchains = 2\n\n"
+            f"{COMPRESSION}\n"
+            "[compaction]\nenabled = true\nchannels = 1\n",
+            compose=("scan-compress", "scan-compact"),
+        )
+        manifest = json.loads(cfg.scan_manifest_path.read_text(encoding="utf-8"))
+        assert {c["length"] for c in manifest["chains"]} == {3, 2}
+        assert chip_credit_not_reproduced(cfg, patterns) == []
         assert replay_on_cells(cfg, patterns, tmp_path / "replay") == []
 
 
