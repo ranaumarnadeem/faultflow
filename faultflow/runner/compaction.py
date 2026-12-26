@@ -61,14 +61,16 @@ class ProtocolRegrade(NamedTuple):
 
 class QStemCredit(NamedTuple):
     """Scan stuck-at compaction's scan-flop Q-stem targets, and the credit the
-    forward pass gives one the reduced view doesn't show, for a vector:
-    ``capture`` by the flop's captured value -- a stuck Q corrupts its own unload
-    bit -- or the full protocol where that value is unknown, and ``protocol`` by
-    the full scan protocol, as the forward pass graded its SAT target. Each is
-    ``(vector, fault_ids)`` -> (definitely, possibly detected)
-    (scan.detection_pipeline.q_stem_credit)."""
+    forward pass gives one for a vector: ``viewed`` one the reduced view shows --
+    the flops before it in the chain shift out through the stuck Q, so the unload
+    may hide what the view shows --, ``capture`` one it doesn't, by the flop's
+    captured value -- a stuck Q corrupts its own unload bit -- or the full protocol
+    where that value is unknown, and ``protocol`` by the full scan protocol, as the
+    forward pass graded its SAT target. Each is ``(vector, fault_ids)`` ->
+    (definitely, possibly detected) (scan.detection_pipeline.q_stem_credit)."""
 
     fault_ids: frozenset[int]
+    viewed: Callable[[dict[str, bool], set[int]], tuple[set[int], set[int]]]
     capture: Callable[[dict[str, bool], set[int]], tuple[set[int], set[int]]]
     protocol: Callable[[dict[str, bool], set[int]], tuple[set[int], set[int]]]
 
@@ -198,10 +200,10 @@ def _keep_q_stem_credits(
     visible: Callable[[dict[str, bool], set[int]], set[int]] | None,
 ) -> tuple[list[int], set[int]]:
     """The reverse pass keeps a vector for what the reduced view shows. ``left``:
-    the scan flops' Q-stems no vector's view shows, which the forward pass
-    credited beyond the view. Each is kept as it credited it -- by the flop's
-    captured value, else by the full protocol: by a kept vector if one credits
-    it, else by adding the latest other vector that does. A detected target
+    the scan flops' Q-stems no vector shows both there and at the unload. Each is
+    kept as the forward pass credited it -- by the flop's captured value, else by
+    the full protocol: by a kept vector if one credits it, else by adding the
+    latest other vector that does. A detected target
     needs a definite credit, a possible one either; with a compactor, one a
     tester sees (``visible``). Returns (the kept vectors' indices, sorted; the
     targets no vector credits). With nothing left, the kept vectors are as they
@@ -344,9 +346,10 @@ def compact_run(
     (detection_pipeline.compactor_visibility); None: every one.
     ``protocol``: the X engine's scan targets the forward pass let the full
     protocol decide (detection_pipeline.load_regrade), decided the same way here.
-    ``q_stems``: a scan design's flop Q-stems; one the view shows under no vector
-    is kept as the forward pass credited it, by the unload
-    (detection_pipeline.q_stem_credit, _keep_q_stem_credits).
+    ``q_stems``: a scan design's flop Q-stems; one the view shows is kept by a
+    vector whose unload shows it too, one it shows under no such vector as the
+    forward pass credited it (detection_pipeline.q_stem_credit,
+    _keep_q_stem_credits).
     ``kept_out``: filled with the indices in ``vectors`` of the kept vectors, in
     order (a scan run's exported patterns are cut to them); a merged vector's is
     past the last of them, the merged ones ending the compacted set.
@@ -400,6 +403,10 @@ def compact_run(
                 # earlier vector is redundant.
                 break
             detected = detect(candidates[idx], remaining)
+            if q_stems is not None and detected & q_stems.fault_ids:
+                viewed = detected & q_stems.fault_ids
+                definite, maybe = q_stems.viewed(candidates[idx], viewed)
+                detected = (detected - viewed) | definite | (maybe & possible_ids)
             if visible is not None:
                 detected = visible(candidates[idx], set(detected) & remaining)
             newly = set(detected) & remaining
@@ -409,7 +416,7 @@ def compact_run(
                 remaining -= newly
         kept.sort()
         if q_stems is not None and remaining & q_stems.fault_ids:
-            viewed = len(kept)
+            before = len(kept)
             kept, uncredited = _keep_q_stem_credits(
                 candidates,
                 kept,
@@ -418,11 +425,11 @@ def compact_run(
                 q_stems,
                 visible,
             )
-            if len(kept) > viewed:
+            if len(kept) > before:
                 log.info(
                     "compact  +%d vectors for scan flops' Q-stem credits the view "
                     "doesn't show",
-                    len(kept) - viewed,
+                    len(kept) - before,
                 )
             if uncredited:
                 log.warning(

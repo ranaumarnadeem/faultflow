@@ -47,8 +47,11 @@ class _FakeCore:
     diff_unload_seqs per lane (keyed by position in the `faults` list this
     call receives, matching real ordering)."""
 
-    def __init__(self, lane_diffs: list[dict[int, list[bool]]]) -> None:
+    def __init__(
+        self, lane_diffs: list[dict[int, list[bool]]], outcome: str = "pass"
+    ) -> None:
         self.lane_diffs = lane_diffs
+        self.outcome = outcome
         self.calls: list[tuple[list, bool | None]] = []
 
     def simulate_scan_protocol_faults(self, *args, faults, **kwargs):
@@ -56,7 +59,7 @@ class _FakeCore:
         lanes = [
             {
                 "fault_index": i,
-                "outcome": "pass",
+                "outcome": self.outcome,
                 "diff_unload_seqs": (
                     self.lane_diffs[i] if i < len(self.lane_diffs) else {}
                 ),
@@ -235,6 +238,31 @@ def test_check_compaction_distinguishable_po_only_diff_always_included(
     )
 
     assert observable == {1}
+
+
+@pytest.mark.unit
+def test_check_compaction_distinguishable_excludes_what_the_protocol_misses(
+    _stub_kwargs: None,
+) -> None:
+    # No scan-chain diff because nothing shows the fault, not because an output
+    # does: a stuck flop output the unload hides.
+    observable = _check_compaction_distinguishable(
+        _FakeCore(lane_diffs=[{}], outcome="fail"),
+        _ctx(CompactionMap(1, [[0, 1]])),
+        scan_pattern=_PATTERN,
+        generic_cell_map="generic_cell_map.json",
+        unsupported="fail",
+        is_loc=False,
+        is_los=False,
+        head_bits={},
+        active_rows=[
+            _FaultRow(fault_id=1, fault_site_key="s1", fault_type="sa0", net_index=0)
+        ],
+        generic_site_index={"s1": 0},
+        passed_fault_ids=[1],
+    )
+
+    assert observable == set()
 
 
 @pytest.mark.unit

@@ -59,7 +59,7 @@ DATA_PIN = "D"
 #   set   variant ($scanff_s): SET_B,   captured value 1 when active.
 SCAN_RESET_TYPES = frozenset({"$scanff_r_faultflow", "\\$scanff_r_faultflow"})
 SCAN_SET_TYPES = frozenset({"$scanff_s_faultflow", "\\$scanff_s_faultflow"})
-ATPG_VIEW_SCHEMA_VER = "scan-atpg-view-observe-buf-3"
+ATPG_VIEW_SCHEMA_VER = "scan-atpg-view-undriven-outputs-4"
 # In an opaque view (_model_blackboxes_opaque) a tie cell named with the first
 # prefix drives each blackbox output, and a dangling reader named with the
 # second reads each net a blackbox input read. The view's blackbox-transparent
@@ -81,6 +81,10 @@ NONSCAN_TIE_PREFIX = "$nstie"
 NONSCAN_X_PREFIX = "$nsx_"
 NONSCAN_SINK_PREFIX = "$nssink_"
 HOLD_TIE_PREFIX = "$nshold_"
+# An output bit nothing drives, tied off in the view, and the dangling reader that
+# keeps its net there (_tie_undriven_outputs).
+UNDRIVEN_TIE_PREFIX = "$undriven_tie_"
+UNDRIVEN_SINK_PREFIX = "$undriven_sink_"
 # A clock gate's test enable, tied off in the view (_mark_clock_gates).
 GATE_TEST_TIE_PREFIX = "$icgtest_tie_"
 NONSCAN_INSTANCE_ATTR = "faultflow_nonscan"
@@ -972,6 +976,37 @@ def _tie_clocks_read_as_data(module: dict[str, Any], manifest: dict[str, Any]) -
                 ports[bit_name] = {"direction": "input", "bits": [bit]}
 
 
+def _tie_undriven_outputs(module: dict[str, Any]) -> None:
+    """Give each output bit nothing drives ("x", "z") a tie cell of its own. The
+    two-valued engine reads such a bit as the design's constant-0 net (_parsed_net),
+    a fault site whose stuck-at-1 would then show at an output no tester can
+    compare. A dangling reader keeps the bit's net in the view."""
+    cells = module.setdefault("cells", {})
+    next_id = _next_net_id(module)
+    read: set[str] = set()
+    for name, port in sorted(module.get("ports", {}).items()):
+        if port.get("direction") != "output":
+            continue
+        bits = port.get("bits", [])
+        for i, bit in enumerate(bits):
+            if bit not in ("x", "z"):
+                continue
+            if bit not in read:
+                read.add(bit)
+                cells[f"{UNDRIVEN_SINK_PREFIX}{bit}"] = {
+                    "hide_name": 0,
+                    "type": OBSERVE_BUF_CELL,
+                    "parameters": {},
+                    "attributes": {"faultflow_internal": "1"},
+                    "port_directions": {"A": "input", "Y": "output"},
+                    "connections": {"A": [bit], "Y": [next_id]},
+                }
+                next_id += 1
+            cells[f"{UNDRIVEN_TIE_PREFIX}{name}_{i}"] = _tie(0, next_id, {})
+            bits[i] = next_id
+            next_id += 1
+
+
 def _branch_flop_outputs(
     module: dict[str, Any], pseudo_port_map: dict[str, dict[str, Any]]
 ) -> None:
@@ -1172,6 +1207,7 @@ def build_scan_atpg_view(
         _model_blackboxes_opaque(module, blackbox_instances)
         if nonscan is not None:
             _model_nonscan(module, nonscan)
+        _tie_undriven_outputs(module)
         return view, {}
 
     instances = [str(record["instance"]) for record in records]
@@ -1412,6 +1448,7 @@ def build_scan_atpg_view(
     _tie_shared_enable(module, manifest)
     _tie_clocks_read_as_data(module, manifest)
     _branch_flop_outputs(module, pseudo_port_map)
+    _tie_undriven_outputs(module)
 
     attrs = module.setdefault("attributes", {})
     if isinstance(attrs, dict):
