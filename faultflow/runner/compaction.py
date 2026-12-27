@@ -193,6 +193,7 @@ def _detector(
 
 def _keep_q_stem_credits(
     vectors: Sequence[dict[str, bool]],
+    order: Sequence[int],
     kept: list[int],
     left: set[int],
     possible_ids: set[int],
@@ -203,7 +204,7 @@ def _keep_q_stem_credits(
     the scan flops' Q-stems no vector shows both there and at the unload. Each is
     kept as the forward pass credited it -- by the flop's captured value, else by
     the full protocol: by a kept vector if one credits it, else by adding the
-    latest other vector that does. A detected target
+    first other vector of ``order`` that does. A detected target
     needs a definite credit, a possible one either; with a compactor, one a
     tester sees (``visible``). Returns (the kept vectors' indices, sorted; the
     targets no vector credits). With nothing left, the kept vectors are as they
@@ -211,11 +212,7 @@ def _keep_q_stem_credits(
     keep = set(kept)
     left = set(left)
     for grade in (q_stems.capture, q_stems.protocol):
-        order = [
-            *sorted(keep, reverse=True),
-            *(i for i in range(len(vectors) - 1, -1, -1) if i not in keep),
-        ]
-        for idx in order:
+        for idx in sorted(order, key=lambda i: i not in keep):
             if not left:
                 break
             definite, maybe = grade(vectors[idx], left)
@@ -269,6 +266,22 @@ def _insert_compacted_run(
         (source, vector_count, raw_run_id),
     )
     return int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+
+def _drop_spares(
+    select: Callable[[list[int]], tuple[list[int], dict[int, set[int]]]],
+    kept: list[int],
+) -> list[int]:
+    """The ``kept`` patterns of a reverse pass without those the others make spare:
+    ``select`` keeps the set again from them alone, in forward order -- a pattern an
+    earlier one, chosen after it, made spare goes --, then with the one kept for the
+    most targets first. ``select(order)`` -> (the kept indices, sorted; what each is
+    kept for), the first of ``order`` first. Every target one of ``kept`` keeps is
+    kept again, by the same grade."""
+    fewer, kept_for = select(kept)
+    fewer, _ = select(sorted(fewer, key=lambda i: (-len(kept_for.get(i, ())), i)))
+    log.info("compact  spare patterns: %d -> %d", len(kept), len(fewer))
+    return fewer
 
 
 def _merged_vectors(
@@ -357,7 +370,8 @@ def compact_run(
     the inputs they need agree (_merged_vectors; ``pack_orders`` orders tried, on
     ``threads`` threads), then the same reverse pass keeps the set again from the
     merged vectors and the raw ones, every credit as above: whatever merging lost
-    a raw vector gives back. The smaller of the two sets is written.
+    a raw vector gives back. The smaller of the two sets is written, without its
+    spare vectors (_drop_spares).
     """
     raw_count = vectors.count
     input_order = vectors.input_order
@@ -389,18 +403,18 @@ def compact_run(
         protocol=protocol,
     )
 
-    def select(
-        candidates: list[dict[str, bool]],
-    ) -> tuple[list[int], list[tuple[dict[str, bool], set[int]]]]:
-        """The candidates the reverse pass keeps, as sorted indices, and what it
-        keeps each of them for on the view, latest first."""
+    candidates = list(vectors.vectors)
+
+    def select(order: list[int]) -> tuple[list[int], dict[int, set[int]]]:
+        """Of the candidates in ``order``, the ones kept going through them in that
+        order, as sorted indices, and what each is kept for on the view."""
         remaining = set(targets_by_id)
         kept: list[int] = []
-        kept_for: list[tuple[dict[str, bool], set[int]]] = []
-        for idx in range(len(candidates) - 1, -1, -1):
+        kept_for: dict[int, set[int]] = {}
+        for idx in order:
             if not remaining:
-                # Everything is already covered by a later (kept) vector; every
-                # earlier vector is redundant.
+                # Everything is already covered by a kept vector; every one left
+                # is redundant.
                 break
             detected = detect(candidates[idx], remaining)
             if q_stems is not None and detected & q_stems.fault_ids:
@@ -412,13 +426,14 @@ def compact_run(
             newly = set(detected) & remaining
             if newly:
                 kept.append(idx)
-                kept_for.append((candidates[idx], newly))
+                kept_for[idx] = newly
                 remaining -= newly
         kept.sort()
         if q_stems is not None and remaining & q_stems.fault_ids:
             before = len(kept)
             kept, uncredited = _keep_q_stem_credits(
                 candidates,
+                order,
                 kept,
                 remaining & q_stems.fault_ids,
                 possible_ids,
@@ -439,13 +454,12 @@ def compact_run(
                 )
         return kept, kept_for
 
-    candidates = list(vectors.vectors)
-    kept_indices, kept_for = select(candidates)
+    kept_indices, kept_for = select(list(range(raw_count - 1, -1, -1)))
     if merge and len(kept_for) > 1:
         merged = _merged_vectors(
             core,
             detect,
-            kept_for,
+            [(candidates[i], targets) for i, targets in kept_for.items()],
             json_path=json_path,
             cell_map_path=cell_map_path,
             input_order=input_order,
@@ -455,13 +469,14 @@ def compact_run(
             pack_orders=pack_orders,
             threads=threads,
         )
-        with_merged, _ = select([*candidates, *merged])
+        candidates += merged
+        with_merged, _ = select(list(range(len(candidates) - 1, -1, -1)))
         log.info(
             "compact  merging: %d -> %d vectors", len(kept_indices), len(with_merged)
         )
         if len(with_merged) < len(kept_indices):
-            candidates += merged
             kept_indices = with_merged
+        kept_indices = _drop_spares(select, kept_indices)
     kept_vectors = [candidates[i] for i in kept_indices]
     if kept_out is not None:
         kept_out[:] = kept_indices

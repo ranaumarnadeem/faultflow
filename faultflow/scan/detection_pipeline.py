@@ -4772,7 +4772,8 @@ def compact_run_scan_transition(
     ``merge``: launch-on-capture dynamic compaction. The kept vectors are merged
     (_merged_launches), then the same reverse pass keeps the set again from the
     merged vectors and the raw ones, all graded by the protocol: whatever merging
-    lost a raw vector gives back. The smaller of the two sets is written."""
+    lost a raw vector gives back. The smaller of the two sets is written, without
+    its spare vectors (runner.compaction._drop_spares)."""
     if merge and (launch_mode != "loc" or scan_ctx.decompressor is not None):
         raise RunnerError(
             "only launch-on-capture patterns loaded without the decompressor merge"
@@ -4780,6 +4781,7 @@ def compact_run_scan_transition(
     from faultflow.runner.compaction import (
         _compaction_targets,
         _decode,
+        _drop_spares,
         _insert_compacted_run,
         _pattern,
         _triples,
@@ -4861,13 +4863,13 @@ def compact_run_scan_transition(
         )
         return (detected | (possible & possible_ids)) & set(fault_ids)
 
-    def select() -> tuple[list[int], list[tuple[dict[str, bool], set[int]]]]:
-        """The launches the reverse pass keeps, as sorted indices, and what it keeps
-        each of them for, latest first."""
+    def select(order: list[int]) -> tuple[list[int], dict[int, set[int]]]:
+        """Of the launches in ``order``, the ones kept going through them in that
+        order, as sorted indices, and what each is kept for."""
         remaining = set(row_by_id)
         kept: set[int] = set()
-        kept_for: list[tuple[dict[str, bool], set[int]]] = []
-        for idx in range(len(launches) - 1, -1, -1):
+        kept_for: dict[int, set[int]] = {}
+        for idx in order:
             if not remaining:
                 break
             shown, maybe = _launch_view_detections(
@@ -4886,12 +4888,11 @@ def compact_run_scan_transition(
             newly = credit(idx, worth) if worth else set()
             if newly:
                 kept.add(idx)
-                kept_for.append((launches[idx], newly))
+                kept_for[idx] = newly
                 remaining -= newly
         # What the protocol shows where the view doesn't (a scan flop's Q-stem can be):
-        # by a kept launch if one shows it, else by the latest other one that does.
-        latest_first = range(len(launches) - 1, -1, -1)
-        for idx in sorted(latest_first, key=lambda i: i not in kept):
+        # by a kept launch if one shows it, else by the first other one that does.
+        for idx in sorted(order, key=lambda i: i not in kept):
             if not remaining:
                 break
             newly = credit(idx, remaining)
@@ -4906,7 +4907,7 @@ def compact_run_scan_transition(
         return sorted(kept), kept_for
 
     started = time.perf_counter()
-    kept_indices, kept_for = select()
+    kept_indices, kept_for = select(list(range(raw_count - 1, -1, -1)))
     if merge and len(kept_for) > 1:
         merged = _merged_launches(
             core,
@@ -4915,7 +4916,7 @@ def compact_run_scan_transition(
             reduced_cell_map,
             input_order,
             unsupported,
-            kept_for,
+            [(launches[i], targets) for i, targets in kept_for.items()],
             targets_by_id,
             pack_orders,
         )
@@ -4934,7 +4935,7 @@ def compact_run_scan_transition(
             launches.append(launch)
             captures.append(capture)
             head_bits_list.append({})
-        with_merged, _ = select()
+        with_merged, _ = select(list(range(len(launches) - 1, -1, -1)))
         log.info(
             "compact  merging: %d -> %d scan transition pairs",
             len(kept_indices),
@@ -4942,6 +4943,7 @@ def compact_run_scan_transition(
         )
         if len(with_merged) < len(kept_indices):
             kept_indices = with_merged
+        kept_indices = _drop_spares(select, kept_indices)
     if kept_out is not None:
         kept_out[:] = kept_indices
     if launches_out is not None:

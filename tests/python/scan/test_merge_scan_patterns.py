@@ -240,6 +240,30 @@ def test_the_inputs_a_vector_does_not_need_can_take_any_value(
     assert dropped > 0
 
 
+def test_a_pattern_the_later_choices_made_spare_is_dropped() -> None:
+    """Latest first, 3 and 2 are kept before 1, which shows all they do."""
+    from faultflow.runner.compaction import _drop_spares
+
+    shows = {0: {5}, 1: {1, 2, 3, 4}, 2: {2}, 3: {1}}
+
+    def select(order: list[int]) -> tuple[list[int], dict[int, set[int]]]:
+        remaining = {1, 2, 3, 4, 5}
+        kept_for: dict[int, set[int]] = {}
+        for i in order:
+            if shows[i] & remaining:
+                kept_for[i] = shows[i] & remaining
+                remaining -= shows[i]
+        return sorted(kept_for), kept_for
+
+    kept, _ = select([3, 2, 1, 0])
+    assert kept == [0, 1, 2, 3]
+    assert _drop_spares(select, kept) == [0, 1]
+    # Forward keeps all three; with 0 and 2 first, 1 is spare.
+    shows = {0: {1, 2}, 1: {1, 3}, 2: {2, 3, 4, 5}}
+    assert select([2, 1, 0])[0] == [1, 2]
+    assert _drop_spares(select, [0, 1, 2]) == [0, 2]
+
+
 def test_a_merged_pattern_follows_the_kept_ones_in_the_export(tmp_path: Path) -> None:
     from faultflow.runner.runner import _keep_exported_patterns
 

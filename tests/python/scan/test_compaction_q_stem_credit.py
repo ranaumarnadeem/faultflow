@@ -221,6 +221,7 @@ def _keep(
 ) -> tuple[list[int], set[int]]:
     return _keep_q_stem_credits(
         _VECTORS,
+        range(len(_VECTORS) - 1, -1, -1),
         kept,
         left,
         set(possible_ids),
