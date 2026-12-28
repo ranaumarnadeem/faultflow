@@ -431,6 +431,7 @@ def show_block(cfg: FaultflowConfig, args: argparse.Namespace) -> str:
             "name a fault: its number, or a node with -sa0, -sa1, -str, -stf"
         )
     bench = bench_of(cfg, graph, args, campaign)
+    target = bench.on_a_site(target)
     fault = bench.fault(target)
     assert fault is not None
     note = ""

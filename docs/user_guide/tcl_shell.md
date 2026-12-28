@@ -146,7 +146,7 @@ Write a bus bit in braces, `{data[3]}`, since Tcl runs what brackets hold.
 | `trace_path FROM TO [-max N]` | The cells between two places, shortest path first |
 | `list_faults [-status S] [-type T] [-at GLOB]` | The latest campaign's faults (`-campaign` picks another), 50 unless `-limit` says more |
 | `show_fault ID` | One fault: its place, status, exclusion, and the vector that first found it |
-| `write_vcd -fault ID [-o PATH]` | Write a [waveform](running_without_shell.md#write-vcd-and-view-wave) of the first exported pattern that shows the fault: the good chip beside the faulty one. Or `-node C12/Y -sa0`, or a pattern alone, `-pattern 17` |
+| `write_vcd -fault ID [-o PATH]` | Write a [waveform](running_without_shell.md#write-vcd-and-view-wave) of the first exported pattern that shows the fault: the good chip beside the faulty one. Or `-node C12/Y -sa0`, or a pattern alone, `-pattern 17`. `-new` makes a pattern for the fault |
 | `view_wave -fault ID` | Write it, and open it in GTKWave or Surfer |
 | `show_block -fault ID [-pattern N]` | [Why patterns miss a fault](running_without_shell.md#show-block): where its effect stops in one, or what stops it most over all |
 

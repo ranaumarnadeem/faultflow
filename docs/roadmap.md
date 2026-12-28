@@ -67,7 +67,8 @@ Implemented today:
   what drives a signal and what it drives, and what became of a fault, in the shell and from
   `ff.py`.
 - **Waveforms** (`write_vcd`, `view_wave`): the exported pattern that shows a fault, played on
-  the good and the faulty chip and written as a VCD for GTKWave or Surfer. Plain scan patterns,
+  the good and the faulty chip and written as a VCD for GTKWave or Surfer, or a new pattern ATPG
+  makes for that fault alone (`-new`). Plain scan patterns,
   stuck-at and launch on capture, and combinational vectors.
 - **Why a fault is missed** (`show_block`): whether a pattern activates it, and which gate input
   stops its effect; over all patterns, what stops it most.

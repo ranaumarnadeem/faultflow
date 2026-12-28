@@ -27,6 +27,7 @@ from faultflow.netlist.show import Looker, fault_kind
 from faultflow.scan.chain_test import CHAIN_TEST, chain_test
 from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.errors import ScanError
+from faultflow.scan.reports import load_manifest
 from faultflow.scan.tester_program import (
     Chip,
     Cycle,
@@ -107,7 +108,7 @@ class Bench:
         self.graph = graph
         self.chip: Chip
         self.cell_map: Path
-        self.patterns: Sequence[Any]
+        self.patterns: list[Any]
         self.source = ""
         self.flops: frozenset[str] = frozenset()  # on the chains
         self.before: list[Cycle] = []  # the chain test, when asked for
@@ -137,6 +138,14 @@ class Bench:
 
     def launches(self, number: int) -> bool:
         raise NotImplementedError
+
+    def on_a_site(self, target: Target) -> Target:
+        """The target at a fault site: a pin that alone reads its net has no branch of
+        its own, and is the net's stem."""
+        place = target.place
+        if target.site_key in self.sites or place is None or place.net is None:
+            return target
+        return replace(target, site_key=f"net:{self.yosys_net(place.net)}:stem")
 
     def fault(self, target: Target) -> Fault | None:
         if not target.kind:
@@ -462,7 +471,6 @@ def bench_of(
     cfg: FaultflowConfig, graph: NetlistGraph, args: argparse.Namespace, campaign: str
 ) -> Bench:
     from faultflow.runner.runner import Runner, _load_core
-    from faultflow.scan.reports import load_manifest
 
     core = _load_core()
     if core is None or not hasattr(core, "trace_sequence"):
@@ -596,13 +604,29 @@ def make(cfg: FaultflowConfig, args: argparse.Namespace) -> tuple[str, Path]:
     bench = bench_of(cfg, graph, args, campaign)
     if not bench.patterns:
         raise WaveError(f"{bench.source} has no patterns")
+    target = bench.on_a_site(target)
     fault = bench.fault(target)
     which = ""
+    made: Path | None = None
     if args.chain_test:
         if not isinstance(bench, ScanBench):
             raise WaveError("a chain test needs scan chains: run scan first")
         bench.add_chain_test()
-    if args.chain_test and args.pattern is None:
+    if args.new:
+        if fault is None:
+            raise WaveError("-new makes a pattern for a fault: name one")
+        if args.pattern is not None:
+            raise WaveError("-new makes a pattern of its own: leave out -pattern")
+        if not isinstance(bench, ScanBench):
+            raise WaveError("-new makes scan patterns: scan the design first")
+        from faultflow.wave.fresh import fresh_pattern
+
+        manifest = load_manifest(cfg.scan_manifest_path)
+        fresh = fresh_pattern(bench, target, fault, manifest)
+        numbers = [len(bench.patterns)]
+        bench.patterns.append(fresh)
+        which = ", made for it"
+    elif args.chain_test and args.pattern is None:
         numbers = []
     elif args.pattern is not None:
         numbers = pattern_numbers(args.pattern, len(bench.patterns))
@@ -641,10 +665,15 @@ def make(cfg: FaultflowConfig, args: argparse.Namespace) -> tuple[str, Path]:
     start, end = _window(wave, args.phase)
     output = Path(args.output) if args.output else _default_output(cfg, args, numbers)
     what = f"pattern {args_text(numbers)}" if numbers else ""
+    if args.new:
+        what = "a new pattern"
     if args.chain_test:
         what = f"the chain test{f' and {what}' if what else ''}"
     comment = f"{cfg.top}: {target.text or 'fault-free'}, {what}"
     write_vcd(output, wave.signals, start=start, end=end, comment=comment)
+    if args.new:
+        made = output.with_suffix(".json")
+        made.write_text(json.dumps([bench.patterns[-1]]) + "\n", encoding="utf-8")
     save = output.with_suffix(".gtkw")
     write_gtkw(save, output, wave.signals, marker=max(start, min(wave.marker, end)))
     lines = [
@@ -652,6 +681,8 @@ def make(cfg: FaultflowConfig, args: argparse.Namespace) -> tuple[str, Path]:
         f"{len(wave.signals)} signals; GTKWave: {save})",
         f"  {target.text or 'fault-free'}, {what}{which}",
     ]
+    if made is not None:
+        lines.append(f"  the pattern, as an export of its own: {made}")
     if fault is not None:
         lines.append(f"  {_seen(bench, program, steps, failed)}")
     return "\n".join(lines), save
@@ -667,7 +698,9 @@ def _default_output(
     what = f"fault{args.fault}_" if args.fault is not None else ""
     if args.chain_test:
         what += "chain_test_" if numbers else "chain_test"
-    if numbers:
+    if args.new:
+        what += "new"
+    elif numbers:
         what += f"pattern{'_'.join(str(n) for n in numbers)}"
     name = f"{what}.vcd"
     return Path(cfg.output_dir) / "waves" / name

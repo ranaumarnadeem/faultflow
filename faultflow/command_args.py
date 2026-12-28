@@ -328,6 +328,11 @@ _WAVE = (
     Flag("stf", "Slow to fall there", switch=True),
     Flag("pattern", "This pattern, or several in a row: 17 or 17,18"),
     Flag(
+        "new",
+        "Make a new pattern for the fault, by ATPG: the campaign stays as it is",
+        switch=True,
+    ),
+    Flag(
         "chain-test",
         "The chain test, 00110011 through every scan chain; with -pattern, before it",
         switch=True,

@@ -625,6 +625,10 @@ one, for GTKWave, Surfer or any other viewer. `view-wave` also opens it.
   applied in a row, each loading while the one before unloads. `--chain-test` shows the STIL's
   chain test, alone or before them, with `chain_test` and `scan_test` in `info`. Numbers are places in the
   exported file, from 0. The file is the scan campaign's last `--export-patterns`, or `--patterns`.
+- **A new pattern**, with `--new`: ATPG makes one for this fault alone, on the scan campaign's own
+  view, and writes it beside the waveform as an export of its own (`f.json`), which
+  `write-testbench` and `write-patterns` take. The campaign, its database and its patterns stay as
+  they are. A fault the campaign proved untestable is refused, and so is one it leaves out.
 - **Without scan**, the vectors of the last `sim` campaign, for a design without flip-flops.
 
 | Group | Holds |
