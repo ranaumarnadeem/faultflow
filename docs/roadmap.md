@@ -66,6 +66,11 @@ Implemented today:
   `trace_path`, `show_chain`, `list_faults`, `show_fault`): short names for cells (`C12`, `FF7`),
   what drives a signal and what it drives, and what became of a fault, in the shell and from
   `ff.py`.
+- **Waveforms** (`write_vcd`, `view_wave`): the exported pattern that shows a fault, played on
+  the good and the faulty chip and written as a VCD for GTKWave or Surfer. Plain scan patterns,
+  stuck-at and launch on capture, and combinational vectors.
+- **Two tester clock speeds** (`[clocks] test_mhz`, `functional_mhz`, by clock where they
+  differ): the STIL runs a transition pattern's launch and capture at functional speed.
 - **Per-fault CNF export** (`write-cnf`): the CNF native ATPG solves for one fault, as
   DIMACS with a JSON variable map, for other solvers and proof checkers.
 - **Scan-cell techmap verification** (`write_netlist -scan -techmap -verify`): the

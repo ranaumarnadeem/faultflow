@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from faultflow.command_args import LOOK_HELP, look_example, tcl_usage
+from faultflow.command_args import LOOK_HELP, WAVES_HELP, look_example, tcl_usage
 
 
 @dataclass(frozen=True)
@@ -68,15 +68,16 @@ COMMAND_HELP = {
     ),
     "add_clock": CommandHelp(
         "Project",
-        "add_clock PORT [-off 0|1]",
+        "add_clock PORT [-off 0|1] [-mhz N]",
         "Declare a scan clock",
         "Registers PORT as a scan clock. -off sets its off level, where it idles "
         "between pulses (0, the default: idles low and pulses high; 1: idles high and "
-        "pulses low). A design with more than one scan clock must declare each before "
-        "add_scan, which records the off levels. A second add_clock for the same "
-        "port replaces the prior entry.",
+        "pulses low). -mhz is its functional speed, between a transition pattern's "
+        "launch and capture (100 by default). A design with more than one scan clock "
+        "must declare each before add_scan, which records the off levels. A second "
+        "add_clock for the same port replaces the prior entry.",
         "A design session (read_netlist not required).",
-        "add_clock clk_a\nadd_clock clk_b -off 1",
+        "add_clock clk_a -mhz 200\nadd_clock clk_b -off 1",
     ),
     "report_clocks": CommandHelp(
         "Project",
@@ -332,6 +333,19 @@ COMMAND_HELP = {
             look_example(name),
         )
         for name, what in LOOK_HELP.items()
+    },
+    **{
+        name.replace("-", "_"): CommandHelp(
+            "Look around",
+            tcl_usage(name),
+            what,
+            "Exported scan patterns, or a combinational campaign's vectors. Shows the "
+            "pins, the scan chains, and the fault from its site to where the tester "
+            "sees it, in the good chip, the faulty one, and the difference.",
+            "A campaign; for scan, one run with -export-patterns.",
+            f"{name.replace('-', '_')} -fault 1234",
+        )
+        for name, what in WAVES_HELP.items()
     },
     "rule_check": CommandHelp(
         "Run",

@@ -134,6 +134,7 @@ from faultflow.scan.sharing import (
     shared_scan_inputs,
 )
 from faultflow.scan.stil import write_stil
+from faultflow.scan.timing import Timing
 from faultflow.scan.tester_program import (
     ONE_CLOCK,
     TWO_CLOCK,
@@ -1946,6 +1947,7 @@ class Runner:
         try:
             chip = chip_of(manifest)
             blocks = pattern_blocks(chip, exported, overlap=overlap)
+            timing = Timing(self.cfg.clock_speeds, chip.clocks, self.cfg.clock_groups)
             files = {output: blocks}
             if split:
                 files = {
@@ -1956,7 +1958,7 @@ class Runner:
                     if name in blocks
                 }
             texts = {
-                path: write_stil(chip, held, chains=chains)
+                path: write_stil(chip, held, chains=chains, timing=timing)
                 for path, held in files.items()
             }
         except ScanError as exc:

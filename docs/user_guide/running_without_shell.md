@@ -493,8 +493,14 @@ What the STIL holds:
   outputs), `_si` (the scan inputs; with compression, the channels a pattern's words
   are driven on), `_so` (the scan outputs; with compaction, the compactor's channels),
   `_clk` (the scan clocks) and `_se`.
-- One WaveformTable, `_wft_`: a 100 ns period, inputs changing at 0 ns, outputs
+- WaveformTable `_wft_`: a 100 ns period, inputs changing at 0 ns, outputs
   strobed at 40 ns, the scan clocks pulsing high from 50 ns to 80 ns.
+- A transition pattern's launch and capture use a WaveformTable of their own, `_at_speed_`,
+  with a period of 10 ns: the two clock edges are that far apart, and the strobe and the
+  edges at the same parts of the period. The `[clocks]` keys `test_mhz` and
+  `functional_mhz` set both periods. Where a pattern captures clocks of different speeds,
+  the launch and the capture have a table each, as long as the slowest clock needs, and
+  each clock's edges sit in them one of its own periods apart.
 - Without compression or compaction, ScanStructures: each chain's scan input and
   output, length and cells, scan input first.
 - One procedure, `load_unload`, which sets every signal itself, since readers
@@ -553,6 +559,50 @@ the campaign. The commands are `show-cell`, `show-chain`, `get-fan-in`, `get-fan
 [shell's](tcl_shell.md#look-around) take the same arguments, and that page says how to name a
 place. `--json` prints JSON for a script. Each call reads the netlist again, so on a large design
 the shell, which keeps it, is quicker.
+
+## `write-vcd` and `view-wave`
+
+```
+python3 ff.py write-vcd --fault 1234 --top <top> -c config.ofs [-o f.vcd]
+python3 ff.py write-vcd --node C12/Y --sa0 --top <top> -c config.ofs
+python3 ff.py write-vcd --pattern 17,18 --top <top> -c config.ofs
+python3 ff.py view-wave --fault 1234 --top <top> -c config.ofs
+```
+
+A waveform (VCD) of a pattern on FaultFlow's own simulator, the good chip beside the faulty
+one, for GTKWave, Surfer or any other viewer. `view-wave` also opens it.
+
+- **The fault** is a number from `list-faults`, or `--node` with `--sa0`, `--sa1`, `--str` or
+  `--stf`. A gate's input pin is that branch alone; a net or an output pin is the stem.
+  Without a fault the waveform is the good chip's.
+- **The pattern** is the first exported one that shows the fault, found by simulating it, or the
+  one `--pattern` names, which also works for a fault no pattern shows. Two or more are
+  applied in a row, each loading while the one before unloads. Numbers are places in the
+  exported file, from 0. The file is the scan campaign's last `--export-patterns`, or `--patterns`.
+- **Without scan**, the vectors of the last `sim` campaign, for a design without flip-flops.
+
+| Group | Holds |
+|---|---|
+| `info` | `phase`, `pattern`, `shift_count`, `fault_active`, and `fail`: 1 from the strobe where the tester sees a wrong value to the end of that cycle |
+| `pins` | The inputs, as the tester drives them |
+| `good`, `faulty` | `outputs`; `chains`, each scan chain as one vector, its scan input on the left; `fault_path`, the fault's net and what it reaches; `side_inputs`, the other inputs of those gates |
+| `diff` | The same signals, 1 where the good and the faulty chip differ |
+| `expected` | What the tester compares; `x` where it doesn't |
+
+To follow a fault, go to `fail`, then back along `diff` to the first signal of `fault_path`.
+Beside the VCD is a `.gtkw` file that opens it in GTKWave with these groups, and with the
+[short names](tcl_shell.md#look-around) of the gates that drive the nets.
+
+`--signals GLOB` adds nets or cells, `--all-nets` everything, `--depth N` stops the path after `N`
+cells, and `--phase capture` (repeatable) writes only that part. Things to know:
+
+- There are no gate delays: signals change at a clock edge or at the start of a cycle.
+- A flop that hasn't been loaded yet is `x`. FaultFlow finds these by simulating from four power-up
+  states, so a net that is unknown only in a rarer one may show a value before the load ends.
+- The fault acts when it acts in the grade that credits it, as `fault_active` shows: not in the
+  setup, the preamble or a load, except a load that also unloads the pattern before.
+- Not shown yet, and refused: scan compression and compaction, launch on shift, INTEST and
+  EXTEST, blackboxes, and the X engine.
 
 ## `write-cnf`
 
@@ -803,7 +853,7 @@ By default the command exits non-zero only if a blocking violation is found.
 ## `add-clock`
 
 ```bash
-python3 ff.py add-clock <port> [-c config.ofs] [--off 0|1]
+python3 ff.py add-clock <port> [-c config.ofs] [--off 0|1] [--mhz N]
 ```
 
 Declare a clock domain by **editing `config.ofs`'s `[clocks]` section** — a
@@ -816,6 +866,7 @@ config file so subsequent `init` / `sim` / etc. runs pick it up.
 | `port` (positional) | yes | — | Clock port name |
 | `-c`, `--config PATH` | no | `config.ofs` | Config file to edit |
 | `--off {0,1}` | no | `0` | Clock's off level, where it idles between pulses (`0` idles low and pulses high, `1` idles high and pulses low) |
+| `--mhz N` | no | `100` | Its functional speed, between a transition pattern's launch and capture ([`functional_mhz`](configuration.md)) |
 
 A design with more than one scan clock must declare each of them before `ff.py scan`
 (see [`[clocks]`](configuration.md)); `ff.py scan` records the off levels, so declare
@@ -1037,6 +1088,7 @@ single dash and underscores: `--ring-width 16` is `-ring_width 16`.
 | Response compaction | `scan_compact` | `scan-compact` |
 | Grade the compression logic itself | `shell_coverage` | `shell-coverage` |
 | Look around the netlist | `show_cell`, `show_chain`, `get_fan_in`, `get_fan_out`, `trace_root`, `trace_path`, `list_faults`, `show_fault` | `show-cell`, `show-chain`, `get-fan-in`, `get-fan-out`, `trace-root`, `trace-path`, `list-faults`, `show-fault` |
+| See a pattern as a waveform | `write_vcd`, `view_wave` | `write-vcd`, `view-wave` |
 | INTEST | `set_testmode intest`, `run_atpg -scan` | `intest` |
 | EXTEST | `set_testmode extest`, `run_atpg -scan` | `extest` |
 | TAP, IJTAG controls, boundary scan | `insert_tap` | `insert-tap` |

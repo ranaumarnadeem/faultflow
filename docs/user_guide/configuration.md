@@ -330,6 +330,7 @@ JTAG and WSP combined numbers count definite detections only.
 |---|---|---|
 | `output` | `coverage.rpt` | Human-readable report file name |
 | `threshold` | `95.0` | Target coverage percent at which ATPG stops |
+| `wave_viewer` | (none) | What `view-wave` opens a waveform with; without one, `gtkwave`, then `surfer`, whichever is on `PATH` |
 
 ## `[scan]`
 
@@ -454,7 +455,12 @@ name (`clk`) declares each of its bits (`clk[0]`, `clk[1]`); a bit's own entry w
 |---|---|---|
 | `ports` | comma list, e.g. `clk_a, clk_b` | The scan clock ports. Each must be an input of the design; an input with no scan flip-flops on it (a TCK) may be declared too |
 | `off` | comma list of `port:0\|1` | Each clock's off level, the level it idles at between pulses: `0` (the default) idles low and pulses high, `1` idles high and pulses low. Every pattern, the exported STIL (waveform `1`/`N`) and the tester program apply it. A rising-edge flip-flop on a clock that idles high captures at the end of its pulse, after those on clocks that idle low |
-| `groups` | `;`-separated groups, e.g. `clk wrck; clk_b clk_c` | Scan clocks a tester pulses together, at speed: one domain, captured in one pulse, and to a transition test, so a path from one to another is tested rather than `excluded_cross_domain`. A group says the chip's clocks really are synchronous; its clocks must have the same off level. Each must be a scan clock |
+| `groups` | `;`-separated groups, e.g. `clk wrck; clk_b clk_c` | Scan clocks a tester pulses together, at speed: one domain, captured in one pulse, and to a transition test, so a path from one to another is tested rather than `excluded_cross_domain`. A group says the chip's clocks really are synchronous; its clocks must have the same off level, and the same `functional_mhz`. Each must be a scan clock |
+| `test_mhz` | MHz, `10` by default | How fast a tester clocks everything but a transition pattern's launch and capture: the shifts, the setup, a stuck-at pattern's capture |
+| `functional_mhz` | MHz, `100` by default, or by clock: `clk_a:200, clk_b:50` | How far apart a transition pattern's launch and capture edges are: one period of this. A plain number beside named clocks is for the others. When a pattern captures several domains, each clock keeps its own distance |
+
+The two speeds set the times in the STIL (`write-patterns`) and in waveforms (`write-vcd`). They
+change no pattern and no coverage, so a new speed needs only those files written again.
 
 Each pattern's launch and capture pulse one *capture set*: a clock domain (a group's
 clocks together), plus every other domain no data path joins to it (no path, no race).

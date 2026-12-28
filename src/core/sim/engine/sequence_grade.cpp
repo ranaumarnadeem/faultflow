@@ -183,4 +183,54 @@ SequenceGradeResult grade_sequence_faults(
   return result;
 }
 
+std::vector<std::vector<uint8_t>> trace_sequence(
+    const std::string& json_path, const std::string& cell_map_path,
+    const SequenceGradeRequest& request, const std::vector<uint32_t>& nets,
+    const std::string& unsupported_policy,
+    const std::vector<std::string>& blackbox_instances, int power_ups) {
+  if (power_ups < 1 || power_ups > 4) {
+    throw std::runtime_error("sequence trace: 1 to 4 power-up states");
+  }
+  if (request.faults.size() > 1) {
+    throw std::runtime_error("sequence trace: one fault at most");
+  }
+  const CachedGraph& graph = load_cached_graph(json_path, cell_map_path,
+                                               unsupported_policy, blackbox_instances);
+  SequenceGradeRequest every = request;
+  every.sample.assign(request.cycles.size(), true);
+  FaultBatch batch;
+  for (const SequenceFaultSpec& spec : request.faults) {
+    batch.faults[0] = make_fault(spec, graph.cg);
+    batch.mask = batch.faults[0].sa_mask;
+    batch.size = 1;
+  }
+  const int faulty_lane = batch.size;  // the good machine's again, without a fault
+  std::vector<std::vector<uint8_t>> rows(request.cycles.size(),
+                                         std::vector<uint8_t>(nets.size(), 0));
+  if (rows.empty()) {
+    return rows;
+  }
+  const BitParallelSim sim;
+  every.initial_ff_value = false;
+  TestVector vec = build_vector(graph.parsed, graph.cg, every);
+  for (int state = 0; state < power_ups; ++state) {
+    for (uint32_t i = 0; i < static_cast<uint32_t>(graph.cg.ff_nodes.size()); ++i) {
+      // Two bits of a multiplicative hash of the flop: the mixed states.
+      const uint32_t mixed = (i + 1) * 2654435761u;
+      vec.initial_ff_state[i] =
+          state < 2 ? state == 1 : ((mixed >> (state == 2 ? 31 : 27)) & 1u) != 0;
+    }
+    const auto samples = sim.simulate_batch_samples(graph.cg, vec, batch, nets);
+    const int shift = 2 * state;
+    for (size_t c = 0; c < samples.size(); ++c) {
+      for (size_t n = 0; n < nets.size(); ++n) {
+        const uint64_t word = samples[c][n];
+        const uint64_t both = (word & 1ULL) | (((word >> faulty_lane) & 1ULL) << 1);
+        rows[c][n] = static_cast<uint8_t>(rows[c][n] | (both << shift));
+      }
+    }
+  }
+  return rows;
+}
+
 }  // namespace faultflow

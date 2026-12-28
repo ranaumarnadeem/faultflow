@@ -67,7 +67,7 @@ shown by `help`. Run `help <command>` for the live version of this reference, or
 | `load_json PATH -top MODULE` | Load an already-synthesized Yosys JSON directly, skipping `synth` (rejects Verilog). Mainly for resuming from a previously synthesized netlist. |
 | `use_lib_cells PROFILE` | Select the PDK profile: `sky130`, `osu035`, or `<pdk>/<library>` of an installed PDK, with `+<library>` for each further library the design instantiates cells of (`sky130A/sky130_fd_sc_hd+sky130_fd_sc_hvl`) |
 | `synth` | Synthesize loaded Verilog with Yosys. On already-synthesized JSON, validates and returns `already_synthesized`. |
-| `add_clock PORT [-off 0\|1]` | Declare a scan clock; `-off` sets its off level, where it idles between pulses (`0`, the default: idles low and pulses high; `1`: idles high and pulses low). A design with more than one scan clock must declare each before `add_scan`, which records the off levels. Re-declaring a port replaces its entry. |
+| `add_clock PORT [-off 0\|1] [-mhz N]` | Declare a scan clock; `-mhz` is its functional speed, for a transition pattern's launch and capture; `-off` sets its off level, where it idles between pulses (`0`, the default: idles low and pulses high; `1`: idles high and pulses low). A design with more than one scan clock must declare each before `add_scan`, which records the off levels. Re-declaring a port replaces its entry. |
 | `report_clocks` | List declared scan clocks (port + off level) |
 | `add_blackbox INSTANCE` | Model an instance as a test boundary: its inputs become observable (pseudo-PO), its outputs controllable (pseudo-PI). The instance itself is not simulated. Repeat calls accumulate; a duplicate is ignored. |
 | `report_blackbox` | List blackboxed instances |
@@ -146,6 +146,8 @@ Write a bus bit in braces, `{data[3]}`, since Tcl runs what brackets hold.
 | `trace_path FROM TO [-max N]` | The cells between two places, shortest path first |
 | `list_faults [-status S] [-type T] [-at GLOB]` | The latest campaign's faults (`-campaign` picks another), 50 unless `-limit` says more |
 | `show_fault ID` | One fault: its place, status, exclusion, and the vector that first found it |
+| `write_vcd -fault ID [-o PATH]` | Write a [waveform](running_without_shell.md#write-vcd-and-view-wave) of the first exported pattern that shows the fault: the good chip beside the faulty one. Or `-node C12/Y -sa0`, or a pattern alone, `-pattern 17` |
+| `view_wave -fault ID` | Write it, and open it in GTKWave or Surfer |
 
 A trace stops at a flop, a latch, a port, a constant and a blackbox. `-through_ffs` goes on past
 flops and latches by their data, enable, clear and preset pins, never by the clock or the scan

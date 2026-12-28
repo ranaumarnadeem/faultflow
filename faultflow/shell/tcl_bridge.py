@@ -4,7 +4,7 @@ import tkinter
 from pathlib import Path
 from typing import Any, Callable
 
-from faultflow.command_args import LOOK, option_values, parse_tcl
+from faultflow.command_args import LOOK, WAVES, option_values, parse_tcl
 from faultflow.shell.errors import ShellError
 from faultflow.shell.help_text import (
     COMMAND_HELP,
@@ -62,6 +62,7 @@ class TclBridge:
             "shell_coverage": self._shell_coverage,
             "rule_check": self._rule_check,
             **{name.replace("-", "_"): self._look(name) for name in LOOK},
+            **{name.replace("-", "_"): self._wave(name) for name in WAVES},
             "cell_map": self._cell_map,
             "insert_tap": self._insert_tap,
             "project": self._project,
@@ -515,10 +516,13 @@ proc {name} {{args}} {{
     def _add_clock(self, args: list[str]) -> Any:
         if not args:
             raise ShellError(
-                "usage: add_clock PORT [-off 0|1]", "CONFIG", "INVALID_OPTION"
+                "usage: add_clock PORT [-off 0|1] [-mhz N]",
+                "CONFIG",
+                "INVALID_OPTION",
             )
         port = args[0]
         off_state = 0
+        mhz: float | None = None
         idx = 1
         while idx < len(args):
             flag = args[idx]
@@ -536,12 +540,16 @@ proc {name} {{args}} {{
                     )
                 off_state = int(val)
                 idx += 2
+            elif flag == "-mhz" and idx + 1 < len(args):
+                mhz = float(args[idx + 1])
+                idx += 2
             else:
                 raise ShellError(
                     f"add_clock: unknown option {flag!r}", "CONFIG", "INVALID_OPTION"
                 )
-        self.session.add_clock(port, off_state=off_state)
-        return f"clock domain: {port} off_state={off_state}"
+        self.session.add_clock(port, off_state=off_state, mhz=mhz)
+        speed = "" if mhz is None else f" mhz={mhz:g}"
+        return f"clock domain: {port} off_state={off_state}{speed}"
 
     def _report_clocks(self, args: list[str]) -> Any:
         if args:
@@ -979,6 +987,12 @@ proc {name} {{args}} {{
     def _look(self, command: str) -> Callable[[list[str]], Any]:
         def run(args: list[str]) -> Any:
             return self.session.look(command, parse_tcl(command, args))
+
+        return run
+
+    def _wave(self, command: str) -> Callable[[list[str]], Any]:
+        def run(args: list[str]) -> Any:
+            return self.session.wave(command, parse_tcl(command, args))
 
         return run
 

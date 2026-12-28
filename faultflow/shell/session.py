@@ -11,6 +11,7 @@ from typing import Any, Callable, Mapping
 from faultflow.command_args import describe_options
 from faultflow.config import (
     BOTH_MODELS,
+    CLOCK_SPEED_KEYS,
     OPTION_SECTIONS,
     SKY130_CELL_LIB,
     WALL_CLOCK_SAT_KEYS,
@@ -26,10 +27,12 @@ from faultflow.config import (
     parse_conflict_schedule,
     parse_timeout_schedule,
     resolve_conflict_schedule,
+    with_clock_speed,
     with_options,
 )
 from faultflow.project.profiles import TechnologyProfile, get_profile
 from faultflow.netlist.graph import NetlistLookupError
+from faultflow.wave.command import WaveError
 from faultflow.service import ArtifactPolicy, FlowService, OperationResult
 from faultflow.shell.errors import ShellError, precondition, unsupported
 
@@ -190,7 +193,9 @@ class ProjectSession:
             f"using technology profile {profile.name}",
         )
 
-    def add_clock(self, port: str, *, off_state: int = 0) -> None:
+    def add_clock(
+        self, port: str, *, off_state: int = 0, mhz: float | None = None
+    ) -> None:
         if off_state not in (0, 1):
             raise ShellError(
                 f"add_clock: off_state must be 0 or 1, got {off_state}",
@@ -199,6 +204,10 @@ class ProjectSession:
             )
         self.declared_clocks = [cs for cs in self.declared_clocks if cs.port != port]
         self.declared_clocks.append(ClockSpec(port=port, off_state=off_state))
+        if mhz is not None:
+            key = "clocks.functional_mhz"
+            given = with_clock_speed(self.options.get(key, ""), port, mhz)
+            self.set_options({key: given})
         if self.top is not None:
             self.checkpoint()
 
@@ -904,6 +913,12 @@ class ProjectSession:
         except NetlistLookupError as exc:
             raise ShellError(str(exc), "INPUT", "NOT_FOUND") from exc
 
+    def wave(self, command: str, args: argparse.Namespace) -> OperationResult:
+        try:
+            return self.service.wave(self.materialize_config(), command, args)
+        except (NetlistLookupError, WaveError) as exc:
+            raise ShellError(str(exc), "INPUT", "NOT_FOUND") from exc
+
     def shell_coverage(self, patterns: Path, output: Path | None) -> OperationResult:
         return self.service.shell_coverage(self.materialize_config(), patterns, output)
 
@@ -961,7 +976,10 @@ class ProjectSession:
             "simulation.verify",
             "simulation.verify_use_power_pins",
         }
-        if key.partition(".")[0] in OPTION_SECTIONS:
+        section = key.partition(".")[0]
+        if section in OPTION_SECTIONS and (
+            section != "clocks" or key in CLOCK_SPEED_KEYS
+        ):
             return self.set_options({key: value})
         if key not in allowed:
             raise ShellError(f"unsupported option: {key}", "CONFIG", "INVALID_OPTION")

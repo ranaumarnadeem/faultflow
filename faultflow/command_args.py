@@ -302,6 +302,50 @@ FLAGS: dict[str, tuple[Flag, ...]] = {
 }
 
 
+_WAVE = (
+    Flag(
+        "fault",
+        "A fault's number (list-faults): on the first pattern that shows it",
+        int,
+    ),
+    Flag("node", "Or a pin or net (C12/Y), with a fault type or without"),
+    Flag("sa0", "Stuck at 0 there", switch=True),
+    Flag("sa1", "Stuck at 1 there", switch=True),
+    Flag("str", "Slow to rise there", switch=True),
+    Flag("stf", "Slow to fall there", switch=True),
+    Flag("pattern", "This pattern, or several in a row: 17 or 17,18"),
+    Flag("patterns", "The exported pattern file (default: the campaign's last)", Path),
+    Flag(
+        "signals",
+        "Also show the nets and cells that match (repeatable; * and ?)",
+        many=True,
+    ),
+    Flag("all-nets", "Show every net", switch=True),
+    Flag("depth", "Follow the fault this many cells (default: to the ends)", int),
+    Flag(
+        "phase",
+        "Only this part of the pattern (repeatable)",
+        choices=("setup", "preamble", "load", "launch", "capture", "unload"),
+        many=True,
+    ),
+    Flag(
+        "output", "The VCD to write (default: in the design's output)", Path, short="-o"
+    ),
+)
+# The waveform commands (faultflow.wave.command).
+WAVES: dict[str, tuple[Flag, ...]] = {
+    "write-vcd": _WAVE,
+    "view-wave": (
+        *_WAVE,
+        Flag("viewer", "The program to open it with (default: gtkwave, or surfer)"),
+    ),
+}
+FLAGS.update(WAVES)
+WAVES_HELP = {
+    "write-vcd": "Write a waveform of a pattern: the good chip beside the faulty one",
+    "view-wave": "Write it, and open it in GTKWave or Surfer",
+}
+
 LOOK_HELP = {
     "show-cell": "Show a cell: its type, pins and what they connect to",
     "show-chain": "Show a scan chain's flops in shift order, or list the chains",

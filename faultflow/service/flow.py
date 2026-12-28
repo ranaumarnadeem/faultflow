@@ -24,6 +24,7 @@ from faultflow.scan import run_scan_techmap, write_scan_techmap
 from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.techmap import scan_techmap_config
 from faultflow.scan.yosys import _quote
+from faultflow.wave.command import run as wave
 from faultflow.service.models import (
     AtpgResult,
     CampaignStatusResult,
@@ -217,6 +218,12 @@ class FlowService:
     ) -> OperationResult:
         """A command that looks around the design (faultflow.netlist.show)."""
         return OperationResult(command, cfg.top, look(cfg, command, args))
+
+    def wave(
+        self, cfg: FaultflowConfig, command: str, args: argparse.Namespace
+    ) -> OperationResult:
+        """write-vcd or view-wave (faultflow.wave.command)."""
+        return OperationResult(command, cfg.top, wave(cfg, command, args))
 
     def shell_coverage(
         self, cfg: FaultflowConfig, patterns: Path, output: Path | None = None

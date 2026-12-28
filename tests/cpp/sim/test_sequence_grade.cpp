@@ -10,6 +10,7 @@
 #include "ir/compiled_graph/graph_cache.hpp"
 #include "sim/engine/bit_parallel_sim.hpp"
 #include "sim/engine/sequence_grade.hpp"
+#include "sim/golden_ref/golden_ref_sim.hpp"
 
 using namespace faultflow;
 
@@ -245,4 +246,100 @@ TEST_CASE("Sequence grading injects a fault only in its active cycles",
   SequenceGradeRequest short_mask = request;
   short_mask.fault_active.assign(3, true);
   REQUIRE_THROWS_AS(grade(short_mask, din_sa0), std::runtime_error);
+}
+
+TEST_CASE("Sequence trace: every net in every cycle, as the scalar simulator has it",
+          "[sequence_grade]") {
+  const CachedGraph& graph =
+      load_cached_graph(test::fixture_path(kFixture), test::cell_map_path(), "fail");
+  const CompiledSimGraph& cg = graph.cg;
+  // The nets the scalar simulator names: each Yosys net's own compiled one.
+  std::vector<uint32_t> nets;
+  std::vector<int> yids;
+  for (const auto& [yid, net] : cg.yosys_to_compiled) {
+    yids.push_back(yid);
+    nets.push_back(static_cast<uint32_t>(net));
+  }
+  SequenceGradeRequest request = shift_request({});
+  request.fault_active.assign(request.cycles.size(), true);
+  for (size_t c = 0; c < 9; ++c) {
+    request.fault_active[c] = false;
+  }
+  const GoldenRefSim golden;
+  for (const SequenceFaultSpec& spec : every_fault()) {
+    request.faults = {spec};
+    const auto rows = trace_sequence(test::fixture_path(kFixture), test::cell_map_path(),
+                                     request, nets, "fail", {});
+    REQUIRE(rows.size() == request.cycles.size());
+    CompactFault fault;
+    fault.net_index = spec.compiled_net_index;
+    fault.type = spec.fault_type == 0 ? FaultType::SA0 : FaultType::SA1;
+    fault.bit = 1;
+    fault.sa_mask = 2;
+    fault.exclusion = FaultExclusion::NONE;
+    for (const bool initial : {false, true}) {
+      TestVector vec;
+      for (size_t c = 0; c < request.cycles.size(); ++c) {
+        TestCycle cycle;
+        cycle.fault_active = request.fault_active[c];
+        for (size_t i = 0; i < request.input_order.size(); ++i) {
+          cycle.inputs[graph.parsed.net_id_by_name(request.input_order[i])] =
+              request.cycles[c][i];
+        }
+        vec.cycles.push_back(cycle);
+      }
+      for (uint32_t i = 0; i < cg.ff_nodes.size(); ++i) {
+        vec.initial_ff_state[i] = initial;
+      }
+      const auto good = golden.simulate_sequence_fault_free(cg, vec, yids);
+      const auto bad = golden.simulate_sequence_with_fault(cg, vec, fault, yids);
+      const int shift = initial ? 2 : 0;
+      for (size_t c = 0; c < rows.size(); ++c) {
+        for (size_t n = 0; n < nets.size(); ++n) {
+          REQUIRE(((rows[c][n] >> shift) & 1) == (good[c].at(yids[n]) ? 1 : 0));
+          REQUIRE(((rows[c][n] >> (shift + 1)) & 1) == (bad[c].at(yids[n]) ? 1 : 0));
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("Sequence trace without a fault, and what it refuses", "[sequence_grade]") {
+  SequenceGradeRequest request = shift_request({});
+  const uint32_t dout = compiled_net("DOUT");
+  const auto rows = trace_sequence(test::fixture_path(kFixture), test::cell_map_path(),
+                                   request, {dout}, "fail", {});
+  for (const auto& row : rows) {
+    REQUIRE(((row[0] >> 1) & 5) == (row[0] & 5));  // the faulty machine is the good one
+  }
+  request.faults = {{dout, 0}, {dout, 1}};
+  REQUIRE_THROWS(trace_sequence(test::fixture_path(kFixture), test::cell_map_path(),
+                                request, {dout}, "fail", {}));
+  request.faults.clear();
+  REQUIRE_THROWS(trace_sequence(test::fixture_path(kFixture), test::cell_map_path(),
+                                request, {1u << 30}, "fail", {}));
+  REQUIRE_THROWS(trace_sequence(test::fixture_path(kFixture), test::cell_map_path(),
+                                request, {dout}, "fail", {}, 5));
+}
+
+TEST_CASE("Sequence trace: more power-up states add to the first two",
+          "[sequence_grade]") {
+  // No reset: DOUT shows its flop's power-up value until DIN has come through.
+  SequenceGradeRequest request;
+  request.input_order = {"CLK", "RESET_B", "DIN"};
+  for (int i = 0; i < 8; ++i) {
+    request.cycles.push_back({i % 2 == 1, true, true});
+  }
+  const std::vector<uint32_t> nets = {compiled_net("DOUT"), compiled_net("EXTRA")};
+  const auto two = trace_sequence(test::fixture_path(kFixture), test::cell_map_path(),
+                                  request, nets, "fail", {});
+  const auto four = trace_sequence(test::fixture_path(kFixture), test::cell_map_path(),
+                                   request, nets, "fail", {}, 4);
+  for (size_t c = 0; c < two.size(); ++c) {
+    for (size_t n = 0; n < nets.size(); ++n) {
+      REQUIRE((four[c][n] & 15) == two[c][n]);
+    }
+  }
+  REQUIRE((two[0][0] & 5) == 4);            // 0 from all 0, 1 from all 1
+  REQUIRE((four.back()[0] & 0x55) == 0x55);  // DIN's 1 from every state
 }

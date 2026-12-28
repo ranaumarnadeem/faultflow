@@ -6,8 +6,10 @@ bits; a preamble is a Loop; a launch and a capture are one vector each. The test
 setup program (``[scan] test_setup``) is the ``test_setup`` macro, every vector of
 it setting every signal, where each pulsed clock pulses and the others stay low.
 
-One WaveformTable: inputs change at the start of the period, outputs are strobed
-before the scan clocks rise, and the clocks pulse after the strobe. In STIL every
+In every WaveformTable inputs change at the start of the period, outputs are strobed
+before the scan clocks rise, and the clocks pulse after the strobe. A transition
+pattern's launch and capture have one of their own, at functional speed
+(``faultflow.scan.timing``); a stuck-at set has the one. In STIL every
 signal keeps its last waveform character. Readers differ on whether a procedure
 starts from its caller's characters and leaves its own, or starts afresh and gives
 its caller's back, so the STIL relies on neither: the procedure sets every signal
@@ -35,9 +37,12 @@ from itertools import groupby
 from typing import Any, Mapping, Sequence
 
 from faultflow.scan.errors import ScanError
+from faultflow.scan.timing import CycleTiming, Timing, in_ns
 from faultflow.scan.tester_program import ONE_BLOCK, ONE_CLOCK, TWO_CLOCK, Chip, Cycle
 
 WAVEFORM_TABLE = "_wft_"
+# A transition pattern's launch and capture's; a second is _at_speed_2_, and so on.
+AT_SPEED_TABLE = "_at_speed_"
 PROCEDURE = "load_unload"
 SETUP_MACRO = "test_setup"
 BURST = "_burst_"
@@ -48,23 +53,6 @@ BLOCK_NOTES = {
     ONE_CLOCK: "one capture pulse after each load, for the stuck-at faults the "
     f"{TWO_CLOCK} patterns don't show: stuck-at coverage needs both.",
 }
-
-
-@dataclass(frozen=True)
-class Timing:
-    """The WaveformTable's period and edges, in ns."""
-
-    period: int = 100
-    strobe: int = 40
-    clock_rise: int = 50
-    clock_fall: int = 80
-
-    def __post_init__(self) -> None:
-        if not 0 < self.strobe < self.clock_rise < self.clock_fall < self.period:
-            raise ScanError(
-                "STIL timing: the strobe, then the clock's rise and fall, must "
-                "come in that order within the period"
-            )
 
 
 def _quoted(name: str) -> str:
@@ -128,11 +116,12 @@ def write_stil(
     *,
     chains: Sequence[Mapping[str, Any]] = (),
     title: str = "",
-    timing: Timing = Timing(),
+    timing: Timing | None = None,
 ) -> str:
     """`program` (tester_program.cycles on `chip`, or its pattern_blocks: a Pattern
     block each, in one burst) as STIL. `chains` are the scan manifest's chains, for
-    ScanStructures."""
+    ScanStructures. `timing`: 10 MHz, and 100 at speed, by default."""
+    timing = timing or Timing(clocks=chip.clocks)
     blocks = program if isinstance(program, Mapping) else {ONE_BLOCK: program}
     applied_cycles = [cycle for block in blocks.values() for cycle in block]
     groups = _groups(chip)
@@ -181,30 +170,16 @@ def write_stil(
     for group, members in present.items():
         expression = " + ".join(_quoted(member) for member in members)
         lines.append(f"    {_quoted(group)} = '{expression}';")
-    lines += ["}", "", "Timing {", f"    WaveformTable {_quoted(WAVEFORM_TABLE)} {{"]
-    lines += [f"        Period '{timing.period}ns';", "        Waveforms {"]
-    for group in ("_pi", "_si", "_se"):
-        if group in present:
-            lines.append(f"            {_quoted(group)} {{ 01 {{ '0ns' D/U; }} }}")
-    if any(groups.clk_off):
-        # A clock that idles high (1) pulses low at the rise time and back high at
-        # the fall time (N): its flops capture on the rise that ends the pulse.
-        lines.append(
-            f"            {_quoted('_clk')} {{ 0P1N {{ '0ns' D/D/U/U; "
-            f"'{timing.clock_rise}ns' D/U/U/D; '{timing.clock_fall}ns' D/D/U/U; }} }}"
-        )
-    else:
-        lines.append(
-            f"            {_quoted('_clk')} {{ 0P {{ '0ns' D; "
-            f"'{timing.clock_rise}ns' D/U; '{timing.clock_fall}ns' D; }} }}"
-        )
-    for group in ("_po", "_so"):
-        if group in present:
-            lines.append(
-                f"            {_quoted(group)} {{ LHX {{ '0ns' X; "
-                f"'{timing.strobe}ns' L/H/X; }} }}"
-            )
-    lines += ["        }", "    }", "}", ""]
+    tables = {timing.test: WAVEFORM_TABLE}
+    for block in blocks.values():
+        for at in timing.of_cycles(block):
+            if at not in tables:
+                number = "" if len(tables) == 1 else f"{len(tables)}_"
+                tables[at] = f"{AT_SPEED_TABLE}{number}"
+    lines += ["}", "", "Timing {"]
+    for at, table in tables.items():
+        lines += _waveform_table(table, at, groups, present)
+    lines += ["}", ""]
     if chip.scan_ins and chip.scan_outs and chains:
         lines += _scan_structures(chip, chains)
     held = [("_pi", "#" * len(groups.pi))]
@@ -238,9 +213,42 @@ def write_stil(
         lines += ["    }", "}", ""]
     for name, block in blocks.items():
         lines += [f"Pattern {_quoted(name)} {{", f"    W {_quoted(WAVEFORM_TABLE)};"]
-        lines += _Patterns(chip, groups, setup).write(block)
+        names = [tables[at] for at in timing.of_cycles(block)]
+        lines += _Patterns(chip, groups, setup).write(block, names)
         lines += ["}", ""]
     return "\n".join(lines)
+
+
+def _waveform_table(
+    name: str, at: CycleTiming, groups: _Groups, present: Mapping[str, Sequence[str]]
+) -> list[str]:
+    lines = [f"    WaveformTable {_quoted(name)} {{"]
+    lines += [f"        Period '{in_ns(at.period)}';", "        Waveforms {"]
+    for group in ("_pi", "_si", "_se"):
+        if group in present:
+            lines.append(f"            {_quoted(group)} {{ 01 {{ '0ns' D/U; }} }}")
+    # One line for the clocks, or one each where their edges differ.
+    for clock in groups.clk if at.edges else ["_clk"]:
+        rise, fall = (in_ns(t) for t in at.of(clock))
+        if any(groups.clk_off):
+            # A clock that idles high (1) pulses low at the rise time and back high
+            # at the fall time (N): its flops capture on the rise that ends the pulse.
+            lines.append(
+                f"            {_quoted(clock)} {{ 0P1N {{ '0ns' D/D/U/U; "
+                f"'{rise}' D/U/U/D; '{fall}' D/D/U/U; }} }}"
+            )
+        else:
+            lines.append(
+                f"            {_quoted(clock)} {{ 0P {{ '0ns' D; "
+                f"'{rise}' D/U; '{fall}' D; }} }}"
+            )
+    for group in ("_po", "_so"):
+        if group in present:
+            lines.append(
+                f"            {_quoted(group)} {{ LHX {{ '0ns' X; "
+                f"'{in_ns(at.strobe)}' L/H/X; }} }}"
+            )
+    return lines + ["        }", "    }"]
 
 
 def _setup_run(program: Sequence[Cycle]) -> list[Cycle]:
@@ -318,14 +326,19 @@ class _Patterns:
         self.groups = groups
         self.setup = list(setup)  # the test_setup macro's cycles
         self.held: dict[str, str] = {}
+        self.table = WAVEFORM_TABLE
         self.lines: list[str] = []
 
-    def write(self, program: Sequence[Cycle]) -> list[str]:
+    def write(self, program: Sequence[Cycle], tables: Sequence[str]) -> list[str]:
+        """``tables``: each cycle's WaveformTable. Only a launch and its capture have
+        another than the block's, which is set again right after them."""
         labelled: int | None = None
+        at = 0
         for (pattern, phase), run in groupby(
             program, key=lambda cycle: (cycle.pattern, cycle.phase)
         ):
             cycles = list(run)
+            table, at = tables[at], at + len(cycles)
             if phase != "setup" and any(not cycle.pulse for cycle in cycles):
                 raise ScanError(f"STIL: pattern {pattern} has a cycle with no pulse")
             if pattern != labelled:
@@ -338,11 +351,19 @@ class _Patterns:
             elif phase in ("load", "unload"):
                 self._shifts(pattern, cycles)
             elif phase in ("launch", "capture"):
+                self._table(table)
                 for cycle in cycles:
                     self._vector(cycle)
+                if at == len(tables) or tables[at] == WAVEFORM_TABLE:
+                    self._table(WAVEFORM_TABLE)
             else:
                 raise ScanError(f"STIL: pattern {pattern} has a {phase} phase")
         return self.lines
+
+    def _table(self, name: str) -> None:
+        if name != self.table:
+            self.lines.append(f"    W {_quoted(name)};")
+            self.table = name
 
     def _condition(self, wanted: Sequence[tuple[str, str]]) -> None:
         changes = [(g, data) for g, data in wanted if data and self.held.get(g) != data]

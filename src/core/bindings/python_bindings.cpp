@@ -1309,6 +1309,40 @@ py::dict simulate_sequence_faults_py(
   return out;
 }
 
+// The values of the compiled nets `nets` in every cycle, for a waveform
+// (trace_sequence): one bytes object per cycle, a byte a net -- bit 0 the good
+// machine, bit 1 the faulty one, from flops all 0; the next two from flops all 1, and
+// so on for `power_ups` states. `fault`: one (compiled net index, 0 = SA0 / 1 = SA1), or none.
+py::list trace_sequence_py(const std::string& json_path,
+                           const std::string& cell_map_path,
+                           const std::vector<std::string>& input_order,
+                           const std::vector<std::vector<bool>>& cycles,
+                           const std::vector<uint32_t>& nets,
+                           const std::vector<std::pair<uint32_t, uint8_t>>& fault,
+                           const std::vector<bool>& fault_active,
+                           const std::string& unsupported_policy,
+                           const std::vector<std::string>& blackbox_instances,
+                           int power_ups) {
+  SequenceGradeRequest request;
+  request.input_order = input_order;
+  request.cycles = cycles;
+  request.fault_active = fault_active;
+  for (const auto& [net_index, fault_type] : fault) {
+    request.faults.push_back(SequenceFaultSpec{net_index, fault_type});
+  }
+  std::vector<std::vector<uint8_t>> rows;
+  {
+    py::gil_scoped_release release;
+    rows = trace_sequence(json_path, cell_map_path, request, nets, unsupported_policy,
+                          blackbox_instances, power_ups);
+  }
+  py::list out;
+  for (const std::vector<uint8_t>& row : rows) {
+    out.append(py::bytes(reinterpret_cast<const char*>(row.data()), row.size()));
+  }
+  return out;
+}
+
 // A sequence grade's good values per sample: 0, 1 or None for X.
 py::list sequence_golden_py(const std::vector<std::vector<Logic>>& rows) {
   py::list golden;
@@ -2193,6 +2227,14 @@ PYBIND11_MODULE(_faultflow_core, m) {
         py::arg("sim_threads") = 1, py::arg("reference") = false,
         py::arg("initial_ff_value") = false,
         py::arg("fault_active") = std::vector<bool>{});
+  m.def("trace_sequence", &faultflow::trace_sequence_py, py::arg("json_path"),
+        py::arg("cell_map_path"), py::arg("input_order"), py::arg("cycles"),
+        py::arg("nets"),
+        py::arg("fault") = std::vector<std::pair<uint32_t, uint8_t>>{},
+        py::arg("fault_active") = std::vector<bool>{},
+        py::arg("unsupported_policy") = "fail",
+        py::arg("blackbox_instances") = std::vector<std::string>{},
+        py::arg("power_ups") = 2);
   m.def("simulate_sequence_faults_x", &faultflow::simulate_sequence_faults_x_py,
         py::arg("json_path"), py::arg("cell_map_path"), py::arg("input_order"),
         py::arg("cycles"), py::arg("sample"), py::arg("observe_outputs"),

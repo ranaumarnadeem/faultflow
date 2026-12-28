@@ -25,6 +25,15 @@ KIND_WORDS = dict(
 )
 SHOWN = 50  # rows, without --limit
 Result = tuple[dict[str, Any], str]
+# A transition campaign stores a fault as the value the late net still has: slow to rise
+# is sa0.
+_TRANSITIONS = {"sa0": "str", "sa1": "stf"}
+
+
+def fault_kind(stored: str, fault_model: str) -> str:
+    """A fault's type as a user names it: sa0, sa1, str or stf."""
+    kind = stored.lower()
+    return _TRANSITIONS.get(kind, kind) if fault_model == "transition" else kind
 
 
 class Looker:
@@ -37,8 +46,8 @@ class Looker:
     def place(self, text: str) -> Place:
         """The place named; a number is a fault's of the latest campaign."""
         if text.isdigit():
-            fault = self._fault(int(text))
-            return self.graph.place(self._place_key(str(fault["fault_site_key"])))
+            fault = self.fault(int(text))
+            return self.graph.place(self.place_key(str(fault["fault_site_key"])))
         return self.graph.place(text)
 
     # --- cells and chains -----------------------------------------------------------
@@ -275,7 +284,7 @@ class Looker:
         conn.row_factory = sqlite3.Row
         return conn
 
-    def _fault(self, fault_id: int) -> sqlite3.Row:
+    def fault(self, fault_id: int) -> sqlite3.Row:
         conn = self._connect()
         try:
             row = conn.execute(
@@ -290,7 +299,7 @@ class Looker:
         return row  # type: ignore[no-any-return]
 
     @staticmethod
-    def _place_key(key: str) -> str:
+    def place_key(key: str) -> str:
         """A scan view's pseudo site stands for the flop it names."""
         return key.split(":", 2)[2] if key.startswith("pseudo:") else key
 
@@ -298,7 +307,7 @@ class Looker:
         """A fault site's place, by the cells' short names and by the netlist's: the
         pin a branch enters, the pin or port that drives a stem."""
         try:
-            place = self.graph.place(self._place_key(key))
+            place = self.graph.place(self.place_key(key))
         except NetlistLookupError:
             return key, key
         if place.cells:
@@ -339,9 +348,11 @@ class Looker:
             elif args.status:
                 query += " AND status = ? AND exclusion = 'none'"
                 values.append(args.status)
+            model = str(campaign["fault_model"])
             if args.type:
+                stored = [k for k in _TRANSITIONS if fault_kind(k, model) == args.type]
                 query += " AND lower(fault_type) = ?"
-                values.append(args.type)
+                values.append(stored[0] if stored else args.type)
             rows = conn.execute(f"{query} ORDER BY id", values).fetchall()
         finally:
             conn.close()
@@ -368,7 +379,7 @@ class Looker:
                     "place": place,
                     "netlist_place": own,
                     "net": str(row["net_name"]),
-                    "type": str(row["type"]),
+                    "type": fault_kind(str(row["type"]), model),
                     "status": str(row["status"]),
                     "exclusion": str(row["exclusion"]),
                 }
@@ -400,7 +411,7 @@ class Looker:
         return data, "\n".join(text)
 
     def show_fault(self, args: argparse.Namespace) -> Result:
-        row = self._fault(args.fault)
+        row = self.fault(args.fault)
         key = str(row["fault_site_key"])
         place, own = self.site_name(key)
         conn = self._connect()
@@ -419,7 +430,7 @@ class Looker:
             "netlist_place": own,
             "site_key": key,
             "net": str(row["net_name"]),
-            "type": str(row["fault_type"]).lower(),
+            "type": fault_kind(str(row["fault_type"]), str(row["fault_model"])),
             "status": str(row["status"]),
             "exclusion": str(row["exclusion"]),
             "collapsed_into": row["collapsed_into"],

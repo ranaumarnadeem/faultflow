@@ -87,6 +87,14 @@ def test_every_way_to_name_a_place() -> None:
     assert g.place("bus[4]").net == 7 and g.place("bus[5]").net == 8
 
 
+def test_a_constant_has_fault_sites_too() -> None:
+    g = graph(small())
+    assert g.place("net:-1:stem").net == "0"
+    place = g.place("net:-1:branch:_3_:SE")
+    assert (place.net, place.pin) == ("0", ("_3_", "SE"))
+    assert reached(g.fan_out(place)) == [(1, "FF1/SE")]
+
+
 @pytest.mark.parametrize(
     "text, says",
     [

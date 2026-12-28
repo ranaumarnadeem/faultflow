@@ -11,6 +11,8 @@ from typing import Any
 from faultflow.command_args import (
     LOOK,
     LOOK_HELP,
+    WAVES,
+    WAVES_HELP,
     add_flags,
     describe_options,
     option_values,
@@ -714,6 +716,12 @@ def _parser() -> argparse.ArgumentParser:
         default=0,
         help="Clock's inactive level (0=active-high/posedge default, 1=negedge)",
     )
+    add_clock.add_argument(
+        "--mhz",
+        type=float,
+        help="Its functional speed, between a transition pattern's launch and capture "
+        "([clocks] functional_mhz; default 100)",
+    )
 
     add_blackbox = sub.add_parser(
         "add-blackbox",
@@ -787,7 +795,7 @@ def _parser() -> argparse.ArgumentParser:
     add_tp.add_argument("--metric", help="The testability measure ([testpoint] metric)")
     add_tp.add_argument("--threshold", type=int, help="[testpoint] threshold")
     add_tp.add_argument("--max-points", type=int, help="[testpoint] max_points")
-    for name, what in LOOK_HELP.items():
+    for name, what in {**LOOK_HELP, **WAVES_HELP}.items():
         looking = sub.add_parser(name, help=what)
         add_common(looking)
         add_flags(looking, name)
@@ -983,9 +991,12 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
         if args.command == "add-clock":
-            add_clock_to_config(Path(args.config), args.port, off_state=args.off_state)
+            add_clock_to_config(
+                Path(args.config), args.port, off_state=args.off_state, mhz=args.mhz
+            )
+            speed = "" if args.mhz is None else f", {args.mhz:g} MHz"
             print(
-                f"declared clock '{args.port}' (off={args.off_state}) in "
+                f"declared clock '{args.port}' (off={args.off_state}{speed}) in "
                 f"{args.config}"
             )
             return 0
@@ -1201,6 +1212,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "reject-tp":
             message, netlist = service.reject_test_points(cfg.output_dir)
             print(f"{message}: {netlist}")
+        elif args.command in WAVES:
+            print(service.wave(cfg, args.command, args).message)
         elif args.command in LOOK:
             print(service.look(cfg, args.command, args).message)
         elif args.command == "shell-coverage":

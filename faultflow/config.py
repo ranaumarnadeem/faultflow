@@ -515,6 +515,8 @@ class AtpgConfig:
 class ReportConfig:
     output: Path = Path("coverage.rpt")
     threshold: float = 95.0
+    # What view-wave opens a waveform with; "": gtkwave, or surfer.
+    wave_viewer: str = ""
 
 
 @dataclass(frozen=True)
@@ -644,6 +646,18 @@ class ClockSpec:
 
 
 @dataclass(frozen=True)
+class ClockSpeeds:
+    """How fast a tester runs the clocks, in MHz (``[clocks]``): ``test_mhz`` while the
+    chains shift, and ``functional_mhz`` between a transition pattern's launch and
+    capture, ``per_clock`` where a clock has its own. They set times in the STIL and in
+    waveforms, and change no pattern and no coverage: not fingerprinted."""
+
+    test_mhz: float = 10.0
+    functional_mhz: float = 100.0
+    per_clock: tuple[tuple[str, float], ...] = ()
+
+
+@dataclass(frozen=True)
 class JtagConfig:
     """``ff.py jtag`` ([jtag]): grading the scan campaign's faults with a JTAG
     network-integrity program played through the TAP and compared at TDO. The TAP
@@ -742,6 +756,7 @@ class FaultflowConfig:
     # [clocks] groups: clocks a tester pulses together, at speed -- one domain to
     # the transition test (scan.domain_reach).
     clock_groups: tuple[tuple[str, ...], ...] = ()
+    clock_speeds: ClockSpeeds = ClockSpeeds()
     blackbox_instances: tuple[str, ...] = ()
     # [blackbox] output_value: (instance, value) for each listed instance --
     # what its outputs hold during a scan test. "x" (the default): unknown,
@@ -945,6 +960,52 @@ def _parse_clocks(parser: ConfigParser) -> tuple[ClockSpec, ...]:
     return tuple(ClockSpec(port=p, off_state=off_states.get(p, 0)) for p in ports)
 
 
+def _mhz(text: str, key: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        value = 0.0
+    # Above 100 GHz a cycle has no room for its edges in whole ps.
+    if not 0.0 < value <= 100_000.0:
+        raise ConfigError(f"[clocks] {key}: '{text.strip()}' is no speed in MHz")
+    return value
+
+
+def _parse_clock_speeds(parser: ConfigParser) -> ClockSpeeds:
+    """``[clocks] test_mhz = 10`` and ``functional_mhz = 100``, or by clock,
+    ``functional_mhz = clk_a:200, clk_b:50``; a plain number there is every other
+    clock's."""
+    speeds = ClockSpeeds()
+    test = parser.get("clocks", "test_mhz", fallback="").strip()
+    if test:
+        speeds = replace(speeds, test_mhz=_mhz(test, "test_mhz"))
+    per_clock: dict[str, float] = {}
+    plain = False
+    for token in parser.get("clocks", "functional_mhz", fallback="").split(","):
+        if not token.strip():
+            continue
+        port, colon, value = token.strip().rpartition(":")
+        mhz = _mhz(value, "functional_mhz")
+        port = port.strip()
+        if (colon and not port) or port in per_clock or (not colon and plain):
+            raise ConfigError(
+                "[clocks] functional_mhz takes <port>:<MHz> for each clock once, and "
+                f"one plain number for the others, not '{token.strip()}'"
+            )
+        if port:
+            per_clock[port] = mhz
+        else:
+            speeds, plain = replace(speeds, functional_mhz=mhz), True
+    return replace(speeds, per_clock=tuple(per_clock.items()))
+
+
+def with_clock_speed(value: str, port: str, mhz: float) -> str:
+    """A ``functional_mhz`` value with one clock's speed set."""
+    kept = [t.strip() for t in value.split(",") if t.strip()]
+    kept = [t for t in kept if t.rpartition(":")[0].strip() != port or ":" not in t]
+    return ", ".join([*kept, f"{port}:{mhz:g}"])
+
+
 def _parse_clock_groups(parser: ConfigParser) -> tuple[tuple[str, ...], ...]:
     """``[clocks] groups = clk wrck; clk2 clk3``: each group, clocks a tester pulses
     together."""
@@ -1146,13 +1207,16 @@ def _parse_wsp(parser: ConfigParser) -> WspConfig:
     return config
 
 
-def add_clock_to_config(path: str | Path, port: str, *, off_state: int = 0) -> None:
+def add_clock_to_config(
+    path: str | Path, port: str, *, off_state: int = 0, mhz: float | None = None
+) -> None:
     """Declare a clock in a config.ofs file's ``[clocks]`` section, in place.
 
     Mirrors the Tcl shell's ``add_clock`` (dedup by port; redeclaring a port
     replaces its off_state), but persists directly to the config file since a
     one-shot CLI invocation has no interactive session to hold the declaration
-    in (set_config_options: the rest of the file stays as it is).
+    in (set_config_options: the rest of the file stays as it is). ``mhz``: its
+    functional speed, [clocks] functional_mhz.
     """
     if off_state not in (0, 1):
         raise ConfigError(f"add_clock: off_state must be 0 or 1, got {off_state}")
@@ -1178,6 +1242,15 @@ def add_clock_to_config(path: str | Path, port: str, *, off_state: int = 0) -> N
         {
             "clocks.ports": ", ".join(cs.port for cs in updated),
             "clocks.off": ", ".join(off) or None,
+            **(
+                {
+                    "clocks.functional_mhz": with_clock_speed(
+                        parser.get("clocks", "functional_mhz", fallback=""), port, mhz
+                    )
+                }
+                if mhz is not None
+                else {}
+            ),
         },
     )
 
@@ -1331,14 +1404,14 @@ CONFIG_KEYS: dict[str, frozenset[str]] = {
         "sat_conflict_schedule sat_ceiling_seconds compaction fault_drop_sat "
         "cone_restrict incremental_sat pack_orders order_by_cone_size workers "
         "preflight preflight_tech easy_fault_reserve",
-        "report": "output threshold",
+        "report": "output threshold wave_viewer",
         "scan": "chains max_chain_length scan_in scan_out scan_enable run_techmap "
         "test_mode_port share_scan_in share_scan_out share_scan_enable nonscan_cells "
         "hold shift_controls wrapper_chains test_setup scan_test_access golden_engine",
         "compression": "enabled channels scan_enable clock channel_port ring_width "
         "warmup bypass bypass_port bypass_setup",
         "compaction": "enabled channels channel_port bypass",
-        "clocks": "ports off groups",
+        "clocks": "ports off groups test_mhz functional_mhz",
         "blackbox": "instances output_value",
         "testpoint": "opentest metric threshold max_points",
         "testmode": "mode",
@@ -1431,7 +1504,10 @@ OPTION_SECTIONS: dict[str, Callable[[ConfigParser], Any]] = {
     "jtag": _parse_jtag,
     "wsp": _parse_wsp,
     "testpoint": _parse_testpoint,
+    "clocks": _parse_clock_speeds,
 }
+# The options of [clocks] that OPTION_SECTIONS reads; the others are add_clock's.
+CLOCK_SPEED_KEYS = ("clocks.test_mhz", "clocks.functional_mhz")
 
 
 def with_options(cfg: FaultflowConfig, options: Mapping[str, str]) -> FaultflowConfig:
@@ -1454,8 +1530,9 @@ def with_options(cfg: FaultflowConfig, options: Mapping[str, str]) -> FaultflowC
             for f in fields(new)
             if f.name in keys or getattr(new, f.name) != getattr(old, f.name)
         }
-        value = replace(getattr(cfg, section), **changed)
-        cfg = replace(cfg, **{section: value})
+        held = "clock_speeds" if section == "clocks" else section
+        value = replace(getattr(cfg, held), **changed)
+        cfg = replace(cfg, **{held: value})
     return cfg
 
 
@@ -1636,12 +1713,14 @@ def _parse_config(parser: ConfigParser, cfg_path: Path, top: str) -> FaultflowCo
         report=ReportConfig(
             output=_path(parser, "report", "output", "coverage.rpt"),
             threshold=_float(parser, "report", "threshold", 95.0),
+            wave_viewer=parser.get("report", "wave_viewer", fallback="").strip(),
         ),
         scan=_parse_scan(parser),
         compression=_compression_config(parser),
         compaction=_compaction_config(parser),
         clocks=clocks,
         clock_groups=_parse_clock_groups(parser),
+        clock_speeds=_parse_clock_speeds(parser),
         blackbox_instances=blackbox_instances,
         blackbox_output_values=blackbox_output_values,
         testpoint=_parse_testpoint(parser),

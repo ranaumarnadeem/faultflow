@@ -177,6 +177,10 @@ class NetlistGraph:
             return f"constant {net}"
         return self._name_of.get(net, f"net:{net}")
 
+    def net_names(self) -> Mapping[int, str]:
+        """Every named net's shown name."""
+        return self._name_of
+
     def entry(self, instance: str) -> dict[str, Any]:
         """The cell's cell-map entry, {} without one."""
         cell_type = str(self.cells[instance].get("type", ""))
@@ -290,6 +294,13 @@ class NetlistGraph:
 
     def _site(self, key: str) -> Place:
         parts = key.split(":", 3)
+        constant = {"-1": "0", "-2": "1"}.get(parts[1])
+        if len(parts) >= 3 and constant is not None:
+            if parts[2] == "stem":
+                return Place(key, net=constant)
+            instance, _, pin = parts[-1].rpartition(":")
+            if instance in self.cells and self.nets_at(instance, pin):
+                return Place(key, net=constant, pin=(instance, pin))
         if len(parts) >= 3 and parts[1].isdigit():
             net = int(parts[1])
             if net in self.drivers or net in self.inputs or net in self.readers:
@@ -506,13 +517,17 @@ class NetlistGraph:
         """What is at the net's other side, each with its instance ("" for none)."""
         if net is None:
             return
-        if isinstance(net, str):
+        if isinstance(net, str) and not only:
             if not outward:
                 name = f"constant {net}"
                 yield Step(level, "const", name, "", "", name, "", True), ""
             return
         label = self.net_name(net)
-        ends = only or (self.readers if outward else self.drivers).get(net, [])
+        ends = only or (
+            (self.readers if outward else self.drivers).get(net, [])
+            if isinstance(net, int)
+            else []
+        )
         for instance, pin in ends:
             row = self.row(instance)
             if row.block and row.block not in opened:
@@ -541,7 +556,7 @@ class NetlistGraph:
                 pin,
                 False,
             ), instance
-        if only:
+        if only or isinstance(net, str):
             return
         if outward:
             for port in self.outputs.get(net, []):
