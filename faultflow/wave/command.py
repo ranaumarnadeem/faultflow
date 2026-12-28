@@ -28,6 +28,7 @@ from faultflow.scan.chain_test import CHAIN_TEST, chain_test
 from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.errors import ScanError
 from faultflow.scan.reports import load_manifest
+from faultflow.scan.shift_controls import reset_holds
 from faultflow.scan.tester_program import (
     Chip,
     Cycle,
@@ -276,6 +277,13 @@ class ScanBench(Bench):
         self.chip = chip_of(manifest)
         self.cell_map = resolve_scan_cell_map(cfg)
         self.flops = frozenset(f for flops in graph.chains.values() for f in flops)
+        # The inputs that must keep the scan flops' resets off while the chains shift.
+        self.resets = {
+            port: bool(value)
+            for port, value in reset_holds(
+                self.chip.module, json.loads(self.cell_map.read_text(encoding="utf-8"))
+            ).items()
+        }
         self._index()
 
     def _refuse(self, manifest: Mapping[str, Any]) -> None:

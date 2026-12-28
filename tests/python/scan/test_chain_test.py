@@ -20,6 +20,7 @@ import pytest
 from faultflow.cli import main
 from faultflow.config import load_config
 from faultflow.runner.runner import Runner, _load_core
+from faultflow.scan.appending import Record
 from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.chain_test import CHAIN_TEST, NoChainTest, chain_test, sequence_bit
 from faultflow.scan.errors import ScanError
@@ -197,13 +198,16 @@ def test_write_patterns_puts_it_first(
     with_it = out.read_text(encoding="utf-8")
     assert 'PatList { "chain_test"; "_pattern_"; }' in with_it
     assert "broken chain" in with_it
-    assert main([*write, "--no-chain-test"]) == 0
+    again = ["--overwrite", "TRUE"]
+    assert main([*write, "--no-chain-test", *again]) == 0
     assert "chain_test=no (off)" in capsys.readouterr().out
     without = out.read_text(encoding="utf-8")
     assert "chain_test" not in without
     chip = chip_of(manifest)
     blocks = pattern_blocks(chip, patterns, overlap=True)
-    assert without == write_stil(chip, blocks, chains=manifest["chains"])
+    note = str(Record.of(patterns, [len(patterns)]))
+    chains = manifest["chains"]
+    assert without == write_stil(chip, blocks, chains=chains, note=note)
     # The patterns' own block is the same with it and without.
     start = 'Pattern "_pattern_" {'
     assert with_it[with_it.index(start) :] == without[without.index(start) :]

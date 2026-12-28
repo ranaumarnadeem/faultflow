@@ -10,7 +10,13 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from faultflow.command_args import LOOK_HELP, WAVES_HELP, look_example, tcl_usage
+from faultflow.command_args import (
+    LOOK_HELP,
+    PATTERNS_HELP,
+    WAVES_HELP,
+    look_example,
+    tcl_usage,
+)
 
 
 @dataclass(frozen=True)
@@ -358,6 +364,26 @@ COMMAND_HELP = {
         "A campaign; for scan, one run with -export-patterns.",
         "show_block -fault 1234 -pattern 17",
     ),
+    **{
+        name.replace("-", "_"): CommandHelp(
+            "Run",
+            tcl_usage(name),
+            what,
+            "new_pattern makes patterns for faults you name, and they wait. "
+            "commit_patterns runs fault simulation again on them and the campaign's "
+            "own, drops the patterns no longer needed (-keep_all keeps them), and "
+            "updates the campaign, its exported patterns and its report. Write the "
+            "STIL and the testbench again after it.",
+            "A scan campaign run with -export-patterns.",
+            {
+                "new-pattern": "new_pattern -fault 1234",
+                "list-new-patterns": "list_new_patterns",
+                "drop-new-pattern": "drop_new_pattern 2",
+                "commit-patterns": "commit_patterns -dry_run",
+            }[name],
+        )
+        for name, what in PATTERNS_HELP.items()
+    },
     "rule_check": CommandHelp(
         "Run",
         tcl_usage("rule-check"),
@@ -541,7 +567,7 @@ COMMAND_HELP = {
     "write_patterns": CommandHelp(
         "Output",
         "write_patterns -patterns <file.json> -o <file.stil> [-no_overlap] [-split] "
-        "[-no_chain_test]",
+        "[-no_chain_test] [-overwrite TRUE|FALSE] [-append]",
         "Write exported scan patterns as STIL",
         "The patterns run_atpg -export-patterns wrote, as the cycles a tester "
         "applies to the chip -- the scanned netlist, or the one scan compression "
@@ -550,7 +576,9 @@ COMMAND_HELP = {
         "-no_overlap applies each pattern alone, as FaultFlow grades it. Patterns of "
         "a run for both fault models are two pattern blocks, two_clock and one_clock; "
         "-split writes a file for each. First comes a chain test, 00110011 through "
-        "every scan chain; -no_chain_test leaves it out. No WGL.",
+        "every scan chain; -no_chain_test leaves it out. A file that is there is an "
+        "error, unless -overwrite TRUE writes it again or -append adds the patterns it "
+        "doesn't have. No WGL.",
         "add_scan, and patterns exported from this scan campaign.",
         "write_patterns -patterns patterns.json -o chip.stil",
     ),

@@ -116,3 +116,34 @@ def test_by_node_and_what_is_refused(
     left = _faults(where, capsys, "--status", "excluded")
     assert left
     assert "leaves this fault out" in refused("--fault", str(left[0]["id"]))
+
+
+def test_a_new_pattern_keeps_the_reset_off(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Without the reset's faults, the default, nothing else holds it while the chains
+    # shift: a pattern that captures with it on would wipe its own load.
+    if _load_core() is None:
+        pytest.skip("needs the C++ core")
+    ofs, where = campaign_of(tmp_path, "stuck_at", resets=False)
+    made = []
+    for fault in _faults(where, capsys, "--status", "detected")[::3]:
+        out = tmp_path / "new.vcd"
+        command = ["write-vcd", "--fault", str(fault["id"]), "--new", "-o", str(out)]
+        assert main([*command, *where]) == 0
+        made += json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
+    assert len(made) > 10
+    assert all(pattern["capture_pi_values"]["rst_n"] for pattern in made)
+    new = tmp_path / "all.json"
+    new.write_text(json.dumps(made), encoding="utf-8")
+    if shutil.which("iverilog"):
+        cfg = load_config(ofs, "acc")
+        assert replay_on_cells(cfg, new, tmp_path / "cells") == []
+
+    made[0]["capture_pi_values"]["rst_n"] = False
+    new.write_text(json.dumps(made[:1]), encoding="utf-8")
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        main(["new-pattern", "--patterns", str(new), *where])
+    said = capsys.readouterr().err
+    assert "keeps rst_n at 0 while the chains shift" in said

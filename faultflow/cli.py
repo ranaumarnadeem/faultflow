@@ -11,12 +11,15 @@ from typing import Any
 from faultflow.command_args import (
     LOOK,
     LOOK_HELP,
+    PATTERNS,
+    PATTERNS_HELP,
     WAVES,
     WAVES_HELP,
     add_flags,
     describe_options,
     option_values,
     pairs,
+    true_or_false,
 )
 from faultflow.config import (
     ConfigError,
@@ -257,6 +260,13 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="write-patterns: each pattern alone, its unload not overlapping the "
         "next load",
+    )
+    project.add_argument(
+        "--overwrite",
+        type=true_or_false,
+        default=False,
+        metavar="TRUE|FALSE",
+        help="write-patterns: TRUE writes over a file that is there (default: FALSE)",
     )
     project.add_argument(
         "--export-patterns",
@@ -661,6 +671,19 @@ def _parser() -> argparse.ArgumentParser:
         help="Leave out the chain test, 00110011 through every scan chain, that "
         "otherwise comes first",
     )
+    write_patterns.add_argument(
+        "--overwrite",
+        type=true_or_false,
+        default=False,
+        metavar="TRUE|FALSE",
+        help="TRUE: write over a file that is there (default: FALSE, an error)",
+    )
+    write_patterns.add_argument(
+        "--append",
+        action="store_true",
+        help="Add the patterns the STIL doesn't have, as a block of their own, and "
+        "leave the others as they are",
+    )
 
     write_cnf = sub.add_parser(
         "write-cnf",
@@ -804,6 +827,7 @@ def _parser() -> argparse.ArgumentParser:
     for name, what in {
         **LOOK_HELP,
         **WAVES_HELP,
+        **PATTERNS_HELP,
         "write-testbench": "Write exported scan patterns as a Verilog testbench",
     }.items():
         looking = sub.add_parser(name, help=what)
@@ -1224,6 +1248,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{message}: {netlist}")
         elif args.command == "write-testbench":
             print(service.write_testbench(cfg, args).message)
+        elif args.command in PATTERNS:
+            print(service.patterns(cfg, args.command, args).message)
         elif args.command in WAVES:
             print(service.wave(cfg, args.command, args).message)
         elif args.command in LOOK:
@@ -1238,6 +1264,8 @@ def main(argv: list[str] | None = None) -> int:
                 overlap=not args.no_overlap,
                 split=args.split,
                 chain_test=not args.no_chain_test,
+                overwrite=args.overwrite,
+                append=args.append,
             )
             print(written.message)
         elif args.command == "write-cnf":
@@ -1315,7 +1343,11 @@ def _handle_project_action(args: Any, parser: argparse.ArgumentParser) -> int:
         if args.patterns is None or args.out is None:
             parser.error("project write-patterns needs --patterns and --out")
         result = service.write_project_patterns(
-            args.project, args.patterns, args.out, overlap=not args.no_overlap
+            args.project,
+            args.patterns,
+            args.out,
+            overlap=not args.no_overlap,
+            overwrite=args.overwrite,
         )
     print(result.message)
     return 0

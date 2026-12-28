@@ -120,10 +120,12 @@ def write_stil(
     chains: Sequence[Mapping[str, Any]] = (),
     title: str = "",
     timing: Timing | None = None,
+    note: str = "",
 ) -> str:
     """`program` (tester_program.cycles on `chip`, or its pattern_blocks: a Pattern
     block each, in one burst) as STIL. `chains` are the scan manifest's chains, for
-    ScanStructures. `timing`: 10 MHz, and 100 at speed, by default."""
+    ScanStructures. `note`: a line for the header. `timing`: 10 MHz, and 100 at speed,
+    by default."""
     timing = timing or Timing(clocks=chip.clocks)
     blocks = program if isinstance(program, Mapping) else {ONE_BLOCK: program}
     applied_cycles = [cycle for block in blocks.values() for cycle in block]
@@ -149,6 +151,7 @@ def write_stil(
     lines += [
         '    Source "FaultFlow";',
         f"    Ann {{* {applied} *}}",
+        *([f"    Ann {{* {note} *}}"] if note else []),
         *(
             f"    Ann {{* {name}: {BLOCK_NOTES[name]} *}}"
             for name in blocks

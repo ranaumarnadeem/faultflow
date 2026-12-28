@@ -91,10 +91,11 @@ def write_testbench(
     data_name: str,
     dump_name: str,
     stubs: str = "",
+    note: str = "",
 ) -> Testbench:
-    """`blocks`: the pattern blocks (tester_program.pattern_blocks, a chain test first),
-    applied one after another. `stubs`: modules the netlist needs and nothing gives, a
-    blackbox's."""
+    """`blocks`: the pattern blocks (tester_program.pattern_blocks, a chain test
+    first), applied one after another. `note`: a line for its head. `stubs`: modules the
+    netlist needs and nothing gives, a blackbox's."""
     program = [cycle for block in blocks.values() for cycle in block]
     timings = [at for block in blocks.values() for at in timing.of_cycles(block)]
     if not program:
@@ -165,6 +166,7 @@ def write_testbench(
     lines = [
         f"// FaultFlow: {chip.top}, the tester cycles of its scan patterns.",
         f"// Run it with +dump to write {dump_name}; the cycles are in {data_name}.",
+        *([f"// {note}"] if note else []),
         "`timescale 1ps/1ps",
         f"module {top};",
     ]

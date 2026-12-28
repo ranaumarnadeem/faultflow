@@ -70,6 +70,9 @@ Implemented today:
   the good and the faulty chip and written as a VCD for GTKWave or Surfer, or a new pattern ATPG
   makes for that fault alone (`-new`). Plain scan patterns,
   stuck-at and launch on capture, and combinational vectors.
+- **New patterns for a finished campaign** (`new_pattern`, `commit_patterns`): made for faults you
+  name or taken from a file, then graded with the campaign's own, and the ones no longer needed
+  dropped. `write_patterns -append` adds them to an STIL that is there.
 - **Why a fault is missed** (`show_block`): whether a pattern activates it, and which gate input
   stops its effect; over all patterns, what stops it most.
 - **A Verilog testbench** (`write_testbench`) of the exported patterns, for Icarus Verilog or any

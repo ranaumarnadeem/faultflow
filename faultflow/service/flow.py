@@ -17,6 +17,7 @@ from faultflow.db import (
     summary,
 )
 from faultflow.netlist.show import look
+from faultflow.patterns.command import run as run_patterns
 from faultflow.project.profiles import profile_for_config
 from faultflow.reporter.unified import write_unified_report
 from faultflow.runner import Runner
@@ -206,6 +207,8 @@ class FlowService:
         overlap: bool = True,
         split: bool = False,
         chain_test: bool = True,
+        overwrite: bool = False,
+        append: bool = False,
     ) -> OperationResult:
         log.info("patterns start  top=%s", cfg.top)
         runner = self._runner(cfg)
@@ -216,6 +219,8 @@ class FlowService:
                 overlap=overlap,
                 split=split,
                 chain_test=chain_test,
+                overwrite=overwrite,
+                append=append,
             )
         )
         return OperationResult("write-patterns", cfg.top, message)
@@ -235,8 +240,16 @@ class FlowService:
             numbers=args.pattern,
             overlap=not args.no_overlap,
             chain_test=not args.no_chain_test,
+            overwrite=args.overwrite,
+            append=args.append,
         )
         return OperationResult("write-testbench", cfg.top, str(message))
+
+    def patterns(
+        self, cfg: FaultflowConfig, command: str, args: argparse.Namespace
+    ) -> OperationResult:
+        """A command that adds to a finished scan campaign (faultflow.patterns)."""
+        return OperationResult(command, cfg.top, run_patterns(cfg, command, args))
 
     def wave(
         self, cfg: FaultflowConfig, command: str, args: argparse.Namespace
@@ -654,7 +667,13 @@ class FlowService:
         )
 
     def write_project_patterns(
-        self, project_path: Path, patterns: Path, output: Path, *, overlap: bool = True
+        self,
+        project_path: Path,
+        patterns: Path,
+        output: Path,
+        *,
+        overlap: bool = True,
+        overwrite: bool = False,
     ) -> OperationResult:
         """The SoC's scan patterns (its EXTEST's, or a block's retargeted onto it)
         as STIL, the cycles a tester applies to the composed SoC
@@ -669,7 +688,9 @@ class FlowService:
             load_config(project.base_config, project.soc.top),
             project_output(project),
         )
-        return self.write_patterns(cfg, patterns, output, overlap=overlap)
+        return self.write_patterns(
+            cfg, patterns, output, overlap=overlap, overwrite=overwrite
+        )
 
     def write_report(self, cfg: FaultflowConfig) -> ReportResult:
         log.info("report  writing  top=%s ...", cfg.top)

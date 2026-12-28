@@ -26,6 +26,7 @@ tests/
 │   ├── db_v3_helpers.py      Database schema helpers
 │   ├── preflight_fixtures.py Reconvergent netlist + a fake OpenTestability preflight
 │   ├── netlist/              Short names for a netlist's cells, and tracing in it
+│   ├── patterns/             New patterns for a finished campaign, and writing over files
 │   ├── wave/                 Waveforms, and the tester's clock speeds
 │   ├── wave_design.py        A small scan design with a campaign, for the wave tests
 │   ├── scan_replay.py        Replays exported scan patterns on the sky130 cell models

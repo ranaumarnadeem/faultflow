@@ -35,6 +35,27 @@ class Flag:
 
 _ON_OFF = ("on", "off")
 
+
+def true_or_false(text: str) -> bool:
+    """``TRUE`` or ``FALSE``, in any case."""
+    word = text.strip().lower()
+    if word not in ("true", "false"):
+        raise ValueError(f"TRUE or FALSE, not {text}")
+    return word == "true"
+
+
+_OVERWRITE = Flag(
+    "overwrite",
+    "TRUE: write over a file that is there (default: FALSE, an error)",
+    true_or_false,
+    default=False,
+)
+_APPEND = Flag(
+    "append",
+    "Add the patterns the file doesn't have, and leave the others as they are",
+    switch=True,
+)
+
 # The flags that set a feature's options: scan-compress, scan-compact and wrap keep
 # what they are given in the config.
 OPTION_FLAGS: dict[str, tuple[Flag, ...]] = {
@@ -208,6 +229,8 @@ FLAGS: dict[str, tuple[Flag, ...]] = {
         Flag("pattern", "Only this pattern, or these: 17 or 17,18"),
         Flag("no-overlap", "Each pattern alone", switch=True),
         Flag("no-chain-test", "Leave out the chain test", switch=True),
+        _OVERWRITE,
+        _APPEND,
     ),
     "shell-coverage": (
         Flag("patterns", "Patterns an exported run wrote", Path, required=True),
@@ -269,6 +292,7 @@ FLAGS: dict[str, tuple[Flag, ...]] = {
         Flag("patterns", "write_patterns: the SoC's patterns", Path),
         Flag("out", "retarget, write_patterns: the file to write", Path),
         Flag("no-overlap", "write_patterns: each pattern alone", switch=True),
+        _OVERWRITE,
     ),
     "project-create": (
         _PROJECT,
@@ -384,6 +408,37 @@ WAVES_HELP = {
     "write-vcd": "Write a waveform of a pattern: the good chip beside the faulty one",
     "view-wave": "Write it, and open it in GTKWave or Surfer",
     "show-block": "Show why patterns miss a fault: where its effect stops, and on what",
+}
+
+# The commands that add to a finished scan campaign (faultflow.patterns.command).
+PATTERNS: dict[str, tuple[Flag, ...]] = {
+    "new-pattern": (
+        *_FAULT,
+        Flag("patterns", "Or patterns from a file, as an export has them", Path),
+        _JSON,
+    ),
+    "list-new-patterns": (_JSON,),
+    "drop-new-pattern": (
+        Flag("number", "The new pattern's number", int, positional=True, optional=True),
+        Flag("all", "Every one that is waiting", switch=True),
+        _JSON,
+    ),
+    "commit-patterns": (
+        Flag(
+            "keep-all",
+            "Keep every old pattern, with its number, and add the new ones at the end",
+            switch=True,
+        ),
+        Flag("dry-run", "Say what would change, and change nothing", switch=True),
+        _JSON,
+    ),
+}
+FLAGS.update(PATTERNS)
+PATTERNS_HELP = {
+    "new-pattern": "Make a pattern for a fault, to wait for commit-patterns",
+    "list-new-patterns": "List the new patterns that are waiting",
+    "drop-new-pattern": "Take a new pattern off the waiting list",
+    "commit-patterns": "Put the waiting patterns into the scan campaign",
 }
 
 LOOK_HELP = {

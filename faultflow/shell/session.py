@@ -32,6 +32,7 @@ from faultflow.config import (
 )
 from faultflow.project.profiles import TechnologyProfile, get_profile
 from faultflow.netlist.graph import NetlistLookupError
+from faultflow.patterns.campaign import PatternError
 from faultflow.wave.command import WaveError
 from faultflow.service import ArtifactPolicy, FlowService, OperationResult
 from faultflow.shell.errors import ShellError, precondition, unsupported
@@ -875,6 +876,8 @@ class ProjectSession:
         overlap: bool = True,
         split: bool = False,
         chain_test: bool = True,
+        overwrite: bool = False,
+        append: bool = False,
     ) -> OperationResult:
         if not self.scan_inserted:
             raise precondition("run add_scan first", "SCAN_REQUIRED")
@@ -885,6 +888,8 @@ class ProjectSession:
             overlap=overlap,
             split=split,
             chain_test=chain_test,
+            overwrite=overwrite,
+            append=append,
         )
 
     def scan_compress(self, options: Mapping[str, str]) -> OperationResult:
@@ -923,6 +928,19 @@ class ProjectSession:
         if not self.scan_inserted:
             raise precondition("run add_scan first", "SCAN_REQUIRED")
         return self.service.write_testbench(self.materialize_config(), args)
+
+    def patterns(self, command: str, args: argparse.Namespace) -> OperationResult:
+        if self.scan_campaign_stale:
+            raise precondition(
+                "the campaign belongs to an older scan configuration", "CAMPAIGN_STALE"
+            )
+        try:
+            result = self.service.patterns(self.materialize_config(), command, args)
+        except (NetlistLookupError, WaveError, PatternError) as exc:
+            raise ShellError(str(exc), "INPUT", "NOT_FOUND") from exc
+        if command == "commit-patterns":
+            self._refresh_report()
+        return result
 
     def wave(self, command: str, args: argparse.Namespace) -> OperationResult:
         try:

@@ -128,6 +128,8 @@ See [Test-point insertion](testpoints.md) for the full workflow.
 | `report` | Regenerate the unified report (`report.rpt`) |
 | `rule_check [-strict] [-advisory]` | Run the DFT structural rules; a blocking violation is an error |
 | `shell_coverage -patterns PATH [-o PATH]` | Grade the decompressor's and compactor's own faults by exported patterns |
+| `new_pattern -fault ID`, `list_new_patterns`, `drop_new_pattern N` | Make patterns for faults you name, or take them from a file (`-patterns`): they [wait](running_without_shell.md#new-pattern-and-commit-patterns) |
+| `commit_patterns [-dry_run] [-keep_all]` | Put them into the scan campaign: fault simulation again, and the patterns no longer needed dropped |
 
 ### Look around
 
@@ -161,8 +163,8 @@ gives the result as JSON.
 | Command | Summary |
 |---|---|
 | `write_netlist [-scan] [-techmap\|-notech] [-o PATH] [-verify]` | Publish a functional or scanned netlist. `-scan` writes generic scan Verilog; `-techmap` binds physical scan cells. `-verify` (requires `-scan -techmap`) fault-free-simulates the written techmapped netlist against the generic scan design over the scan vectors and fails if their outputs diverge — catching a broken or drifted physical-cell binding at write time. |
-| `write_patterns -patterns PATH -o PATH [-no_overlap] [-split] [-no_chain_test]` | Write the scan patterns `run_atpg -export-patterns` wrote as STIL (IEEE 1450): the cycles a tester applies to the chip, the scanned netlist or the one scan compression or compaction composed, each load also unloading the pattern before (`-no_overlap`: each pattern alone). `-split`: a file per kind of pattern, of a run for both fault models. See [`write-patterns`](running_without_shell.md#write-patterns). No WGL. |
-| `write_testbench -patterns PATH -o tb.v [-pattern N] [-no_overlap] [-no_chain_test]` | Write the same cycles as a [Verilog testbench](running_without_shell.md#write-testbench), with a script that runs it in Icarus Verilog |
+| `write_patterns -patterns PATH -o PATH [-no_overlap] [-split] [-no_chain_test] [-overwrite TRUE\|FALSE] [-append]` | Write the scan patterns `run_atpg -export-patterns` wrote as STIL (IEEE 1450): the cycles a tester applies to the chip, the scanned netlist or the one scan compression or compaction composed, each load also unloading the pattern before (`-no_overlap`: each pattern alone). `-split`: a file per kind of pattern, of a run for both fault models. See [`write-patterns`](running_without_shell.md#write-patterns). No WGL. |
+| `write_testbench -patterns PATH -o tb.v [-pattern N] [-no_overlap] [-no_chain_test] [-overwrite TRUE\|FALSE] [-append]` | Write the same cycles as a [Verilog testbench](running_without_shell.md#write-testbench), with a script that runs it in Icarus Verilog |
 | `write_cnf -site NAME -type sa0\|sa1 -o PATH` | Write the CNF native ATPG solves for one fault of the combinational campaign as DIMACS, and its variable map as `PATH.json`. See [`write-cnf`](running_without_shell.md#write-cnf). |
 
 ### Options

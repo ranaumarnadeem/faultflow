@@ -223,6 +223,18 @@ CREATE TABLE IF NOT EXISTS cell_names (
     role TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (netlist_hash, instance)
 );
+
+-- Patterns made for a finished scan campaign, waiting for commit-patterns
+-- (faultflow.patterns): ``pattern``, as an export has it. Python-managed side table;
+-- idempotent CREATE.
+CREATE TABLE IF NOT EXISTS waiting_patterns (
+    campaign_id INTEGER NOT NULL,
+    number INTEGER NOT NULL,
+    made_for TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    PRIMARY KEY (campaign_id, number),
+    FOREIGN KEY (campaign_id) REFERENCES campaigns(id)
+);
 """
 
 
@@ -375,6 +387,7 @@ _SCHEMA_TABLE_NAMES = (
     "reconvergent_stems",
     "scan_exports",
     "cell_names",
+    "waiting_patterns",
 )
 
 

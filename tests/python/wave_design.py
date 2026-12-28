@@ -18,9 +18,13 @@ endmodule
 """
 
 
-def campaign_of(work: Path, model: str) -> tuple[Path, list[str]]:
+def campaign_of(
+    work: Path, model: str, *more: str, extra: str = "", resets: bool = True
+) -> tuple[Path, list[str]]:
     """init, scan, scan-check and a scan campaign of `model` under `work`: the config,
-    and the arguments that name it. The patterns are in p.json."""
+    and the arguments that name it. The patterns are in p.json. `more`: arguments of
+    the campaign's; `extra`: lines of the config; `resets`:
+    whether it grades the reset's faults."""
     work.mkdir(parents=True, exist_ok=True)
     (work / "acc.v").write_text(RTL, encoding="utf-8")
     ofs = work / "acc.ofs"
@@ -30,12 +34,12 @@ def campaign_of(work: Path, model: str) -> tuple[Path, list[str]]:
         f"cell_lib = {CELLS / 'sky130_fd_sc_hd.json'}\n"
         f"liberty = {CELLS / 'sky130_fd_sc_hd__tt_025C_1v80.lib'}\n\n"
         f"[fault_model]\nmodel = {model}\ncollapsing = false\n"
-        "include_reset_faults = true\n[scan]\nchains = 2\n",
+        f"include_reset_faults = {str(resets).lower()}\n[scan]\nchains = 2\n" + extra,
         encoding="utf-8",
     )
     where = ["--top", "acc", "-c", str(ofs)]
     for step in (["init"], ["scan"], ["scan-check"]):
         assert main([*step, *where]) == 0
     export = ["--export-patterns", str(work / "p.json")]
-    assert main(["sim", "--scan", *export, *where]) == 0
+    assert main(["sim", "--scan", *export, *more, *where]) == 0
     return ofs, where

@@ -135,9 +135,16 @@ from faultflow.scan.sharing import (
 )
 from faultflow.scan.chain_test import CHAIN_TEST, NoChainTest
 from faultflow.scan.chain_test import chain_test as chain_test_of
+from faultflow.scan.appending import (
+    Record,
+    blocks_of,
+    counts_to_append,
+    may_write,
+)
 from faultflow.scan.stil import write_stil
 from faultflow.jtag.verify import port_stubs
 from faultflow.scan.testbench import (
+    Testbench,
     bench_module,
     iverilog_script,
     write_testbench,
@@ -151,7 +158,6 @@ from faultflow.scan.tester_program import (
     check_chip_setup,
     chip_of,
     for_both_models,
-    pattern_blocks,
     pattern_numbers,
 )
 from faultflow.scan.shift_controls import (
@@ -1926,6 +1932,8 @@ class Runner:
         overlap: bool = True,
         split: bool = False,
         chain_test: bool = True,
+        overwrite: bool = False,
+        append: bool = False,
     ) -> str:
         """Scan patterns `sim --scan --export-patterns` exported, as STIL: the
         cycles a tester applies to the chip (faultflow.scan.tester_program), the
@@ -1935,14 +1943,16 @@ class Runner:
         ``split`` a file each, beside ``output`` and named after it and the kind. A
         block of its own, first in each file, tests the scan chains
         (faultflow.scan.chain_test), unless ``chain_test`` is off or the chip is taken
-        through a decompressor or compactor."""
-        manifest_path = self._scan_manifest_path()
-        if not manifest_path.exists():
-            raise RunnerError(f"scan manifest not found: {manifest_path}")
-        if not patterns.exists():
-            raise RunnerError(f"exported patterns not found: {patterns}")
-        manifest = load_manifest(manifest_path)
-        exported = json.loads(patterns.read_text(encoding="utf-8"))
+        through a decompressor or compactor. A file that is there stops it, unless
+        ``overwrite`` or ``append`` is given (faultflow.scan.appending)."""
+        split_files = [
+            output.with_name(f"{output.stem}_{name}{output.suffix}")
+            for name in (TWO_CLOCK, ONE_CLOCK)
+        ]
+        self._may_write(split_files if split else [output], overwrite, append)
+        if split and append:
+            raise RunnerError("-append doesn't take -split")
+        exported = self._exported(patterns)
         if split and not for_both_models(exported):
             raise RunnerError(
                 "--split writes a file per kind of pattern, which only a run for both "
@@ -1950,53 +1960,82 @@ class Runner:
                 "holds one model's"
             )
         try:
-            # WS_EXTEST's patterns shift the chip's serial chain.
-            manifest = for_patterns(
-                manifest, exported, _load_json_object(resolve_scan_cell_map(self.cfg))
-            )
-        except (ScanError, WrapError) as exc:
-            raise RunnerError(str(exc)) from exc
-        chains = manifest.get("chains", [])
-        if not isinstance(chains, list):
-            chains = []
-        try:
+            manifest = self._pattern_manifest(exported)
+            chains = manifest.get("chains", [])
+            if not isinstance(chains, list):
+                chains = []
             chip = chip_of(manifest)
-            blocks = pattern_blocks(chip, exported, overlap=overlap)
             tested, why = (
                 self._chain_test(chip, exported) if chain_test else ({}, "off")
             )
             timing = Timing(self.cfg.clock_speeds, chip.clocks, self.cfg.clock_groups)
-            files = {output: {**tested, **blocks}}
-            if split:
-                files = {
-                    output.with_name(f"{output.stem}_{name}{output.suffix}"): {
-                        **tested,
-                        name: blocks[name],
+
+            def written(
+                held: Sequence[Mapping[str, Any]], record: Record
+            ) -> dict[Path, str]:
+                blocks = blocks_of(chip, held, record.counts, overlap=overlap)
+                files = {output: {**tested, **blocks}}
+                if split:
+                    files = {
+                        path: {**tested, name: blocks[name]}
+                        for path, name in zip(split_files, (TWO_CLOCK, ONE_CLOCK))
+                        if name in blocks
                     }
-                    for name in (TWO_CLOCK, ONE_CLOCK)
-                    if name in blocks
+                return {
+                    path: write_stil(
+                        chip, own, chains=chains, timing=timing, note=str(record)
+                    )
+                    for path, own in files.items()
                 }
-            texts = {
-                path: write_stil(chip, held, chains=chains, timing=timing)
-                for path, held in files.items()
-            }
-        except ScanError as exc:
+
+            counts: tuple[int, ...] = (len(exported),)
+            if append and output.exists():
+                counts = counts_to_append(output, exported, written)
+            texts = written(exported, Record.of(exported, counts))
+            cycles = blocks_of(chip, exported, counts, overlap=overlap)
+        except (ScanError, WrapError) as exc:
             raise RunnerError(str(exc)) from exc
         output.parent.mkdir(parents=True, exist_ok=True)
         if split:
-            for name in (TWO_CLOCK, ONE_CLOCK):
+            for stale in split_files:
                 # An earlier split's, when these patterns have none of the kind.
-                stale = output.with_name(f"{output.stem}_{name}{output.suffix}")
                 if stale not in texts:
                     stale.unlink(missing_ok=True)
         for path, text in texts.items():
             path.write_text(text, encoding="utf-8")
         return (
             f"patterns written top={self.cfg.top} chip={chip.top} "
-            f"patterns={len(exported)} cycles={sum(map(len, blocks.values()))} "
+            f"patterns={len(exported)} cycles={sum(map(len, cycles.values()))} "
             f"overlapped={'yes' if overlap else 'no'} "
             f"chain_test={'yes' if tested else f'no ({why})'} "
+            + (f"appended={counts[-1]} " if len(counts) > 1 else "")
             + " ".join(f"stil={path}" for path in texts)
+        )
+
+    def _may_write(self, paths: Sequence[Path], overwrite: bool, append: bool) -> None:
+        try:
+            may_write(paths, overwrite=overwrite, append=append)
+        except ScanError as exc:
+            raise RunnerError(str(exc)) from exc
+
+    def _exported(self, patterns: Path) -> list[dict[str, Any]]:
+        """The patterns of an exported file, for the scanned design there is."""
+        manifest_path = self._scan_manifest_path()
+        if not manifest_path.exists():
+            raise RunnerError(f"scan manifest not found: {manifest_path}")
+        if not patterns.exists():
+            raise RunnerError(f"exported patterns not found: {patterns}")
+        return list(json.loads(patterns.read_text(encoding="utf-8")))
+
+    def _pattern_manifest(
+        self, exported: Sequence[Mapping[str, Any]]
+    ) -> dict[str, Any]:
+        """The scan manifest those patterns are applied with: WS_EXTEST's shift the
+        chip's serial chain."""
+        return for_patterns(
+            load_manifest(self._scan_manifest_path()),
+            exported,
+            _load_json_object(resolve_scan_cell_map(self.cfg)),
         )
 
     def write_testbench(
@@ -2007,63 +2046,78 @@ class Runner:
         numbers: str | None = None,
         overlap: bool = True,
         chain_test: bool = True,
+        overwrite: bool = False,
+        append: bool = False,
     ) -> str:
         """The patterns `write_patterns` writes as STIL, as a Verilog testbench
         (faultflow.scan.testbench): ``output``, its cycles beside it (``.dat``) and a
         script that runs it in Icarus Verilog (``.sh``). ``numbers``: only these, by
-        their place in the file."""
-        manifest_path = self._scan_manifest_path()
-        if not manifest_path.exists():
-            raise RunnerError(f"scan manifest not found: {manifest_path}")
-        if not patterns.exists():
-            raise RunnerError(f"exported patterns not found: {patterns}")
+        their place in the file. ``overwrite``, ``append``: as `write_patterns`."""
         if output.suffix in (".dat", ".sh", ".vcd"):
             raise RunnerError(f"{output}: name the Verilog file, such as tb.v")
-        exported = json.loads(patterns.read_text(encoding="utf-8"))
-        chosen = list(range(len(exported)))
-        if numbers is not None:
-            chosen = pattern_numbers(numbers, len(exported))
-        picked = [exported[number] for number in chosen]
+        data, script = output.with_suffix(".dat"), output.with_suffix(".sh")
+        self._may_write([output, data, script], overwrite, append)
+        exported = self._exported(patterns)
+        if numbers is not None and append:
+            raise RunnerError("-append takes every pattern: leave out -pattern")
         try:
-            manifest = for_patterns(
-                load_manifest(manifest_path),
-                picked,
-                _load_json_object(resolve_scan_cell_map(self.cfg)),
-            )
-            chip = chip_of(manifest)
+            chosen = list(range(len(exported)))
+            if numbers is not None:
+                chosen = pattern_numbers(numbers, len(exported))
+            picked = [exported[number] for number in chosen]
+            chip = chip_of(self._pattern_manifest(picked))
             tested, why = self._chain_test(chip, picked) if chain_test else ({}, "off")
-            blocks = {
-                name: [
-                    dataclasses.replace(
-                        cycle,
-                        pattern=chosen[cycle.pattern],
-                        unloading=(
-                            None if cycle.unloading is None else chosen[cycle.unloading]
-                        ),
-                    )
-                    for cycle in block
-                ]
-                for name, block in pattern_blocks(chip, picked, overlap=overlap).items()
-            }
             if chip.netlist is None or not chip.netlist.exists():
                 raise ScanError(
                     "the chip's Verilog netlist wasn't written ([scan] run_techmap)"
                 )
             boxes = {f"{chip.instance_prefix}{b}" for b in self.cfg.blackbox_instances}
-            bench = write_testbench(
-                chip,
-                {**tested, **blocks},
-                Timing(self.cfg.clock_speeds, chip.clocks, self.cfg.clock_groups),
-                data_name=f"{output.stem}.dat",
-                dump_name=f"{output.stem}.vcd",
-                stubs=port_stubs(chip.module, boxes) if boxes else "",
-            )
+
+            def bench_of(
+                held: Sequence[Mapping[str, Any]], record: Record
+            ) -> Testbench:
+                blocks = {
+                    name: [
+                        dataclasses.replace(
+                            cycle,
+                            pattern=chosen[cycle.pattern],
+                            unloading=(
+                                None
+                                if cycle.unloading is None
+                                else chosen[cycle.unloading]
+                            ),
+                        )
+                        for cycle in block
+                    ]
+                    for name, block in blocks_of(
+                        chip, held, record.counts, overlap=overlap
+                    ).items()
+                }
+                return write_testbench(
+                    chip,
+                    {**tested, **blocks},
+                    Timing(self.cfg.clock_speeds, chip.clocks, self.cfg.clock_groups),
+                    data_name=data.name,
+                    dump_name=f"{output.stem}.vcd",
+                    stubs=port_stubs(chip.module, boxes) if boxes else "",
+                    note=str(record),
+                )
+
+            def written(
+                held: Sequence[Mapping[str, Any]], record: Record
+            ) -> dict[Path, str]:
+                bench = bench_of(held, record)
+                return {output: bench.verilog, data: bench.data}
+
+            counts: tuple[int, ...] = (len(picked),)
+            if append and output.exists():
+                counts = counts_to_append(output, picked, written)
+            bench = bench_of(picked, Record.of(picked, counts))
         except (ScanError, WrapError) as exc:
             raise RunnerError(str(exc)) from exc
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(bench.verilog, encoding="utf-8")
-        output.with_suffix(".dat").write_text(bench.data, encoding="utf-8")
-        script = output.with_suffix(".sh")
+        data.write_text(bench.data, encoding="utf-8")
         script.write_text(
             iverilog_script(
                 output,
@@ -2078,7 +2132,9 @@ class Runner:
         return (
             f"testbench written top={self.cfg.top} chip={chip.top} "
             f"patterns={len(picked)} cycles={bench.cycles} compares={bench.compares} "
-            f"chain_test={'yes' if tested else f'no ({why})'} testbench={output}\n"
+            f"chain_test={'yes' if tested else f'no ({why})'} "
+            + (f"appended={counts[-1]} " if len(counts) > 1 else "")
+            + f"testbench={output}\n"
             f"  run it in Icarus Verilog: sh {script} (+dump writes a waveform)"
         )
 

@@ -439,7 +439,7 @@ their STIL. No ATPG runs at the top.
 ### `project write-patterns`
 
 ```bash
-python3 ff.py project write-patterns -p project.json --patterns PATH --out PATH [--no-overlap]
+python3 ff.py project write-patterns -p project.json --patterns PATH --out PATH [--no-overlap] [--overwrite TRUE]
 ```
 
 The SoC's scan patterns -- its EXTEST's (`--export-patterns`) or a block's
@@ -493,6 +493,8 @@ The Tcl shell's `write_patterns -patterns PATH -o PATH [-no_overlap] [-split]
 | `--no-overlap` | no | Apply each pattern alone: its unload doesn't overlap the next load |
 | `--split` | no | Patterns of a run for both fault models: a file for the two-clock patterns and one for the one-clock ones |
 | `--no-chain-test` | no | Leave out the chain test |
+| `--overwrite TRUE\|FALSE` | no | `TRUE`: write over a file that is there. `FALSE`, the default: an error |
+| `--append` | no | Add the patterns the file doesn't have |
 
 What the STIL holds:
 
@@ -533,6 +535,14 @@ and an independent STIL parser, Semi-ATE-STIL, reads every file it writes. Versi
 0.3.2 of that parser crashes on a chip with one data input, at `"_pi" = #`; the tests
 read such a file past that one crash.
 
+A file that is there already is an error: `chip.stil already exists: choose a new filename or set
+-overwrite TRUE`. `--overwrite TRUE` writes it again. `--append` adds only the patterns it doesn't
+have, as a pattern block of their own (`added_1`), and leaves the blocks that are there as they
+are. That is right only when the patterns in it are still the first ones of the pattern file, as
+after [`commit-patterns --keep-all`](#new-pattern-and-commit-patterns), so the file's header says
+which patterns it holds, and it is refused when they changed, or when the file was edited or
+written with other options. `write-testbench` follows the same rules.
+
 ## `write-testbench`
 
 ```bash
@@ -566,6 +576,8 @@ neighbour's old value.
 | `--pattern N` | no | Only this pattern, or these: `17` or `17,18`. A waveform of a whole set gets large |
 | `--no-overlap` | no | Apply each pattern alone |
 | `--no-chain-test` | no | Leave out the chain test |
+| `--overwrite TRUE\|FALSE` | no | `TRUE`: write over the files that are there. `FALSE`, the default: an error if any is |
+| `--append` | no | Add the patterns the testbench doesn't have |
 
 The chip is the fault-free one, with scan compression or compaction the composed one, and a
 blackbox's outputs are unknown. Gates have no delay: it checks the patterns, not the chip's timing.
@@ -687,6 +699,46 @@ detect that one.
 The fault and the patterns are given as for [`write-vcd`](#write-vcd-and-view-wave), and the
 values are the ones its waveform shows, at the capture. `--limit N` shows more places, and `--json`
 prints everything. It covers and refuses the same runs as `write-vcd`.
+
+## `new-pattern` and `commit-patterns`
+
+```
+python3 ff.py new-pattern --fault 1234 --top <top> -c config.ofs
+python3 ff.py list-new-patterns --top <top> -c config.ofs
+python3 ff.py commit-patterns --dry-run --top <top> -c config.ofs
+python3 ff.py commit-patterns --top <top> -c config.ofs
+```
+
+Add patterns to a finished scan campaign without running it again: for the few faults ATPG gave up
+on, say, with its limit raised (`--set atpg.sat_conflict_schedule=10000000`).
+
+- `new-pattern` makes one for a fault, as [`write-vcd --new`](#write-vcd-and-view-wave) does, and
+  puts it on a waiting list. `--patterns FILE` puts patterns of your own there, once they are found
+  to fit the design. `list-new-patterns` shows the list and how many undetected faults each
+  detects, and `drop-new-pattern N` (or `--all`) takes patterns off it. The campaign isn't touched.
+- `commit-patterns` puts them into the campaign. Fault simulation runs again on the old patterns
+  and the new together, each fault by the full scan protocol, and the patterns no longer needed are
+  dropped, old or new. The database, the exported pattern file and the coverage report change
+  together, and the old pattern file is kept beside the new one (`p.before_commit.json`).
+
+```
+patterns changed: 316 -> 314: 3 new, 5 old ones no longer needed
+  2 more faults detected
+```
+
+| Option | Meaning |
+|---|---|
+| `--dry-run` | Say what would change, and change nothing |
+| `--keep-all` | Keep every old pattern, with its number, and add the new ones at the end |
+| `--json` | Print JSON |
+
+No fault is lost: if the patterns don't show one the campaign credits, nothing changes. Dropping
+patterns renumbers the rest, so the STIL and testbench files from before are out of date: run
+`write-patterns` and `write-testbench` again with `--overwrite TRUE`, or after `--keep-all` with
+`--append`.
+
+The campaign must be the last scan campaign, run with `--export-patterns`, its file unchanged since.
+Refused for now: a run for both fault models, and the runs `write-vcd` doesn't show.
 
 ## `write-cnf`
 
@@ -1174,6 +1226,7 @@ single dash and underscores: `--ring-width 16` is `-ring_width 16`.
 | Look around the netlist | `show_cell`, `show_chain`, `get_fan_in`, `get_fan_out`, `trace_root`, `trace_path`, `list_faults`, `show_fault` | `show-cell`, `show-chain`, `get-fan-in`, `get-fan-out`, `trace-root`, `trace-path`, `list-faults`, `show-fault` |
 | Write a testbench of the patterns | `write_testbench` | `write-testbench` |
 | See a pattern as a waveform | `write_vcd`, `view_wave` | `write-vcd`, `view-wave` |
+| Add patterns to a campaign | `new_pattern`, `list_new_patterns`, `drop_new_pattern`, `commit_patterns` | `new-pattern`, `list-new-patterns`, `drop-new-pattern`, `commit-patterns` |
 | See why patterns miss a fault | `show_block` | `show-block` |
 | INTEST | `set_testmode intest`, `run_atpg -scan` | `intest` |
 | EXTEST | `set_testmode extest`, `run_atpg -scan` | `extest` |

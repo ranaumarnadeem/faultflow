@@ -4,7 +4,14 @@ import tkinter
 from pathlib import Path
 from typing import Any, Callable
 
-from faultflow.command_args import LOOK, WAVES, option_values, parse_tcl
+from faultflow.command_args import (
+    LOOK,
+    PATTERNS,
+    WAVES,
+    option_values,
+    parse_tcl,
+    true_or_false,
+)
 from faultflow.shell.errors import ShellError
 from faultflow.shell.help_text import (
     COMMAND_HELP,
@@ -64,6 +71,7 @@ class TclBridge:
             "rule_check": self._rule_check,
             **{name.replace("-", "_"): self._look(name) for name in LOOK},
             **{name.replace("-", "_"): self._wave(name) for name in WAVES},
+            **{name.replace("-", "_"): self._patterns(name) for name in PATTERNS},
             "cell_map": self._cell_map,
             "insert_tap": self._insert_tap,
             "project": self._project,
@@ -977,6 +985,7 @@ proc {name} {{args}} {{
                 flags.patterns,
                 flags.out,
                 overlap=not flags.no_overlap,
+                overwrite=flags.overwrite,
             )
         raise ShellError(
             "usage: project ?run? | project retarget -block NAME -out PATH | "
@@ -988,6 +997,12 @@ proc {name} {{args}} {{
     def _look(self, command: str) -> Callable[[list[str]], Any]:
         def run(args: list[str]) -> Any:
             return self.session.look(command, parse_tcl(command, args))
+
+        return run
+
+    def _patterns(self, command: str) -> Callable[[list[str]], Any]:
+        def run(args: list[str]) -> Any:
+            return self.session.patterns(command, parse_tcl(command, args))
 
         return run
 
@@ -1036,6 +1051,7 @@ proc {name} {{args}} {{
         overlap = True
         split = False
         chain_test = True
+        overwrite = append = False
         index = 0
         while index < len(args):
             key = args[index]
@@ -1048,6 +1064,12 @@ proc {name} {{args}} {{
             elif key == "-no_chain_test":
                 chain_test = False
                 index += 1
+            elif key == "-append":
+                append = True
+                index += 1
+            elif key == "-overwrite" and index + 1 < len(args):
+                overwrite = true_or_false(args[index + 1])
+                index += 2
             elif key == "-patterns" and index + 1 < len(args):
                 patterns = Path(args[index + 1])
                 index += 2
@@ -1063,7 +1085,8 @@ proc {name} {{args}} {{
         if patterns is None or output is None:
             raise ShellError(
                 "usage: write_patterns -patterns <file.json> -o <file.stil> "
-                "[-no_overlap] [-split] [-no_chain_test]",
+                "[-no_overlap] [-split] [-no_chain_test] "
+                "[-overwrite TRUE|FALSE] [-append]",
                 "CONFIG",
                 "INVALID_OPTION",
             )
@@ -1073,6 +1096,8 @@ proc {name} {{args}} {{
             overlap=overlap,
             split=split,
             chain_test=chain_test,
+            overwrite=overwrite,
+            append=append,
         )
 
     def _write_cnf(self, args: list[str]) -> Any:

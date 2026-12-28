@@ -115,6 +115,7 @@ def test_the_file_is_the_kept_patterns_and_works_on_the_cells(
 
 def _write(work: Path, stil: Path, *flags: str) -> int:
     given = ["--patterns", str(work / "patterns.json"), "-o", str(stil), *flags]
+    given += ["--overwrite", "TRUE"]
     return int(run_steps(work / "chip.ofs", ["write-patterns", *given])[0])
 
 

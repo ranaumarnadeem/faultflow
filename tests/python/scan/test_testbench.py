@@ -77,6 +77,7 @@ def design(
 
 def _write(work: Path, where: list[str], out: Path, *more: str) -> None:
     given = ["--patterns", str(work / "p.json"), "-o", str(out)]
+    given += ["--overwrite", "TRUE"]
     assert main(["write-testbench", *given, *more, *where]) == 0
 
 
@@ -270,6 +271,7 @@ def test_patterns_keep_their_numbers_and_what_is_refused(
     first = int(out.with_suffix(".dat").read_text(encoding="utf-8").split()[0], 16)
     assert first & 0xFFFFFFFF == 3
     base = ["write-testbench", "--patterns", str(work / "p.json")]
+    out = tmp_path / "new.v"
     for command, says in (
         ([*base, "-o", str(out), "--pattern", "999"], "no pattern 999"),
         ([*base, "-o", str(tmp_path / "tb.dat")], "name the Verilog file"),

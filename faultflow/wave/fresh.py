@@ -10,6 +10,7 @@ tester wouldn't see it with is dropped, and the solver asked for another."""
 from __future__ import annotations
 
 import json
+import random
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -26,6 +27,8 @@ from faultflow.wave.trace import TRANSITION, Fault
 
 # Solutions the full protocol may turn down before this gives up.
 TRIES = 8
+# Random ones tried for a fault on a scan flop's output.
+RANDOM_TRIES = 64
 _STORED = {"str": "sa0", "stf": "sa1"}
 
 
@@ -84,7 +87,7 @@ def _open_again(db_path: Path, fault_id: int) -> Iterator[Path]:
         yield path
 
 
-def _view(bench: ScanBench) -> tuple[Path, dict[str, Any], list[str]]:
+def view_of(bench: ScanBench) -> tuple[Path, dict[str, Any], list[str]]:
     """The campaign's ATPG view, its flops' ports and its inputs."""
     folder = bench.cfg.intermediate_dir
     view, ports = folder / "scan_atpg_view.json", folder / "scan_pseudo_port_map.json"
@@ -126,11 +129,27 @@ def _solved(
 ) -> dict[str, Any]:
     from faultflow.runner.progressive_atpg import pattern_key, transition_pattern_key
 
-    view, ports, inputs = _view(bench)
+    view, ports, inputs = view_of(bench)
     launched = fault.kind in TRANSITION
+
+    def shown(vector: dict[str, bool]) -> dict[str, Any] | None:
+        """The vector as a pattern, if the tester sees the fault with it. Resets are
+        held off, as the campaign holds them, unless it grades them."""
+        if not bench.cfg.fault_model.include_reset_faults:
+            held = {n: v for n, v in bench.resets.items() if n in vector}
+            vector = {**vector, **held}
+        found = _pattern(bench, vector, ports, manifest, launched)
+        bench.patterns.append(found)
+        try:
+            number = len(bench.patterns) - 1
+            seen = bench.play([number], (), fault, strobes=True)[4]
+        finally:
+            bench.patterns.pop()
+        return found if seen else None
+
     blocked: list[str] = []
+    result = "UNKNOWN"
     for _ in range(TRIES):
-        result = "UNKNOWN"
         for tier in sat_tiers(bench.cfg.atpg):
             solved = solve(
                 str(view),
@@ -145,35 +164,58 @@ def _solved(
             result = str(solved["result"])
             if result in ("SAT", "UNSAT"):
                 break
-        if result == "UNSAT" and not blocked:
-            if row["status"] == "redundant":
-                raise WaveError(
-                    f"{target.text}: no pattern can detect it, as the campaign proved"
-                )
-            raise WaveError(
-                f"{target.text}: the ATPG view finds no test, but the campaign says "
-                f"{row['status']}: the view is another run's; run the campaign again"
-            )
         if result != "SAT":
             break
         solution = solved["launch" if launched else "vector"]
         vector = {str(k): bool(v) for k, v in solution.items()}
-        found = _pattern(bench, vector, ports, manifest, launched)
-        bench.patterns.append(found)
-        number = len(bench.patterns) - 1
-        if bench.play([number], (), fault, strobes=True)[4]:
+        found = shown(vector)
+        if found is not None:
             return found
-        bench.patterns.pop()
         blocked.append(
             transition_pattern_key(vector, dict(solved["capture"]), inputs)
             if launched
             else pattern_key(vector, inputs)
         )
+    if _at_flop_output(bench, target):
+        # The chain shifts out through the fault, which the view doesn't model: it may
+        # be seen, or hidden, whatever the view says. The fault's number is the seed.
+        draw = random.Random(int(row["id"]))
+        for _ in range(RANDOM_TRIES):
+            found = shown({name: draw.random() < 0.5 for name in inputs})
+            if found is not None:
+                return found
+        raise WaveError(
+            f"{target.text}: neither ATPG nor {RANDOM_TRIES} random patterns give one "
+            "that shows it"
+        )
+    if result == "UNSAT" and not blocked:
+        if row["status"] == "detected":
+            raise WaveError(
+                f"{target.text}: the ATPG view finds no test, but the campaign detects "
+                "it: the view is another run's; run the campaign again"
+            )
+        when = (
+            "as the campaign proved"
+            if row["status"] == "redundant"
+            else "ATPG proves now; the campaign stopped at its limits before that"
+        )
+        raise WaveError(f"{target.text}: no pattern can detect it, {when}")
     tried = f", and {len(blocked)} it found don't show it" if blocked else ""
     raise WaveError(
         f"{target.text}: ATPG found no pattern within its limits ([atpg] "
         f"sat_conflict_schedule){tried}"
     )
+
+
+def _at_flop_output(bench: ScanBench, target: Target) -> bool:
+    """Whether the fault is on a scan flop's output net itself, not on a branch."""
+    place = target.place
+    if place is None or not target.site_key.endswith(":stem"):
+        return False
+    drivers = (
+        bench.graph.drivers.get(place.net, []) if isinstance(place.net, int) else []
+    )
+    return any(instance in bench.flops for instance, _ in drivers)
 
 
 def _pattern(
