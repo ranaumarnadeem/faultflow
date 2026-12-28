@@ -23,6 +23,10 @@ class Flag:
     option: str = ""
     # The command line's short form.
     short: str = ""
+    # An argument without a flag, which may be left out when `optional`.
+    positional: bool = False
+    optional: bool = False
+    default: Any = None
 
     @property
     def dest(self) -> str:
@@ -113,7 +117,85 @@ _TAP_FLAGS = (
     Flag("bsdl-entity", "The BSDL's entity name"),
 )
 
+_PLACE_HELP = (
+    "A cell (C12, or its netlist name), a pin (C12/Y), a net, a port bit, a fault site "
+    "key, or a fault's number"
+)
+_CHIP = Flag(
+    "chip", "On the composed chip, the decompressor and compactor included", switch=True
+)
+_JSON = Flag("json", "Print JSON", switch=True)
+_LIMIT = Flag("limit", "Rows shown at most (default: 50)", int, default=50)
+_THROUGH = Flag(
+    "through-ffs",
+    "Go on past flops and latches, by their data, enable, clear and preset",
+    switch=True,
+)
+_EXPAND = Flag(
+    "expand",
+    "Look inside a test block, such as TAP or DEC, instead of stopping at it "
+    "(repeatable)",
+    many=True,
+)
+_FAN = (
+    Flag("place", _PLACE_HELP, positional=True),
+    Flag("depth", "How many cells away to go (default: 1)", int),
+    Flag("all", "To the ends: ports, flops, constants, blackboxes", switch=True),
+    _THROUGH,
+    _EXPAND,
+    _LIMIT,
+    _CHIP,
+    _JSON,
+)
+# The commands that look around a design (faultflow.netlist.show).
+LOOK: dict[str, tuple[Flag, ...]] = {
+    "show-cell": (
+        Flag("cell", _PLACE_HELP + "; or TAP, DEC, ...", positional=True),
+        _CHIP,
+        _JSON,
+    ),
+    "show-chain": (
+        Flag(
+            "chain",
+            "chain0, wchain0; none: every chain",
+            positional=True,
+            optional=True,
+        ),
+        _CHIP,
+        _JSON,
+    ),
+    "get-fan-in": _FAN,
+    "get-fan-out": _FAN,
+    "trace-root": (_FAN[0], _THROUGH, _EXPAND, _LIMIT, _CHIP, _JSON),
+    "trace-path": (
+        Flag("start", _PLACE_HELP, positional=True),
+        Flag("to", "Where to, named the same way", positional=True),
+        Flag("max", "Paths shown at most, shortest first (default: 1)", int, default=1),
+        _THROUGH,
+        _CHIP,
+        _JSON,
+    ),
+    "list-faults": (
+        Flag(
+            "status",
+            "Only these",
+            choices=("detected", "undetected", "redundant", "possible", "excluded"),
+        ),
+        Flag("type", "Only these", choices=("sa0", "sa1", "str", "stf")),
+        Flag("at", "Only at cells, pins or nets that match (* and ? are wildcards)"),
+        Flag(
+            "campaign",
+            "Which campaign's (default: the latest)",
+            choices=("comb", "scan", "scan_transition", "scan_extest", "scan_bypass"),
+        ),
+        _LIMIT,
+        _JSON,
+    ),
+    "show-fault": (Flag("fault", "The fault's number", int, positional=True), _JSON),
+}
+
 FLAGS: dict[str, tuple[Flag, ...]] = {
+    **LOOK,
     "shell-coverage": (
         Flag("patterns", "Patterns an exported run wrote", Path, required=True),
         Flag("output", "The JSON report to write", Path, short="-o"),
@@ -220,6 +302,33 @@ FLAGS: dict[str, tuple[Flag, ...]] = {
 }
 
 
+LOOK_HELP = {
+    "show-cell": "Show a cell: its type, pins and what they connect to",
+    "show-chain": "Show a scan chain's flops in shift order, or list the chains",
+    "get-fan-in": "Show what drives a cell, pin or net",
+    "get-fan-out": "Show what a cell, pin or net drives",
+    "trace-root": "Show where a signal starts: ports, flops, constants, blackboxes",
+    "trace-path": "Show the cells between two places",
+    "list-faults": "List a campaign's faults",
+    "show-fault": "Show one fault: where it is, and what became of it",
+}
+_LOOK_EXAMPLES = {
+    "show-cell": "C12",
+    "show-chain": "chain0",
+    "get-fan-in": "C12/A -depth 3",
+    "get-fan-out": "FF7/Q -all",
+    "trace-root": "FF7/D",
+    "trace-path": "{data[3]} FF7 -max 3",
+    "list-faults": "-status undetected -at C12*",
+    "show-fault": "1234",
+}
+
+
+def look_example(command: str) -> str:
+    """A Tcl command of :data:`LOOK`, as its help shows it."""
+    return f"{command.replace('-', '_')} {_LOOK_EXAMPLES[command]}"
+
+
 def add_flags(
     parser: argparse.ArgumentParser, command: str, *, tcl: bool = False
 ) -> None:
@@ -228,11 +337,21 @@ def add_flags(
         names = [f"-{flag.dest}"] if tcl else [f"--{flag.name}"]
         if flag.short and flag.short not in names:
             names.insert(0, flag.short)
+        if flag.positional:
+            parser.add_argument(
+                flag.dest,
+                metavar=flag.dest.upper(),
+                help=flag.help,
+                type=flag.type,
+                nargs="?" if flag.optional else None,
+            )
+            continue
         kwargs: dict[str, Any] = {"dest": flag.dest, "help": flag.help}
         if flag.switch:
             kwargs["action"] = "store_true"
         else:
             kwargs.update(type=flag.type, choices=flag.choices, required=flag.required)
+            kwargs["default"] = flag.default
             if flag.many:
                 kwargs.update(action="append", default=[])
         parser.add_argument(*names, **kwargs)

@@ -19,11 +19,13 @@ from faultflow.netlist.cell_names import (
     name_cells,
     store,
 )
+from faultflow.netlist.graph import NetlistGraph
 from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.stitch import _lookup_cell
 from faultflow.scan.tester_program import Chip
 
 log = logging.getLogger(__name__)
+_GRAPHS: dict[tuple[Any, ...], NetlistGraph] = {}
 
 
 def _top(path: Path, top: str) -> dict[str, Any]:
@@ -46,6 +48,75 @@ def _tails(
     return nets
 
 
+def design_graph(
+    conn: sqlite3.Connection,
+    cfg: FaultflowConfig,
+    netlist: Path,
+    *,
+    synthesized: Path | None = None,
+    chip: Chip | None = None,
+    manifest: Mapping[str, Any] | None = None,
+) -> NetlistGraph:
+    """:func:`design_names`' netlist, indexed. The last two are kept: a shell session
+    asks for the same one again and again."""
+    stat = netlist.stat()
+    chains = (manifest or {}).get("chains", [])
+    key = (
+        str(netlist.resolve()),
+        stat.st_mtime_ns,
+        stat.st_size,
+        _basis(cfg, synthesized, chip, manifest),
+        json.dumps([chain.get("cells", []) for chain in chains]),
+    )
+    if key not in _GRAPHS:
+        names = design_names(
+            conn,
+            cfg,
+            netlist,
+            synthesized=synthesized,
+            chip=chip,
+            manifest=manifest,
+        )
+        cell_map = json.loads(resolve_scan_cell_map(cfg).read_text(encoding="utf-8"))
+        while len(_GRAPHS) > 1:
+            del _GRAPHS[next(iter(_GRAPHS))]
+        _GRAPHS[key] = NetlistGraph(
+            _top(netlist, chip.top if chip else cfg.top),
+            cell_map,
+            names,
+            chains=chains,
+            core_prefix=chip.instance_prefix if chip else "",
+        )
+    return _GRAPHS[key]
+
+
+def _basis(
+    cfg: FaultflowConfig,
+    synthesized: Path | None,
+    chip: Chip | None,
+    manifest: Mapping[str, Any] | None,
+) -> str:
+    from faultflow.runner.runner import _hash_file
+
+    instances_from = cfg.autombist_manifest
+    return basis_of(
+        cfg.top,
+        _hash_file(synthesized) if synthesized else "",
+        _hash_file(cfg.cell_lib),
+        sorted(cfg.blackbox_instances),
+        _hash_file(instances_from) if instances_from else "",
+        [chip.top, chip.instance_prefix] if chip else [],
+        (
+            [
+                chain.get("cells", [])[-1:]
+                for chain in (manifest or {}).get("chains", [])
+            ]
+            if chip
+            else []
+        ),
+    )
+
+
 def design_names(
     conn: sqlite3.Connection,
     cfg: FaultflowConfig,
@@ -63,15 +134,7 @@ def design_names(
 
     netlist_hash = _hash_file(netlist)
     instances_from = cfg.autombist_manifest
-    basis = basis_of(
-        cfg.top,
-        _hash_file(synthesized) if synthesized else "",
-        _hash_file(cfg.cell_lib),
-        sorted(cfg.blackbox_instances),
-        _hash_file(instances_from) if instances_from else "",
-        [chip.top, chip.instance_prefix] if chip else [],
-        [chain.get("cells", [])[-1:] for chain in (manifest or {}).get("chains", [])],
-    )
+    basis = _basis(cfg, synthesized, chip, manifest)
     stored = load(conn, netlist_hash, basis)
     if stored is not None:
         return CellNames(stored)

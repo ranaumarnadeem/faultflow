@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -28,6 +29,7 @@ from faultflow.config import (
     with_options,
 )
 from faultflow.project.profiles import TechnologyProfile, get_profile
+from faultflow.netlist.graph import NetlistLookupError
 from faultflow.service import ArtifactPolicy, FlowService, OperationResult
 from faultflow.shell.errors import ShellError, precondition, unsupported
 
@@ -895,6 +897,12 @@ class ProjectSession:
             self.options = before
             self.checkpoint()
             raise
+
+    def look(self, command: str, args: argparse.Namespace) -> OperationResult:
+        try:
+            return self.service.look(self.materialize_config(), command, args)
+        except NetlistLookupError as exc:
+            raise ShellError(str(exc), "INPUT", "NOT_FOUND") from exc
 
     def shell_coverage(self, patterns: Path, output: Path | None) -> OperationResult:
         return self.service.shell_coverage(self.materialize_config(), patterns, output)

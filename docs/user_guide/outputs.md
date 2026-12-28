@@ -214,7 +214,8 @@ its tag in front (`DEC` and `CMP`, the decompressor and compactor; `TAP`, `IJ` a
 the TAP, its IJTAG network and boundary register; `WSP`; `MB`, memory BIST), as in
 `TAP_FF3`, and a wrapper boundary cell has one name for its mux, gate and flop, `WI5` on
 an input and `WO5` on an output. A netlist with names of its own like `C12` gets `C_12`
-instead. No command shows these names yet.
+instead. The commands that [look around the netlist](tcl_shell.md#look-around) take and
+show these names.
 
 ```{warning}
 The database uses the default (rollback) SQLite journal mode, not WAL. WAL is not

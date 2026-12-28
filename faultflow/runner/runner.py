@@ -14,7 +14,16 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Mapping, NamedTuple, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterator,
+    Mapping,
+    NamedTuple,
+    Sequence,
+    TypeVar,
+)
 
 from faultflow.atpg import (
     PatternError,
@@ -49,7 +58,8 @@ from faultflow.db import (
     summary,
 )
 from faultflow.netlist.cell_names import CellNames
-from faultflow.netlist.design import design_names
+from faultflow.netlist.design import design_graph, design_names
+from faultflow.netlist.graph import NetlistGraph
 from faultflow.reporter import write_reports
 from faultflow.scan import (
     ScanError,
@@ -636,6 +646,9 @@ def _load_core() -> Any | None:
         sys.path[:] = old_path
 
 
+_Named = TypeVar("_Named", CellNames, NetlistGraph)
+
+
 class Runner:
     def __init__(self, cfg: FaultflowConfig):
         self.cfg = cfg
@@ -1008,21 +1021,32 @@ class Runner:
         """The short names (faultflow.netlist.cell_names) of the design's cells: the
         scanned netlist's once there is one, else the synthesized one's. ``chip``: of
         the netlist a tester connects to, the decompressor and compactor included."""
+        return self._named(design_names, chip)
+
+    def netlist_graph(self, *, chip: bool = False) -> NetlistGraph:
+        """The netlist :meth:`cell_names` names, to trace signals in."""
+        return self._named(design_graph, chip)
+
+    def _named(self, make: Callable[..., _Named], chip: bool) -> _Named:
         synthesized = self._existing_json_netlist()
         path = self._scan_manifest_path()
         with self._db() as conn:
             if not path.exists():
                 if synthesized is None:
                     raise RunnerError("no netlist yet: run `synth` first")
-                return design_names(
-                    conn, self.cfg, synthesized, synthesized=synthesized
-                )
+                return make(conn, self.cfg, synthesized, synthesized=synthesized)
             manifest = load_manifest(path)
             whole = chip_of(manifest) if chip else None
             if whole is None or not whole.instance_prefix or whole.json_path is None:
                 generic = Path(str(manifest["generic_json"]))
-                return design_names(conn, self.cfg, generic, synthesized=synthesized)
-            return design_names(
+                return make(
+                    conn,
+                    self.cfg,
+                    generic,
+                    synthesized=synthesized,
+                    manifest=manifest,
+                )
+            return make(
                 conn,
                 self.cfg,
                 whole.json_path,

@@ -129,6 +129,30 @@ See [Test-point insertion](testpoints.md) for the full workflow.
 | `rule_check [-strict] [-advisory]` | Run the DFT structural rules; a blocking violation is an error |
 | `shell_coverage -patterns PATH [-o PATH]` | Grade the decompressor's and compactor's own faults by exported patterns |
 
+### Look around
+
+See what is in the netlist, without opening it. A cell goes by a short name, `C12` for a gate or
+`FF7` for a flip-flop (see [`cell_names`](outputs.md#faultflowsqlite)), or by the netlist's own,
+and so does a pin: `C12/Y`. A net, a port bit, a fault's number and a fault site key do as well.
+Write a bus bit in braces, `{data[3]}`, since Tcl runs what brackets hold.
+
+| Command | What it does |
+|---|---|
+| `show_cell PLACE` | A cell's type, block, scan chain, and each pin's role, net and other end. `show_cell TAP` sums up a test block |
+| `show_chain [CHAIN]` | A scan chain's flops in shift order (`chain0`, or `wchain0` for a wrapper chain); without a name, the chains |
+| `get_fan_in PLACE [-depth N] [-all]` | What drives it, `N` cells back (1 by default), or back to the ends |
+| `get_fan_out PLACE [-depth N] [-all]` | What it drives |
+| `trace_root PLACE` | Only where it starts: ports, flops, constants, blackboxes |
+| `trace_path FROM TO [-max N]` | The cells between two places, shortest path first |
+| `list_faults [-status S] [-type T] [-at GLOB]` | The latest campaign's faults (`-campaign` picks another), 50 unless `-limit` says more |
+| `show_fault ID` | One fault: its place, status, exclusion, and the vector that first found it |
+
+A trace stops at a flop, a latch, a port, a constant and a blackbox. `-through_ffs` goes on past
+flops and latches by their data, enable, clear and preset pins, never by the clock or the scan
+path. A test block FaultFlow added (`TAP`, `DEC`, ...) is one box in a trace; `-expand TAP` looks
+inside. `-chip` works on the composed chip, its decompressor and compactor included, and `-json`
+gives the result as JSON.
+
 ### Output
 
 | Command | Summary |

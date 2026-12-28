@@ -4,7 +4,7 @@ import tkinter
 from pathlib import Path
 from typing import Any, Callable
 
-from faultflow.command_args import option_values, parse_tcl
+from faultflow.command_args import LOOK, option_values, parse_tcl
 from faultflow.shell.errors import ShellError
 from faultflow.shell.help_text import (
     COMMAND_HELP,
@@ -61,6 +61,7 @@ class TclBridge:
             "scan_compact": self._scan_compact,
             "shell_coverage": self._shell_coverage,
             "rule_check": self._rule_check,
+            **{name.replace("-", "_"): self._look(name) for name in LOOK},
             "cell_map": self._cell_map,
             "insert_tap": self._insert_tap,
             "project": self._project,
@@ -974,6 +975,12 @@ proc {name} {{args}} {{
             "CONFIG",
             "INVALID_OPTION",
         )
+
+    def _look(self, command: str) -> Callable[[list[str]], Any]:
+        def run(args: list[str]) -> Any:
+            return self.session.look(command, parse_tcl(command, args))
+
+        return run
 
     def _project_editor(self, command: str) -> Callable[[list[str]], Any]:
         def edit(args: list[str]) -> str:

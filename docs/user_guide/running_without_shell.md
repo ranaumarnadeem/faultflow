@@ -538,6 +538,22 @@ counts, the detected count, the percentage and the undetected faults. The count 
 own: it adds nothing to a campaign's denominator or verdicts. A chip with neither
 decompressor nor compactor has no shell and is refused.
 
+## `show-cell`, `get-fan-in` and the like
+
+```
+python3 ff.py show-cell C12 --top <top> -c config.ofs
+python3 ff.py get-fan-in C12/A --depth 3 --top <top> -c config.ofs
+python3 ff.py trace-root FF7/D --top <top> -c config.ofs
+python3 ff.py list-faults --status undetected --at "C12*" --top <top> -c config.ofs
+```
+
+They look around the scanned netlist, or the synthesized one before `scan`, and change nothing in
+the campaign. The commands are `show-cell`, `show-chain`, `get-fan-in`, `get-fan-out`,
+`trace-root`, `trace-path`, `list-faults` and `show-fault`; the
+[shell's](tcl_shell.md#look-around) take the same arguments, and that page says how to name a
+place. `--json` prints JSON for a script. Each call reads the netlist again, so on a large design
+the shell, which keeps it, is quicker.
+
 ## `write-cnf`
 
 ```bash
@@ -1020,6 +1036,7 @@ single dash and underscores: `--ring-width 16` is `-ring_width 16`.
 | Scan compression | `scan_compress` | `scan-compress` |
 | Response compaction | `scan_compact` | `scan-compact` |
 | Grade the compression logic itself | `shell_coverage` | `shell-coverage` |
+| Look around the netlist | `show_cell`, `show_chain`, `get_fan_in`, `get_fan_out`, `trace_root`, `trace_path`, `list_faults`, `show_fault` | `show-cell`, `show-chain`, `get-fan-in`, `get-fan-out`, `trace-root`, `trace-path`, `list-faults`, `show-fault` |
 | INTEST | `set_testmode intest`, `run_atpg -scan` | `intest` |
 | EXTEST | `set_testmode extest`, `run_atpg -scan` | `extest` |
 | TAP, IJTAG controls, boundary scan | `insert_tap` | `insert-tap` |

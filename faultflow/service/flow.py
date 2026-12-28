@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 from enum import Enum
 import json
 import logging
@@ -15,6 +16,7 @@ from faultflow.db import (
     latest_campaign_id,
     summary,
 )
+from faultflow.netlist.show import look
 from faultflow.project.profiles import profile_for_config
 from faultflow.reporter.unified import write_unified_report
 from faultflow.runner import Runner
@@ -209,6 +211,12 @@ class FlowService:
             runner.write_patterns(patterns, output, overlap=overlap, split=split)
         )
         return OperationResult("write-patterns", cfg.top, message)
+
+    def look(
+        self, cfg: FaultflowConfig, command: str, args: argparse.Namespace
+    ) -> OperationResult:
+        """A command that looks around the design (faultflow.netlist.show)."""
+        return OperationResult(command, cfg.top, look(cfg, command, args))
 
     def shell_coverage(
         self, cfg: FaultflowConfig, patterns: Path, output: Path | None = None

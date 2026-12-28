@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from faultflow.command_args import (
+    LOOK,
+    LOOK_HELP,
     add_flags,
     describe_options,
     option_values,
@@ -785,6 +787,11 @@ def _parser() -> argparse.ArgumentParser:
     add_tp.add_argument("--metric", help="The testability measure ([testpoint] metric)")
     add_tp.add_argument("--threshold", type=int, help="[testpoint] threshold")
     add_tp.add_argument("--max-points", type=int, help="[testpoint] max_points")
+    for name, what in LOOK_HELP.items():
+        looking = sub.add_parser(name, help=what)
+        add_common(looking)
+        add_flags(looking, name)
+
     reject_tp = sub.add_parser("reject-tp", help="Drop the last add-tp")
     add_common(reject_tp)
 
@@ -1194,6 +1201,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "reject-tp":
             message, netlist = service.reject_test_points(cfg.output_dir)
             print(f"{message}: {netlist}")
+        elif args.command in LOOK:
+            print(service.look(cfg, args.command, args).message)
         elif args.command == "shell-coverage":
             print(service.shell_coverage(cfg, args.patterns, args.output).message)
         elif args.command == "write-patterns":

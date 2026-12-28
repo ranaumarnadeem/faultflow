@@ -25,7 +25,7 @@ tests/
 │   ├── soc_v2_fixtures.py    A 2-block wrapped SoC project (faultflow_project_v2)
 │   ├── db_v3_helpers.py      Database schema helpers
 │   ├── preflight_fixtures.py Reconvergent netlist + a fake OpenTestability preflight
-│   ├── netlist/              Short names for a netlist's cells
+│   ├── netlist/              Short names for a netlist's cells, and tracing in it
 │   ├── scan_replay.py        Replays exported scan patterns on the sky130 cell models
 │   ├── stil_expand.py        Expands the STIL write-patterns writes back into cycles
 │   │

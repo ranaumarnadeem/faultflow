@@ -62,6 +62,10 @@ Implemented today:
 - **Scan pattern export**: JSON (`sim --scan --export-patterns`) and STIL (IEEE 1450,
   `write-patterns`), with each load overlapping the previous unload by default. Every
   exported flow is replayed on the sky130 cell models in the test suite.
+- **Looking around a design** (`show_cell`, `get_fan_in`, `get_fan_out`, `trace_root`,
+  `trace_path`, `show_chain`, `list_faults`, `show_fault`): short names for cells (`C12`, `FF7`),
+  what drives a signal and what it drives, and what became of a fault, in the shell and from
+  `ff.py`.
 - **Per-fault CNF export** (`write-cnf`): the CNF native ATPG solves for one fault, as
   DIMACS with a JSON variable map, for other solvers and proof checkers.
 - **Scan-cell techmap verification** (`write_netlist -scan -techmap -verify`): the

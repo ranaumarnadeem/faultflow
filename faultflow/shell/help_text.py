@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from faultflow.command_args import tcl_usage
+from faultflow.command_args import LOOK_HELP, look_example, tcl_usage
 
 
 @dataclass(frozen=True)
@@ -320,6 +320,19 @@ COMMAND_HELP = {
         "Patterns run_atpg -scan -export-patterns wrote.",
         "shell_coverage -patterns p.json",
     ),
+    **{
+        name.replace("-", "_"): CommandHelp(
+            "Look around",
+            tcl_usage(name),
+            what,
+            "Cells go by a short name (C12 a gate, FF7 a flop) or the netlist's own; "
+            "write a bus bit in braces, {data[3]}. ff.py "
+            f"{name} takes the same, with --.",
+            "A synthesized design" + ("; a campaign." if "fault" in name else "."),
+            look_example(name),
+        )
+        for name, what in LOOK_HELP.items()
+    },
     "rule_check": CommandHelp(
         "Run",
         tcl_usage("rule-check"),
@@ -670,6 +683,7 @@ CATEGORY_ORDER = (
     "Test Point",
     "Scan",
     "Run",
+    "Look around",
     "Output",
     "Options",
     "Session",
