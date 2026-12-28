@@ -156,6 +156,39 @@ def test_a_pattern_neither_model_needs_goes(
             assert count == kept[0] > 0
 
 
+@pytest.mark.integration
+def test_the_patterns_the_others_make_spare_go(
+    tmp_path: Path, core: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GIVEN a run whose passes before the last keep every pattern that shows a fault
+    THEN the last drops the spare ones, neither model loses a fault, and a one-clock
+    pattern left shows a stuck-at no two-clock one does."""
+    from faultflow.scan import joint_compaction as joint
+
+    kept_by = joint._kept
+    before: list[int] = []
+
+    def all_kept(graded: Any, pool: Any, order: Any = None) -> dict[int, set[int]]:
+        if order is not None:
+            return kept_by(graded, pool, order)
+        ids = {*graded.transitions, *graded.stuck_ats}
+        found = {i: graded.credited(*p, ids) for i, p in enumerate(pool)}
+        before.append(sum(bool(ids) for ids in found.values()))
+        return {i: ids for i, ids in found.items() if ids}
+
+    monkeypatch.setattr(joint, "_kept", all_kept)
+    c = finished_campaign(
+        tmp_path, monkeypatch, core, "one load each", BOTH, _options("dynamic")
+    )
+    db = tmp_path / c.cfg.db_path
+    two_clock, one_clock = _kinds(db)
+    assert 0 < one_clock < two_clock + one_clock < before[0]
+    _check(core, tmp_path, c)
+    launches = [p for p in patterns(db, "scan") if p[0]]
+    left = {r.fault_id for r in not_shown(core, c, db, "scan", launches)}
+    assert one_clock <= len(left)
+
+
 def _graded(core: Any, c: Campaign, transitions: dict[int, Any], stuck_ats: Any) -> Any:
     from faultflow.scan.joint_compaction import Patterns
 

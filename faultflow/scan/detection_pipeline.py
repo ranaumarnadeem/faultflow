@@ -4943,7 +4943,7 @@ def compact_run_scan_transition(
         )
         if len(with_merged) < len(kept_indices):
             kept_indices = with_merged
-        kept_indices = _drop_spares(select, kept_indices)
+        kept_indices, _ = _drop_spares(select, kept_indices)
     if kept_out is not None:
         kept_out[:] = kept_indices
     if launches_out is not None:

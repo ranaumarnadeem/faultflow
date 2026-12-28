@@ -271,17 +271,21 @@ def _insert_compacted_run(
 def _drop_spares(
     select: Callable[[list[int]], tuple[list[int], dict[int, set[int]]]],
     kept: list[int],
-) -> list[int]:
+    last: Callable[[int], bool] = lambda index: False,
+) -> tuple[list[int], dict[int, set[int]]]:
     """The ``kept`` patterns of a reverse pass without those the others make spare:
     ``select`` keeps the set again from them alone, in forward order -- a pattern an
     earlier one, chosen after it, made spare goes --, then with the one kept for the
-    most targets first. ``select(order)`` -> (the kept indices, sorted; what each is
-    kept for), the first of ``order`` first. Every target one of ``kept`` keeps is
-    kept again, by the same grade."""
+    most targets first, the ``last`` ones after the others: only for what those leave.
+    Returns ``select``'s answer: ``select(order)`` -> (the kept indices, sorted; what
+    each is kept for), the first of ``order`` first. Every target one of ``kept`` keeps
+    is kept again, by the same grade."""
     fewer, kept_for = select(kept)
-    fewer, _ = select(sorted(fewer, key=lambda i: (-len(kept_for.get(i, ())), i)))
+    fewer, kept_for = select(
+        sorted(fewer, key=lambda i: (last(i), -len(kept_for.get(i, ())), i))
+    )
     log.info("compact  spare patterns: %d -> %d", len(kept), len(fewer))
-    return fewer
+    return fewer, kept_for
 
 
 def _merged_vectors(
@@ -476,7 +480,7 @@ def compact_run(
         )
         if len(with_merged) < len(kept_indices):
             kept_indices = with_merged
-        kept_indices = _drop_spares(select, kept_indices)
+        kept_indices, _ = _drop_spares(select, kept_indices)
     kept_vectors = [candidates[i] for i in kept_indices]
     if kept_out is not None:
         kept_out[:] = kept_indices

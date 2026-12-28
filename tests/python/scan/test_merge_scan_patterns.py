@@ -257,11 +257,11 @@ def test_a_pattern_the_later_choices_made_spare_is_dropped() -> None:
 
     kept, _ = select([3, 2, 1, 0])
     assert kept == [0, 1, 2, 3]
-    assert _drop_spares(select, kept) == [0, 1]
+    assert _drop_spares(select, kept) == ([0, 1], {0: {5}, 1: {1, 2, 3, 4}})
     # Forward keeps all three; with 0 and 2 first, 1 is spare.
     shows = {0: {1, 2}, 1: {1, 3}, 2: {2, 3, 4, 5}}
     assert select([2, 1, 0])[0] == [1, 2]
-    assert _drop_spares(select, [0, 1, 2]) == [0, 2]
+    assert _drop_spares(select, [0, 1, 2])[0] == [0, 2]
 
 
 def test_a_merged_pattern_follows_the_kept_ones_in_the_export(tmp_path: Path) -> None:

@@ -167,7 +167,8 @@ a transition run need between them, and loses no fault either would detect:
    extra clock hides the fault;
 4. the patterns of both are compacted together: one goes only if neither model needs it.
    With `[atpg] compaction = dynamic`, patterns with a launch merge with each other, and
-   the ones without with each other.
+   the ones without with each other; then the patterns the others make spare are
+   dropped.
 
 So the set has two kinds of pattern. A `two_clock` pattern is load, launch, capture,
 unload, and tests both models. A `one_clock` pattern is load, capture, unload, and is
@@ -312,7 +313,7 @@ JTAG and WSP combined numbers count definite detections only.
 | `sat_timeout_schedule` | comma list | `2,10,60` | The wall-clock schedule (load-dependent, so a run may not reproduce): escalating per-fault SAT timeout, smallest tier first. Setting it, or `sat_conflict_limit`, selects the wall clock; setting either beside `sat_conflict_schedule` is an error. Empty uses the fixed `sat_timeout_seconds` for every fault |
 | `sat_conflict_limit` | int | `100000` | With the wall-clock schedule, the CaDiCaL conflict limit of every tier |
 | `sat_timeout_seconds` | int | `10` | Per-fault SAT timeout when `sat_timeout_schedule` is empty, and the timeout of `write-cnf`'s one solve |
-| `compaction` | `none`, `reverse`, `dynamic` | `reverse` | Test-set compaction after ATPG. `reverse` is reverse-order, fault-sim-verified static compaction (coverage-preserving); `dynamic` is sim-verified cube-packing: patterns whose needed inputs agree become one, then the patterns the others make spare are dropped (not yet in a run for both fault models). On a scan run it merges stuck-at and launch-on-capture transition patterns loaded without a decompressor; launch-on-shift and compressed runs are cut in reverse order, with a warning. A scan run's exported patterns (`--export-patterns`) are the ones compaction kept |
+| `compaction` | `none`, `reverse`, `dynamic` | `reverse` | Test-set compaction after ATPG. `reverse` is reverse-order, fault-sim-verified static compaction (coverage-preserving); `dynamic` is sim-verified cube-packing: patterns whose needed inputs agree become one, then the patterns the others make spare are dropped. On a scan run it merges stuck-at and launch-on-capture transition patterns loaded without a decompressor; launch-on-shift and compressed runs are cut in reverse order, with a warning. A scan run's exported patterns (`--export-patterns`) are the ones compaction kept |
 | `fault_drop_sat` | bool | `true` | Fault-simulate an accepted SAT vector against *all* remaining faults, not just the target fault, so incidental "fallout" detections are dropped too |
 | `cone_restrict` | bool | `true` | Restrict each fault's CNF to its structural cone of influence |
 | `incremental_sat` | bool | `false` | Use incremental-SAT (IFC) solving, one observable cone at a time |

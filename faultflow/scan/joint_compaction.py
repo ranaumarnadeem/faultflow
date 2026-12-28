@@ -9,7 +9,8 @@ do, so a one-clock pattern is kept only for what they all leave.
 
 Dynamic compaction then merges the kept patterns whose needed inputs agree, each kind
 with its own, and the same pass keeps the set again from the merged patterns and the
-ones before: whatever merging lost, a pattern from before gives back."""
+ones before: whatever merging lost, a pattern from before gives back. Last, the patterns
+the others make spare go (runner.compaction._drop_spares)."""
 
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ from faultflow.config import resolve_sim_threads
 from faultflow.db import connect
 from faultflow.runner.compaction import (
     QStemCredit,
+    _drop_spares,
     _insert_compacted_run,
     _order_cubes,
     _pack_cubes,
@@ -324,9 +326,12 @@ class Patterns:
         ]
 
 
-def _kept(graded: Patterns, patterns: Sequence[Pattern]) -> dict[int, set[int]]:
-    """The patterns the reverse pass keeps, by their index, and the faults each is kept
-    for."""
+def _kept(
+    graded: Patterns, patterns: Sequence[Pattern], order: Iterable[int] | None = None
+) -> dict[int, set[int]]:
+    """The patterns kept going through them in ``order``, else from the last, by their
+    index, and the faults each is kept for."""
+    order = range(len(patterns) - 1, -1, -1) if order is None else list(order)
     remaining = {*graded.transitions, *graded.stuck_ats}
     kept: dict[int, set[int]] = {}
 
@@ -336,14 +341,13 @@ def _kept(graded: Patterns, patterns: Sequence[Pattern]) -> dict[int, set[int]]:
             kept.setdefault(index, set()).update(found)
             remaining -= found
 
-    for index in range(len(patterns) - 1, -1, -1):
+    for index in order:
         if not remaining:
             break
         keep(index, graded.credited(*patterns[index], remaining) & remaining)
     # A transition fault the view shows on no pattern (at a flop's output, it can be):
-    # by a kept pattern if the protocol shows it on one, else by the latest other.
-    latest = range(len(patterns) - 1, -1, -1)
-    for index in sorted(latest, key=lambda i: i not in kept):
+    # by a kept pattern if the protocol shows it on one, else by the first other.
+    for index in sorted(order, key=lambda i: i not in kept):
         if not remaining:
             break
         if patterns[index].two_clock:
@@ -480,6 +484,15 @@ def compact_both(
         log.info("compact  merging: %d -> %d patterns", len(kept), len(with_merged))
         if len(with_merged) < len(kept):
             patterns, kept = candidates, with_merged
+
+        def select(indices: list[int]) -> tuple[list[int], dict[int, set[int]]]:
+            found = _kept(graded, patterns, indices)
+            return sorted(found), found
+
+        # The one-clock ones last here too.
+        _, kept = _drop_spares(
+            select, sorted(kept), last=lambda i: not patterns[i].two_clock
+        )
 
     after = []
     for run, own in zip((transition, stuck_at), rows):
