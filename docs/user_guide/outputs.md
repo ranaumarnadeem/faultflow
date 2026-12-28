@@ -206,6 +206,16 @@ it. `ff.py jtag` keeps its grades in side tables (`jtag_runs`, `jtag_detections`
 `jtag_possible`, `jtag_mbist`), keyed to the scan campaign's fault rows: a new scan
 campaign has new fault rows, so an older JTAG grade simply stops applying.
 
+`cell_names` holds a short name for every cell of a netlist, keyed by the netlist file's
+hash: `C12` for the gate the netlist calls `_1234_`, `FF7` for a flip-flop, `L` for a
+latch, `CG` for a clock gate, `BB` for a blackbox. The design's cells keep their names
+when scan insertion, a wrapper or compression adds others. An added block's cells have
+its tag in front (`DEC` and `CMP`, the decompressor and compactor; `TAP`, `IJ` and `BS`,
+the TAP, its IJTAG network and boundary register; `WSP`; `MB`, memory BIST), as in
+`TAP_FF3`, and a wrapper boundary cell has one name for its mux, gate and flop, `WI5` on
+an input and `WO5` on an output. A netlist with names of its own like `C12` gets `C_12`
+instead. No command shows these names yet.
+
 ```{warning}
 The database uses the default (rollback) SQLite journal mode, not WAL. WAL is not
 reliable on a Windows drive mounted into WSL (`/mnt/c/...`), so do not switch it on

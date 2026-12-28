@@ -48,6 +48,8 @@ from faultflow.db import (
     latest_campaign_id,
     summary,
 )
+from faultflow.netlist.cell_names import CellNames
+from faultflow.netlist.design import design_names
 from faultflow.reporter import write_reports
 from faultflow.scan import (
     ScanError,
@@ -1001,6 +1003,33 @@ class Runner:
             if path.exists():
                 return path
         return None
+
+    def cell_names(self, *, chip: bool = False) -> CellNames:
+        """The short names (faultflow.netlist.cell_names) of the design's cells: the
+        scanned netlist's once there is one, else the synthesized one's. ``chip``: of
+        the netlist a tester connects to, the decompressor and compactor included."""
+        synthesized = self._existing_json_netlist()
+        path = self._scan_manifest_path()
+        with self._db() as conn:
+            if not path.exists():
+                if synthesized is None:
+                    raise RunnerError("no netlist yet: run `synth` first")
+                return design_names(
+                    conn, self.cfg, synthesized, synthesized=synthesized
+                )
+            manifest = load_manifest(path)
+            whole = chip_of(manifest) if chip else None
+            if whole is None or not whole.instance_prefix or whole.json_path is None:
+                generic = Path(str(manifest["generic_json"]))
+                return design_names(conn, self.cfg, generic, synthesized=synthesized)
+            return design_names(
+                conn,
+                self.cfg,
+                whole.json_path,
+                synthesized=synthesized,
+                chip=whole,
+                manifest=manifest,
+            )
 
     def _find_netlist(self) -> Path:
         if self.cfg.netlist.suffix in {".v", ".sv"}:

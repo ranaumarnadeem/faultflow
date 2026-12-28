@@ -206,6 +206,23 @@ CREATE TABLE IF NOT EXISTS scan_exports (
     PRIMARY KEY (campaign_id, path),
     FOREIGN KEY (campaign_id) REFERENCES campaigns(id)
 );
+
+-- Short names for a netlist's cells (faultflow.netlist.cell_names), one row a cell:
+-- C12 for _1234_, as a branch fault's site key names it. Keyed by the netlist file's
+-- hash, not by a campaign, whose fault ids change while the cells don't. ``basis``: a
+-- digest of what else the names depend on; rows with another are made again.
+-- Python-managed side table; idempotent CREATE.
+CREATE TABLE IF NOT EXISTS cell_names (
+    netlist_hash TEXT NOT NULL,
+    basis TEXT NOT NULL,
+    instance TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    cell_type TEXT NOT NULL,
+    block TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (netlist_hash, instance)
+);
 """
 
 
@@ -220,6 +237,8 @@ CREATE INDEX IF NOT EXISTS idx_faults_campaign_site
     ON faults(campaign_id, fault_site_key);
 CREATE INDEX IF NOT EXISTS idx_fault_detections_fault
     ON fault_detections(fault_id);
+CREATE INDEX IF NOT EXISTS idx_cell_names_name
+    ON cell_names(netlist_hash, name);
 """
 
 
@@ -325,6 +344,7 @@ _SCHEMA_INDEX_NAMES = (
     "idx_faults_campaign_status",
     "idx_faults_campaign_site",
     "idx_fault_detections_fault",
+    "idx_cell_names_name",
 )
 
 
@@ -354,6 +374,7 @@ _SCHEMA_TABLE_NAMES = (
     "fault_sat_outcome",
     "reconvergent_stems",
     "scan_exports",
+    "cell_names",
 )
 
 
