@@ -533,6 +533,43 @@ and an independent STIL parser, Semi-ATE-STIL, reads every file it writes. Versi
 0.3.2 of that parser crashes on a chip with one data input, at `"_pi" = #`; the tests
 read such a file past that one crash.
 
+## `write-testbench`
+
+```bash
+python3 ff.py write-testbench --top <top> -c config.ofs --patterns patterns.json -o tb.v
+sh tb.sh
+```
+
+The same tester cycles as a Verilog testbench, chain test included: it drives the chip's pins,
+compares every bit the STIL compares, at the STIL's times, prints each wrong one, and ends in a
+line `PASS` or `FAIL`:
+
+```
+MISMATCH pattern 12 capture, cycle 340, any: expected 1, got 0
+FAIL: 1 of 9120 compares wrong
+```
+
+| File | Holds |
+|---|---|
+| `tb.v` | The testbench, module `tb` around the chip `dut`: plain Verilog, for any simulator |
+| `tb.dat` | The cycles, which it reads with `$readmemh`: run it in their directory |
+| `tb.sh` | Compiles and runs it in Icarus Verilog with the chip's netlist and its library's cell models (`verilog_models`), and exits with 0 on `PASS`. `sh tb.sh +dump` also writes the waveform `tb.vcd` |
+
+In another simulator, compile `tb.v` with the two files `tb.sh` names and its two defines:
+`FUNCTIONAL`, and a small `UNIT_DELAY`, which the Sky130 flop models need so that a flop takes its
+neighbour's old value.
+
+| Option | Required | Meaning |
+|---|---|---|
+| `--patterns PATH` | yes | The patterns `sim --scan --export-patterns` wrote for this scan campaign |
+| `-o PATH`, `--output PATH` | yes | The testbench to write |
+| `--pattern N` | no | Only this pattern, or these: `17` or `17,18`. A waveform of a whole set gets large |
+| `--no-overlap` | no | Apply each pattern alone |
+| `--no-chain-test` | no | Leave out the chain test |
+
+The chip is the fault-free one, with scan compression or compaction the composed one, and a
+blackbox's outputs are unknown. Gates have no delay: it checks the patterns, not the chip's timing.
+
 ## `shell-coverage`
 
 ```bash
@@ -1097,6 +1134,7 @@ single dash and underscores: `--ring-width 16` is `-ring_width 16`.
 | Response compaction | `scan_compact` | `scan-compact` |
 | Grade the compression logic itself | `shell_coverage` | `shell-coverage` |
 | Look around the netlist | `show_cell`, `show_chain`, `get_fan_in`, `get_fan_out`, `trace_root`, `trace_path`, `list_faults`, `show_fault` | `show-cell`, `show-chain`, `get-fan-in`, `get-fan-out`, `trace-root`, `trace-path`, `list-faults`, `show-fault` |
+| Write a testbench of the patterns | `write_testbench` | `write-testbench` |
 | See a pattern as a waveform | `write_vcd`, `view_wave` | `write-vcd`, `view-wave` |
 | INTEST | `set_testmode intest`, `run_atpg -scan` | `intest` |
 | EXTEST | `set_testmode extest`, `run_atpg -scan` | `extest` |

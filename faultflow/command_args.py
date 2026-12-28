@@ -196,6 +196,19 @@ LOOK: dict[str, tuple[Flag, ...]] = {
 
 FLAGS: dict[str, tuple[Flag, ...]] = {
     **LOOK,
+    "write-testbench": (
+        Flag("patterns", "Patterns an exported run wrote", Path, required=True),
+        Flag(
+            "output",
+            "The Verilog to write; its cycles and a script to run it go beside it",
+            Path,
+            required=True,
+            short="-o",
+        ),
+        Flag("pattern", "Only this pattern, or these: 17 or 17,18"),
+        Flag("no-overlap", "Each pattern alone", switch=True),
+        Flag("no-chain-test", "Leave out the chain test", switch=True),
+    ),
     "shell-coverage": (
         Flag("patterns", "Patterns an exported run wrote", Path, required=True),
         Flag("output", "The JSON report to write", Path, short="-o"),

@@ -18,7 +18,7 @@ from faultflow.jtag.grade import (
     sim_cycles,
 )
 from faultflow.jtag.program import TapParams, TckProgram
-from faultflow.jtag.verify import _rows, _stubs, _testbench
+from faultflow.jtag.verify import _rows, port_stubs, _testbench
 from faultflow.jtag.xcheck import ChipReset, JtagPorts, JtagSetup, analyze
 from faultflow.runner.runner import _load_core
 
@@ -378,7 +378,7 @@ def test_a_blackbox_stub_takes_every_instances_pins_and_parameters() -> None:
             ),
         }
     }
-    stub = _stubs(module, {"u_bare", "u_collar.u_sram"})
+    stub = port_stubs(module, {"u_bare", "u_collar.u_sram"})
     assert stub.count("module sram") == 1
     assert "#(parameter ADDR_WIDTH = 0)" in stub
     assert "input wire [1:0] addr" in stub and "output wire dout" in stub

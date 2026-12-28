@@ -801,7 +801,11 @@ def _parser() -> argparse.ArgumentParser:
     add_tp.add_argument("--metric", help="The testability measure ([testpoint] metric)")
     add_tp.add_argument("--threshold", type=int, help="[testpoint] threshold")
     add_tp.add_argument("--max-points", type=int, help="[testpoint] max_points")
-    for name, what in {**LOOK_HELP, **WAVES_HELP}.items():
+    for name, what in {
+        **LOOK_HELP,
+        **WAVES_HELP,
+        "write-testbench": "Write exported scan patterns as a Verilog testbench",
+    }.items():
         looking = sub.add_parser(name, help=what)
         add_common(looking)
         add_flags(looking, name)
@@ -1218,6 +1222,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "reject-tp":
             message, netlist = service.reject_test_points(cfg.output_dir)
             print(f"{message}: {netlist}")
+        elif args.command == "write-testbench":
+            print(service.write_testbench(cfg, args).message)
         elif args.command in WAVES:
             print(service.wave(cfg, args.command, args).message)
         elif args.command in LOOK:

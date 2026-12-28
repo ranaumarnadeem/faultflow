@@ -27,7 +27,14 @@ from faultflow.netlist.show import Looker, fault_kind
 from faultflow.scan.chain_test import CHAIN_TEST, chain_test
 from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.errors import ScanError
-from faultflow.scan.tester_program import Chip, Cycle, chip_of, cycles, port_bits
+from faultflow.scan.tester_program import (
+    Chip,
+    Cycle,
+    chip_of,
+    cycles,
+    pattern_numbers,
+    port_bits,
+)
 from faultflow.scan.timing import Timing, in_ns
 from faultflow.wave.signals import POWER_UPS, Shown, Wave, build, buses
 from faultflow.wave.trace import (
@@ -432,19 +439,6 @@ def _bench(
     return _VectorBench(cfg, core, graph, netlist)
 
 
-def _numbers(text: str, count: int) -> list[int]:
-    try:
-        numbers = [int(part) for part in text.split(",")]
-    except ValueError:
-        raise WaveError(f"-pattern takes numbers, 17 or 17,18, not {text}") from None
-    for number in numbers:
-        if not 0 <= number < count:
-            raise WaveError(f"no pattern {number}: they are 0 to {count - 1}")
-    if len(set(numbers)) != len(numbers):
-        raise WaveError("-pattern names one twice")
-    return numbers
-
-
 # --- which signals --------------------------------------------------------------------
 
 
@@ -563,7 +557,7 @@ def make(cfg: FaultflowConfig, args: argparse.Namespace) -> tuple[str, Path]:
     if args.chain_test and args.pattern is None:
         numbers = []
     elif args.pattern is not None:
-        numbers = _numbers(args.pattern, len(bench.patterns))
+        numbers = pattern_numbers(args.pattern, len(bench.patterns))
     elif fault is None:
         numbers = [0]
     else:

@@ -69,6 +69,8 @@ Implemented today:
 - **Waveforms** (`write_vcd`, `view_wave`): the exported pattern that shows a fault, played on
   the good and the faulty chip and written as a VCD for GTKWave or Surfer. Plain scan patterns,
   stuck-at and launch on capture, and combinational vectors.
+- **A Verilog testbench** (`write_testbench`) of the exported patterns, for Icarus Verilog or any
+  other simulator, which names every wrong bit.
 - **A chain test** before the patterns in the STIL: `00110011` through every scan chain, which
   tells a broken chain from broken logic.
 - **Two tester clock speeds** (`[clocks] test_mhz`, `functional_mhz`, by clock where they

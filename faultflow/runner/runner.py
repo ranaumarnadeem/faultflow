@@ -136,6 +136,12 @@ from faultflow.scan.sharing import (
 from faultflow.scan.chain_test import CHAIN_TEST, NoChainTest
 from faultflow.scan.chain_test import chain_test as chain_test_of
 from faultflow.scan.stil import write_stil
+from faultflow.jtag.verify import port_stubs
+from faultflow.scan.testbench import (
+    bench_module,
+    iverilog_script,
+    write_testbench,
+)
 from faultflow.scan.timing import Timing
 from faultflow.scan.tester_program import (
     ONE_CLOCK,
@@ -146,6 +152,7 @@ from faultflow.scan.tester_program import (
     chip_of,
     for_both_models,
     pattern_blocks,
+    pattern_numbers,
 )
 from faultflow.scan.shift_controls import (
     shift_control_message,
@@ -1990,6 +1997,89 @@ class Runner:
             f"overlapped={'yes' if overlap else 'no'} "
             f"chain_test={'yes' if tested else f'no ({why})'} "
             + " ".join(f"stil={path}" for path in texts)
+        )
+
+    def write_testbench(
+        self,
+        patterns: Path,
+        output: Path,
+        *,
+        numbers: str | None = None,
+        overlap: bool = True,
+        chain_test: bool = True,
+    ) -> str:
+        """The patterns `write_patterns` writes as STIL, as a Verilog testbench
+        (faultflow.scan.testbench): ``output``, its cycles beside it (``.dat``) and a
+        script that runs it in Icarus Verilog (``.sh``). ``numbers``: only these, by
+        their place in the file."""
+        manifest_path = self._scan_manifest_path()
+        if not manifest_path.exists():
+            raise RunnerError(f"scan manifest not found: {manifest_path}")
+        if not patterns.exists():
+            raise RunnerError(f"exported patterns not found: {patterns}")
+        if output.suffix in (".dat", ".sh", ".vcd"):
+            raise RunnerError(f"{output}: name the Verilog file, such as tb.v")
+        exported = json.loads(patterns.read_text(encoding="utf-8"))
+        chosen = list(range(len(exported)))
+        if numbers is not None:
+            chosen = pattern_numbers(numbers, len(exported))
+        picked = [exported[number] for number in chosen]
+        try:
+            manifest = for_patterns(
+                load_manifest(manifest_path),
+                picked,
+                _load_json_object(resolve_scan_cell_map(self.cfg)),
+            )
+            chip = chip_of(manifest)
+            tested, why = self._chain_test(chip, picked) if chain_test else ({}, "off")
+            blocks = {
+                name: [
+                    dataclasses.replace(
+                        cycle,
+                        pattern=chosen[cycle.pattern],
+                        unloading=(
+                            None if cycle.unloading is None else chosen[cycle.unloading]
+                        ),
+                    )
+                    for cycle in block
+                ]
+                for name, block in pattern_blocks(chip, picked, overlap=overlap).items()
+            }
+            if chip.netlist is None or not chip.netlist.exists():
+                raise ScanError(
+                    "the chip's Verilog netlist wasn't written ([scan] run_techmap)"
+                )
+            boxes = {f"{chip.instance_prefix}{b}" for b in self.cfg.blackbox_instances}
+            bench = write_testbench(
+                chip,
+                {**tested, **blocks},
+                Timing(self.cfg.clock_speeds, chip.clocks, self.cfg.clock_groups),
+                data_name=f"{output.stem}.dat",
+                dump_name=f"{output.stem}.vcd",
+                stubs=port_stubs(chip.module, boxes) if boxes else "",
+            )
+        except (ScanError, WrapError) as exc:
+            raise RunnerError(str(exc)) from exc
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(bench.verilog, encoding="utf-8")
+        output.with_suffix(".dat").write_text(bench.data, encoding="utf-8")
+        script = output.with_suffix(".sh")
+        script.write_text(
+            iverilog_script(
+                output,
+                chip.netlist,
+                self.cfg.verilog_models,
+                top=bench_module(chip),
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+        script.chmod(0o755)
+        return (
+            f"testbench written top={self.cfg.top} chip={chip.top} "
+            f"patterns={len(picked)} cycles={bench.cycles} compares={bench.compares} "
+            f"chain_test={'yes' if tested else f'no ({why})'} testbench={output}\n"
+            f"  run it in Icarus Verilog: sh {script} (+dump writes a waveform)"
         )
 
     def _chain_test(

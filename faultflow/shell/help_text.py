@@ -543,6 +543,17 @@ COMMAND_HELP = {
         "add_scan, and patterns exported from this scan campaign.",
         "write_patterns -patterns patterns.json -o chip.stil",
     ),
+    "write_testbench": CommandHelp(
+        "Output",
+        tcl_usage("write-testbench"),
+        "Write exported scan patterns as a Verilog testbench",
+        "The cycles write_patterns writes as STIL, chain test included, as a testbench "
+        "that drives the chip's pins and prints every wrong bit, then PASS or FAIL. "
+        "Beside it go its data and a script that runs it in Icarus Verilog on the "
+        "library's cell models; +dump there writes a waveform.",
+        "add_scan, and patterns exported from this scan campaign.",
+        "write_testbench -patterns p.json -o tb.v",
+    ),
     "write_cnf": CommandHelp(
         "Output",
         "write_cnf -site <site key or net> -type sa0|sa1 -o <file.cnf>",

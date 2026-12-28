@@ -34,6 +34,7 @@ class TclBridge:
             "report": self._report,
             "write_netlist": self._write_netlist,
             "write_patterns": self._write_patterns,
+            "write_testbench": self._write_testbench,
             "write_cnf": self._write_cnf,
             "set_option": self._set_option,
             "unset_option": self._unset_option,
@@ -989,6 +990,9 @@ proc {name} {{args}} {{
             return self.session.look(command, parse_tcl(command, args))
 
         return run
+
+    def _write_testbench(self, args: list[str]) -> Any:
+        return self.session.write_testbench(parse_tcl("write-testbench", args))
 
     def _wave(self, command: str) -> Callable[[list[str]], Any]:
         def run(args: list[str]) -> Any:

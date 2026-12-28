@@ -710,6 +710,20 @@ def _channel_words(
     return words
 
 
+def pattern_numbers(text: str, count: int) -> list[int]:
+    """Patterns by number, ``17`` or ``17,18``, of a file of `count`."""
+    try:
+        numbers = [int(part) for part in text.split(",")]
+    except ValueError:
+        raise ScanError(f"-pattern takes numbers, 17 or 17,18, not {text}") from None
+    for number in numbers:
+        if not 0 <= number < count:
+            raise ScanError(f"no pattern {number}: they are 0 to {count - 1}")
+    if len(set(numbers)) != len(numbers):
+        raise ScanError("-pattern names one twice")
+    return numbers
+
+
 def _shifting(
     chip: Chip, values: Mapping[str, int], bits: Mapping[str, Any], t: int
 ) -> dict[str, int]:

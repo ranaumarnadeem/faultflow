@@ -48,7 +48,7 @@ def _port_ref(module: Mapping[str, Any], bit: str) -> str:
     )
 
 
-def _stubs(module: Mapping[str, Any], blackbox: set[str]) -> str:
+def port_stubs(module: Mapping[str, Any], blackbox: set[str]) -> str:
     """A port-only module for each blackboxed cell type: its outputs float (Z). It has
     every pin and parameter any instance of the type connects or overrides."""
     ports: dict[str, dict[str, str]] = {}
@@ -279,7 +279,7 @@ def play_on_gate_level(
         tb = work / "tb.v"
         tb.write_text(_testbench(module, top, program, setup), encoding="utf-8")
         stubs = work / "stubs.v"
-        stubs.write_text(_stubs(module, blackbox), encoding="utf-8")
+        stubs.write_text(port_stubs(module, blackbox), encoding="utf-8")
         sim = work / "sim.vvp"
         compiled = subprocess.run(
             [

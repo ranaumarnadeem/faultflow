@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from faultflow.jtag.verify import _stubs
+from faultflow.jtag.verify import port_stubs
 from faultflow.scan.stil import write_stil
 from faultflow.scan.tester_program import Chip, Cycle, chip_of, pattern_blocks
 from stil_expand import expand, model
@@ -128,7 +128,7 @@ def run(
     tb.write_text(testbench, encoding="utf-8")
     stub_file = work / "replay_stubs.v"
     stub_file.write_text(
-        _stubs(chip.module, {chip.instance_prefix + name for name in blackboxes}),
+        port_stubs(chip.module, {chip.instance_prefix + name for name in blackboxes}),
         encoding="utf-8",
     )
     sim = work / "replay.vvp"

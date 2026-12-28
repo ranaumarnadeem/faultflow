@@ -226,6 +226,18 @@ class FlowService:
         """A command that looks around the design (faultflow.netlist.show)."""
         return OperationResult(command, cfg.top, look(cfg, command, args))
 
+    def write_testbench(
+        self, cfg: FaultflowConfig, args: argparse.Namespace
+    ) -> OperationResult:
+        message = self._runner(cfg).write_testbench(
+            args.patterns,
+            args.output,
+            numbers=args.pattern,
+            overlap=not args.no_overlap,
+            chain_test=not args.no_chain_test,
+        )
+        return OperationResult("write-testbench", cfg.top, str(message))
+
     def wave(
         self, cfg: FaultflowConfig, command: str, args: argparse.Namespace
     ) -> OperationResult:

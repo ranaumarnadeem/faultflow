@@ -919,6 +919,11 @@ class ProjectSession:
         except NetlistLookupError as exc:
             raise ShellError(str(exc), "INPUT", "NOT_FOUND") from exc
 
+    def write_testbench(self, args: argparse.Namespace) -> OperationResult:
+        if not self.scan_inserted:
+            raise precondition("run add_scan first", "SCAN_REQUIRED")
+        return self.service.write_testbench(self.materialize_config(), args)
+
     def wave(self, command: str, args: argparse.Namespace) -> OperationResult:
         try:
             return self.service.wave(self.materialize_config(), command, args)
