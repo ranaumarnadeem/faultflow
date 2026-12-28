@@ -106,6 +106,7 @@ class NetlistGraph:
         self._map = cell_map
         self._entries: dict[str, dict[str, Any]] = {}
         self._outputs: dict[str, frozenset[str]] = {}  # by cell type
+        self._pins: dict[tuple[str, bool], list[str]] = {}
         self.inputs = {net: name for name, net in port_bits(module, "input")}
         self.outputs: dict[int, list[str]] = {}
         for direction in ("output", "inout"):
@@ -246,12 +247,15 @@ class NetlistGraph:
 
     def pins(self, instance: str, *, outputs: bool) -> list[str]:
         """The cell's pins one way, in the cell map's order."""
+        known = self._pins.get((instance, outputs))
+        if known is not None:
+            return known
         connections = self.cells[instance].get("connections", {})
         order = [str(p) for p in self.entry(instance).get("inputs", [])]
         found = [p for p in connections if self.is_output(instance, p) == outputs]
-        return sorted(
-            found, key=lambda p: (order.index(p) if p in order else len(order), p)
-        )
+        found.sort(key=lambda p: (order.index(p) if p in order else len(order), p))
+        self._pins[instance, outputs] = found
+        return found
 
     def nets_at(self, instance: str, pin: str) -> list[int | str]:
         return list(self.cells[instance].get("connections", {}).get(pin, []))

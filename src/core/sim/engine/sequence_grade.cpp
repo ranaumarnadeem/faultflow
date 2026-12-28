@@ -11,6 +11,7 @@
 #include "fault/effect/fault_batch.hpp"
 #include "ir/compiled_graph/graph_cache.hpp"
 #include "sim/engine/bit_parallel_sim.hpp"
+#include "sim/engine/sequence_replay.hpp"
 #include "sim/golden_ref/golden_ref_sim.hpp"
 #include "sim/state/test_vector.hpp"
 
@@ -197,7 +198,9 @@ std::vector<std::vector<uint8_t>> trace_sequence(
   const CachedGraph& graph = load_cached_graph(json_path, cell_map_path,
                                                unsupported_policy, blackbox_instances);
   SequenceGradeRequest every = request;
-  every.sample.assign(request.cycles.size(), true);
+  if (every.sample.empty()) {
+    every.sample.assign(request.cycles.size(), true);
+  }
   FaultBatch batch;
   for (const SequenceFaultSpec& spec : request.faults) {
     batch.faults[0] = make_fault(spec, graph.cg);
@@ -205,12 +208,10 @@ std::vector<std::vector<uint8_t>> trace_sequence(
     batch.size = 1;
   }
   const int faulty_lane = batch.size;  // the good machine's again, without a fault
-  std::vector<std::vector<uint8_t>> rows(request.cycles.size(),
-                                         std::vector<uint8_t>(nets.size(), 0));
+  std::vector<std::vector<uint8_t>> rows(request.cycles.size());
   if (rows.empty()) {
     return rows;
   }
-  const BitParallelSim sim;
   every.initial_ff_value = false;
   TestVector vec = build_vector(graph.parsed, graph.cg, every);
   for (int state = 0; state < power_ups; ++state) {
@@ -220,11 +221,21 @@ std::vector<std::vector<uint8_t>> trace_sequence(
       vec.initial_ff_state[i] =
           state < 2 ? state == 1 : ((mixed >> (state == 2 ? 31 : 27)) & 1u) != 0;
     }
-    const auto samples = sim.simulate_batch_samples(graph.cg, vec, batch, nets);
+    std::vector<size_t> sampled;  // the cycle of each sample
+    for (size_t c = 0; c < rows.size(); ++c) {
+      if (every.sample[c]) {
+        sampled.push_back(c);
+        rows[c].resize(nets.size(), 0);
+      }
+    }
+    const SequenceReplay replay(
+        graph.cg, vec, std::vector<std::vector<uint32_t>>(sampled.size(), nets));
+    const auto samples = replay.run(batch);
     const int shift = 2 * state;
-    for (size_t c = 0; c < samples.size(); ++c) {
+    for (size_t t = 0; t < samples.size(); ++t) {
+      const size_t c = sampled[t];
       for (size_t n = 0; n < nets.size(); ++n) {
-        const uint64_t word = samples[c][n];
+        const uint64_t word = samples[t][n];
         const uint64_t both = (word & 1ULL) | (((word >> faulty_lane) & 1ULL) << 1);
         rows[c][n] = static_cast<uint8_t>(rows[c][n] | (both << shift));
       }

@@ -27,21 +27,13 @@ from faultflow.scan.timing import Timing, in_ns
 from faultflow.shell.errors import ShellError
 from faultflow.shell.session import ProjectSession
 from faultflow.shell.tcl_bridge import TclBridge
-from faultflow.wave.command import _ScanBench
+from faultflow.wave.command import ScanBench
 from faultflow.wave.trace import TRANSITION, Fault
 from faultflow.wave.vcd import Signal, write_gtkw, write_vcd
+from wave_design import campaign_of
 
 ROOT = Path(__file__).resolve().parents[3]
 CELLS = ROOT / "cells/sky130"
-RTL = """\
-module acc(input clk, input rst_n, input en, input [3:0] d, output reg [3:0] q,
-           output any, output high);
-  assign any = ^(q & d);
-  assign high = 1'b1;
-  always @(posedge clk or negedge rst_n)
-    if (!rst_n) q <= 4'd0; else if (en) q <= q + d;
-endmodule
-"""
 needs_yosys = pytest.mark.skipif(
     shutil.which("yosys") is None, reason="needs Yosys on PATH"
 )
@@ -254,27 +246,6 @@ def test_speeds_from_the_shell_and_add_clock(tmp_path: Path) -> None:
 # --- on a design ----------------------------------------------------------------------
 
 
-def _campaign(work: Path, model: str) -> tuple[Path, list[str]]:
-    work.mkdir(parents=True, exist_ok=True)
-    (work / "acc.v").write_text(RTL, encoding="utf-8")
-    ofs = work / "acc.ofs"
-    ofs.write_text(
-        f"[design]\ntop = acc\nnetlist = {work / 'acc.v'}\n"
-        f"output_root = {work / 'output'}\n"
-        f"cell_lib = {CELLS / 'sky130_fd_sc_hd.json'}\n"
-        f"liberty = {CELLS / 'sky130_fd_sc_hd__tt_025C_1v80.lib'}\n\n"
-        f"[fault_model]\nmodel = {model}\ncollapsing = false\n"
-        "include_reset_faults = true\n[scan]\nchains = 2\n",
-        encoding="utf-8",
-    )
-    where = ["--top", "acc", "-c", str(ofs)]
-    for step in (["init"], ["scan"], ["scan-check"]):
-        assert main([*step, *where]) == 0
-    export = ["--export-patterns", str(work / "p.json")]
-    assert main(["sim", "--scan", *export, *where]) == 0
-    return ofs, where
-
-
 @pytest.fixture(scope="module", params=["stuck_at", "transition"])
 def campaign(
     request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
@@ -282,24 +253,24 @@ def campaign(
     if shutil.which("yosys") is None or _load_core() is None:
         pytest.skip("needs Yosys on PATH and the C++ core")
     work = tmp_path_factory.mktemp(request.param)
-    ofs, where = _campaign(work, request.param)
+    ofs, where = campaign_of(work, request.param)
     return request.param, ofs, where
 
 
-def _bench(ofs: Path) -> tuple[Any, _ScanBench, dict[str, Any]]:
+def _bench(ofs: Path) -> tuple[Any, ScanBench, dict[str, Any]]:
     cfg = load_config(ofs, "acc")
     manifest = json.loads(cfg.scan_manifest_path.read_text(encoding="utf-8"))
     core = _load_core()
     path = ofs.parent / "p.json"
     return (
         core,
-        _ScanBench(cfg, core, Runner(cfg).netlist_graph(), manifest, path),
+        ScanBench(cfg, core, Runner(cfg).netlist_graph(), manifest, path),
         manifest,
     )
 
 
 def _graded(
-    core: Any, bench: _ScanBench, manifest: Any, number: int, faults: list[Fault]
+    core: Any, bench: ScanBench, manifest: Any, number: int, faults: list[Fault]
 ) -> list[tuple[bool, set[tuple[int, int]], bool]]:
     """What simulate_scan_protocol_faults, which credits the campaign, says of each
     fault: credited, the unload bits that differ (chain, shift), an output does."""

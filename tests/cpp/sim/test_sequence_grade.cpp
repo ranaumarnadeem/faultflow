@@ -261,6 +261,7 @@ TEST_CASE("Sequence trace: every net in every cycle, as the scalar simulator has
     nets.push_back(static_cast<uint32_t>(net));
   }
   SequenceGradeRequest request = shift_request({});
+  request.sample.clear();
   request.fault_active.assign(request.cycles.size(), true);
   for (size_t c = 0; c < 9; ++c) {
     request.fault_active[c] = false;
@@ -306,6 +307,7 @@ TEST_CASE("Sequence trace: every net in every cycle, as the scalar simulator has
 
 TEST_CASE("Sequence trace without a fault, and what it refuses", "[sequence_grade]") {
   SequenceGradeRequest request = shift_request({});
+  request.sample.clear();
   const uint32_t dout = compiled_net("DOUT");
   const auto rows = trace_sequence(test::fixture_path(kFixture), test::cell_map_path(),
                                    request, {dout}, "fail", {});
@@ -320,6 +322,25 @@ TEST_CASE("Sequence trace without a fault, and what it refuses", "[sequence_grad
                                 request, {1u << 30}, "fail", {}));
   REQUIRE_THROWS(trace_sequence(test::fixture_path(kFixture), test::cell_map_path(),
                                 request, {dout}, "fail", {}, 5));
+}
+
+TEST_CASE("Sequence trace: only the cycles asked for, with the same values",
+          "[sequence_grade]") {
+  const std::vector<uint32_t> nets = {compiled_net("DOUT"), compiled_net("EXTRA")};
+  SequenceGradeRequest request = shift_request({});
+  request.faults = {{compiled_net("DIN"), 1}};
+  std::vector<bool> flags = request.sample;  // each period's first cycle
+  request.sample.clear();
+  const auto every = trace_sequence(test::fixture_path(kFixture), test::cell_map_path(),
+                                    request, nets, "fail", {}, 4);
+  request.sample = flags;
+  const auto some = trace_sequence(test::fixture_path(kFixture), test::cell_map_path(),
+                                   request, nets, "fail", {}, 4);
+  REQUIRE(some.size() == every.size());
+  for (size_t c = 0; c < some.size(); ++c) {
+    REQUIRE(every[c].size() == nets.size());
+    REQUIRE(some[c] == (flags[c] ? every[c] : std::vector<uint8_t>{}));
+  }
 }
 
 TEST_CASE("Sequence trace: more power-up states add to the first two",

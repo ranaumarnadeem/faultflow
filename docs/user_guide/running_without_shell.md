@@ -650,6 +650,40 @@ cells, and `--phase capture` (repeatable) writes only that part. Things to know:
 - Not shown yet, and refused: scan compression and compaction, launch on shift, INTEST and
   EXTEST, blackboxes, and the X engine.
 
+## `show-block`
+
+```
+python3 ff.py show-block --fault 1234 --top <top> -c config.ofs
+python3 ff.py show-block --fault 1234 --pattern 17 --top <top> -c config.ofs
+```
+
+Why patterns miss a fault. In one pattern, it says whether the fault is activated, then where its
+effect stops:
+
+```
+sa0 at C133/A, pattern 3: not detected
+  activated: the net is 1, faulty 0
+  C133/A  sky130_fd_sc_hd__nor3_1  blocked: C133/B is 1 and C133/C is 1
+```
+
+| It says | Meaning |
+|---|---|
+| `not activated` | The net has the stuck value anyway or, for a transition fault, doesn't make the change |
+| `blocked: X is 1` | That input holds the gate's output: the other way, the effect would go on. `or` between inputs: any one would do; `and`: they hold it together |
+| `cancelled` | The effect comes in by several inputs, which undo each other |
+| `captured` | A scan flop takes it |
+| `not captured` | It reaches a flop that doesn't take it in this pattern |
+| `an output the tester compares`, `the tester doesn't compare it` | It reaches an output |
+
+Without `--pattern` it goes over every pattern: how many activate the fault, the one its effect
+gets farthest in, and what stops it most often. The input at the top of that list is what a test
+has to control. For a fault the campaign proved redundant it says so first: no pattern can
+detect that one.
+
+The fault and the patterns are given as for [`write-vcd`](#write-vcd-and-view-wave), and the
+values are the ones its waveform shows, at the capture. `--limit N` shows more places, and `--json`
+prints everything. It covers and refuses the same runs as `write-vcd`.
+
 ## `write-cnf`
 
 ```bash
@@ -1136,6 +1170,7 @@ single dash and underscores: `--ring-width 16` is `-ring_width 16`.
 | Look around the netlist | `show_cell`, `show_chain`, `get_fan_in`, `get_fan_out`, `trace_root`, `trace_path`, `list_faults`, `show_fault` | `show-cell`, `show-chain`, `get-fan-in`, `get-fan-out`, `trace-root`, `trace-path`, `list-faults`, `show-fault` |
 | Write a testbench of the patterns | `write_testbench` | `write-testbench` |
 | See a pattern as a waveform | `write_vcd`, `view_wave` | `write-vcd`, `view-wave` |
+| See why patterns miss a fault | `show_block` | `show-block` |
 | INTEST | `set_testmode intest`, `run_atpg -scan` | `intest` |
 | EXTEST | `set_testmode extest`, `run_atpg -scan` | `extest` |
 | TAP, IJTAG controls, boundary scan | `insert_tap` | `insert-tap` |

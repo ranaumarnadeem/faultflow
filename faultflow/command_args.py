@@ -358,6 +358,7 @@ _WAVE = (
         "output", "The VCD to write (default: in the design's output)", Path, short="-o"
     ),
 )
+_FAULT = (*_WAVE[:6],)
 # The waveform commands (faultflow.wave.command).
 WAVES: dict[str, tuple[Flag, ...]] = {
     "write-vcd": _WAVE,
@@ -366,10 +367,18 @@ WAVES: dict[str, tuple[Flag, ...]] = {
         Flag("viewer", "The program to open it with (default: gtkwave, or surfer)"),
     ),
 }
+WAVES["show-block"] = (
+    *_FAULT,
+    Flag("pattern", "In this pattern, or these: 17 or 17,18 (default: over all)"),
+    Flag("patterns", "The exported pattern file (default: the campaign's last)", Path),
+    Flag("limit", "Places shown at most (default: 12)", int, default=12),
+    _JSON,
+)
 FLAGS.update(WAVES)
 WAVES_HELP = {
     "write-vcd": "Write a waveform of a pattern: the good chip beside the faulty one",
     "view-wave": "Write it, and open it in GTKWave or Surfer",
+    "show-block": "Show why patterns miss a fault: where its effect stops, and on what",
 }
 
 LOOK_HELP = {

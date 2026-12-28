@@ -119,9 +119,10 @@ def simulate(
     fault: Fault | None,
     unsupported: str,
     power_ups: int = 2,
+    sample: Sequence[bool] = (),
 ) -> list[bytes]:
     """Each step's values, a byte a net (the core's trace_sequence), from so many
-    power-up states of the flops."""
+    power-up states of the flops. ``sample``: the steps wanted; the others are empty."""
     if chip.json_path is None:
         raise ScanError("the chip's netlist wasn't written: nothing to simulate")
     return list(
@@ -135,6 +136,7 @@ def simulate(
             steps.active,
             unsupported,
             power_ups=power_ups,
+            sample=list(sample),
         )
     )
 
@@ -170,10 +172,12 @@ def failures(
     if fault is not None and fault.kind in TRANSITION:
         before: dict[int, int] = {}
         for number, cycle in enumerate(program):
+            if cycle.phase not in ("launch", "capture"):
+                continue
             good = values[steps.first[number]][site] & 1
             if cycle.phase == "launch":
                 before[cycle.pattern] = good
-            elif cycle.phase == "capture":
+            else:
                 want = 1 - fault.stuck
                 switched[cycle.pattern] = (
                     good == want and before.get(cycle.pattern) == 1 - want

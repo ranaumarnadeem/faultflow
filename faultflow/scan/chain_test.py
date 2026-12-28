@@ -137,6 +137,7 @@ def _simulated(
         wanted = [nets[bits[out]] for out in outputs]
     except KeyError as exc:
         raise ScanError(f"a chain's scan output has no net: {exc}") from exc
+    strobes = set(steps.first)
     rows = core.trace_sequence(
         str(chip.json_path),
         str(cell_map),
@@ -146,6 +147,7 @@ def _simulated(
         unsupported_policy=unsupported,
         blackbox_instances=blackboxes,
         power_ups=POWER_UPS,
+        sample=[row in strobes for row in range(len(steps.rows))],
     )
     streams: list[list[int | None]] = []
     for column in range(len(wanted)):

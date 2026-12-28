@@ -92,7 +92,7 @@ class Looker:
             )
             if "chain" in cell:
                 lines.append(f"  on {cell['chain']}, place {cell['chain_place']}")
-            lines += _table(
+            lines += table(
                 [(p["pin"], p["role"], p["net"], p["other_end"]) for p in cell["pins"]],
                 indent="  ",
             )
@@ -173,7 +173,7 @@ class Looker:
         }
         body = [(str(i), r.name, r.instance) for i, r in enumerate(flops)]
         return data, "\n".join(
-            [f"{args.chain}: {len(flops)} flops, scan input first", *_table(body)]
+            [f"{args.chain}: {len(flops)} flops, scan input first", *table(body)]
         )
 
     # --- tracing --------------------------------------------------------------------
@@ -245,7 +245,7 @@ class Looker:
         for number, path in enumerate(paths, 1):
             count = f"path {number} of {len(paths)}, " if len(paths) > 1 else ""
             lines.append(f"{begin} to {end}: {count}{len(path)} cells")
-            lines += _table(
+            lines += table(
                 [
                     (f"{h.name}  {h.in_pin} -> {h.out_pin}", h.cell_type, h.net)
                     for h in path
@@ -255,7 +255,7 @@ class Looker:
         return data, "\n".join(lines)
 
     def _steps_table(self, steps: Sequence[Step], limit: int) -> list[str]:
-        lines = _table(
+        lines = table(
             [
                 (
                     str(step.depth),
@@ -390,7 +390,7 @@ class Looker:
             "faults": found,
         }
         text = [f"{total} faults of the {campaign['campaign_type']} campaign"]
-        text += _table(
+        text += table(
             [
                 (
                     str(f["id"]),
@@ -468,7 +468,7 @@ def _matches(name: Any, pattern: str) -> bool:
     return fnmatch.fnmatchcase(str(name), pattern.replace("[", "[[]"))
 
 
-def _table(rows: Sequence[Sequence[str]], indent: str = "") -> list[str]:
+def table(rows: Sequence[Sequence[str]], indent: str = "") -> list[str]:
     if not rows:
         return []
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]

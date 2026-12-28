@@ -346,7 +346,18 @@ COMMAND_HELP = {
             f"{name.replace('-', '_')} -fault 1234",
         )
         for name, what in WAVES_HELP.items()
+        if name != "show-block"
     },
+    "show_block": CommandHelp(
+        "Look around",
+        tcl_usage("show-block"),
+        WAVES_HELP["show-block"],
+        "In one pattern: whether it activates the fault, and each place its effect "
+        "stops, with the gate input that blocks it. Over all of them, without "
+        "-pattern: how many activate it, how far it gets, and what stops it most.",
+        "A campaign; for scan, one run with -export-patterns.",
+        "show_block -fault 1234 -pattern 17",
+    ),
     "rule_check": CommandHelp(
         "Run",
         tcl_usage("rule-check"),

@@ -46,9 +46,11 @@ SequenceGradeResult grade_sequence_faults(
     const std::vector<std::string>& blackbox_instances, int sim_threads,
     bool reference);
 
-// The values of chosen nets in every cycle of a sequence, for a waveform: the
-// request's inputs, cycles and fault_active, with at most one of its faults; its
-// sample flags, observed outputs and initial_ff_value play no part. `nets` are
+// The values of chosen nets in the cycles of a sequence that `sample` flags (empty: in
+// every one), for a waveform: the request's inputs, cycles and fault_active, with at
+// most one of its faults; its observed outputs and initial_ff_value play no part. A
+// cycle not flagged gives an empty row, and costs little while the chains shift
+// (SequenceReplay). `nets` are
 // compiled net indices. Returns per cycle one byte a net: for power-up state k of
 // `power_ups` (1 to 4), the good machine's value in bit 2k and the faulty one's in
 // bit 2k + 1. State 0 is every flop 0, 1 every flop 1, 2 and 3 a fixed mix. Where the

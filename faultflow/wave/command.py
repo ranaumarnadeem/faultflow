@@ -9,11 +9,11 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import multiprocessing
 import os
 import shutil
 import subprocess
-from collections.abc import Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
@@ -58,6 +58,35 @@ class WaveError(RuntimeError):
     """A waveform that can't be made; the message says why."""
 
 
+# Patterns a search tries by itself before it starts other processes.
+_ALONE = 32
+_work: Any = None  # what over_patterns' processes run: they are forked with it
+
+
+def _call(number: int) -> Any:
+    return _work(number)
+
+
+def over_patterns(work: Callable[[int], Any], numbers: Sequence[int]) -> Iterator[Any]:
+    """``work`` of each pattern, in order. Many are shared out over processes, forked so
+    that they have the netlist already; stop early and they end."""
+    global _work
+    yield from map(work, numbers[:_ALONE])
+    rest = numbers[_ALONE:]
+    if not rest:
+        return
+    workers = min(8, os.cpu_count() or 1)
+    if workers == 1 or "fork" not in multiprocessing.get_all_start_methods():
+        yield from map(work, rest)
+        return
+    _work = work
+    try:
+        with multiprocessing.get_context("fork").Pool(workers) as pool:
+            yield from pool.imap(_call, rest, chunksize=4)
+    finally:
+        _work = None
+
+
 @dataclass(frozen=True)
 class Target:
     """What the waveform is about: a place, and its fault if one is asked for."""
@@ -69,7 +98,7 @@ class Target:
     status: str = ""  # what the campaign says of it
 
 
-class _Bench:
+class Bench:
     """A netlist, its patterns as tester cycles, and the simulator to play them on."""
 
     def __init__(self, cfg: FaultflowConfig, core: Any, graph: NetlistGraph) -> None:
@@ -94,6 +123,7 @@ class _Bench:
             self.sites[str(row["site_key"])] = compiled
             if row["kind"] == "stem":
                 self.nets[int(row["yosys_net_id"])] = compiled
+        self.key_of = {net: key for key, net in self.sites.items()}
         self.timing = Timing(
             self.cfg.clock_speeds, self.chip.clocks, self.cfg.clock_groups
         )
@@ -125,15 +155,35 @@ class _Bench:
         nets: Sequence[int],
         fault: Fault | None,
         power_ups: int = 2,
+        *,
+        until: str | None = None,
+        strobes: bool = False,
     ) -> tuple[list[Cycle], Steps, list[bytes], dict[int, int], list[Seen]]:
         """The patterns' cycles, their steps, the values of ``nets`` and of what the
-        compares need, each net's column in them, and what fails."""
+        compares need, each net's column in them, and what fails. ``until``: to the end
+        of the last cycle of that phase. ``strobes``: values only where a cycle
+        compares, and at both ends of a launch and a capture."""
         program = [*self.before, *(self.program(numbers) if numbers else [])]
+        if until is not None:
+            last = max(i for i, c in enumerate(program) if c.phase == until)
+            program = program[: last + 1]
         steps = steps_of(self.chip, program, self.timing, fault)
+        sample: list[bool] = []
+        if strobes:
+            sample = [False] * len(steps.rows)
+            for cycle, first, end in zip(
+                program, steps.first, [*steps.first[1:], len(steps.rows)]
+            ):
+                edges = cycle.phase in ("launch", "capture")
+                if edges or any(v is not None for v in cycle.expect.values()):
+                    sample[first] = True
+                if edges:
+                    sample[end - 1] = True
         outputs = {
-            port: self.nets[net]
-            for port, net in self.output_nets.items()
-            if any(c.expect.get(port) is not None for c in program)
+            port: self.nets[self.output_nets[port]]
+            for port in dict.fromkeys(
+                p for c in program for p, v in c.expect.items() if v is not None
+            )
         }
         place: dict[int, int] = {}
         site = () if fault is None else (fault.net,)
@@ -148,6 +198,7 @@ class _Bench:
             fault,
             self.policy,
             power_ups,
+            sample,
         )
         column = {port: place[net] for port, net in outputs.items()}
         failed = failures(
@@ -185,25 +236,22 @@ class _Bench:
 
         def shows(number: int) -> bool:
             # A compared bit rarely depends on the power-up state: one first.
-            return all(self.play([number], (), fault, k)[4] for k in (1, 2))
+            return all(
+                self.play([number], (), fault, k, strobes=True)[4] for k in (1, 2)
+            )
 
         wanted = [
             n
             for n in range(len(self.patterns))
             if fault.kind not in TRANSITION or self.launches(n)
         ]
-        # A wave of patterns at a time, on threads: the core simulates without the GIL.
-        workers = min(8, os.cpu_count() or 1)
-        with ThreadPoolExecutor(workers) as pool:
-            for at in range(0, len(wanted), workers * 4):
-                chunk = wanted[at : at + workers * 4]
-                for number, found in zip(chunk, pool.map(shows, chunk)):
-                    if found:
-                        return number
+        for number, found in zip(wanted, over_patterns(shows, wanted)):
+            if found:
+                return number
         return None
 
 
-class _ScanBench(_Bench):
+class ScanBench(Bench):
     def __init__(
         self,
         cfg: FaultflowConfig,
@@ -267,7 +315,7 @@ class _ScanBench(_Bench):
         )
 
 
-class _VectorBench(_Bench):
+class VectorBench(Bench):
     """A combinational campaign's vectors, one cycle each: a transition campaign's are
     pairs, launch then capture at functional speed."""
 
@@ -354,7 +402,7 @@ class _VectorBench(_Bench):
 # --- what is asked for --------------------------------------------------------------
 
 
-def _target(looker: Looker, args: argparse.Namespace) -> tuple[Target, str]:
+def target_of(looker: Looker, args: argparse.Namespace) -> tuple[Target, str]:
     """The place and fault asked for, and the campaign a fault's number is of."""
     kinds = [kind for kind in ("sa0", "sa1", "str", "stf") if getattr(args, kind)]
     if args.fault is not None:
@@ -377,7 +425,7 @@ def _target(looker: Looker, args: argparse.Namespace) -> tuple[Target, str]:
     place = looker.place(args.node)
     if place.cells or place.net is None:
         raise WaveError(f"{args.node} is no pin or net: name one of the cell's pins")
-    net = _Bench.yosys_net(place.net)
+    net = Bench.yosys_net(place.net)
     key = f"net:{net}:stem"
     if place.pin is not None and not looker.graph.is_output(*place.pin):
         key = f"net:{net}:branch:{place.pin[0]}:{place.pin[1]}"
@@ -410,9 +458,9 @@ def _export(cfg: FaultflowConfig, args: argparse.Namespace) -> Path | None:
     return path
 
 
-def _bench(
+def bench_of(
     cfg: FaultflowConfig, graph: NetlistGraph, args: argparse.Namespace, campaign: str
-) -> _Bench:
+) -> Bench:
     from faultflow.runner.runner import Runner, _load_core
     from faultflow.scan.reports import load_manifest
 
@@ -423,7 +471,7 @@ def _bench(
     if path is not None:
         if not cfg.scan_manifest_path.exists():
             raise WaveError("the design has no scan chains: run scan first")
-        return _ScanBench(cfg, core, graph, load_manifest(cfg.scan_manifest_path), path)
+        return ScanBench(cfg, core, graph, load_manifest(cfg.scan_manifest_path), path)
     if campaign not in ("", CAMPAIGN_TYPE_COMB):
         raise WaveError(
             "the scan campaign exported no patterns: run it with --export-patterns, "
@@ -436,13 +484,13 @@ def _bench(
             "no exported patterns: run sim --scan with --export-patterns, or name a "
             "file with -patterns"
         )
-    return _VectorBench(cfg, core, graph, netlist)
+    return VectorBench(cfg, core, graph, netlist)
 
 
 # --- which signals --------------------------------------------------------------------
 
 
-def _shown(bench: _Bench, target: Target, args: argparse.Namespace) -> Iterator[Shown]:
+def _shown(bench: Bench, target: Target, args: argparse.Namespace) -> Iterator[Shown]:
     graph, nets = bench.graph, bench.nets
 
     def one(group: str, net: int, name: str = "") -> Shown:
@@ -489,7 +537,7 @@ def _matches(graph: NetlistGraph, net: int, name: str, pattern: str) -> bool:
 
 
 def _around(
-    bench: _Bench,
+    bench: Bench,
     target: Target,
     args: argparse.Namespace,
     one: Any,
@@ -544,14 +592,14 @@ def make(cfg: FaultflowConfig, args: argparse.Namespace) -> tuple[str, Path]:
     if args.depth is not None and args.depth < 1:
         raise WaveError("the depth is 1 or more")
     graph = Runner(cfg).netlist_graph()
-    target, campaign = _target(Looker(graph, cfg.db_path), args)
-    bench = _bench(cfg, graph, args, campaign)
+    target, campaign = target_of(Looker(graph, cfg.db_path), args)
+    bench = bench_of(cfg, graph, args, campaign)
     if not bench.patterns:
         raise WaveError(f"{bench.source} has no patterns")
     fault = bench.fault(target)
     which = ""
     if args.chain_test:
-        if not isinstance(bench, _ScanBench):
+        if not isinstance(bench, ScanBench):
             raise WaveError("a chain test needs scan chains: run scan first")
         bench.add_chain_test()
     if args.chain_test and args.pattern is None:
@@ -636,7 +684,7 @@ def _window(wave: Wave, phases: Sequence[str]) -> tuple[int, int]:
 
 
 def _seen(
-    bench: _Bench, program: Sequence[Cycle], steps: Steps, failed: Sequence[Seen]
+    bench: Bench, program: Sequence[Cycle], steps: Steps, failed: Sequence[Seen]
 ) -> str:
     """Where the fault is first seen: the output, and in an unload the flop whose
     captured bit it is."""
@@ -700,11 +748,18 @@ def view_wave_command(cfg: FaultflowConfig, args: argparse.Namespace) -> str:
     return f"{text}\n  opened in {Path(found).name}"
 
 
-COMMANDS = {"write-vcd": write_vcd_command, "view-wave": view_wave_command}
+COMMANDS: dict[str, Any] = {
+    "write-vcd": write_vcd_command,
+    "view-wave": view_wave_command,
+}
 
 
 def run(cfg: FaultflowConfig, command: str, args: argparse.Namespace) -> str:
+    from faultflow.wave.block import show_block
+
     try:
-        return COMMANDS[command](cfg, args)
+        if command == "show-block":
+            return show_block(cfg, args)
+        return str(COMMANDS[command](cfg, args))
     except ScanError as exc:
         raise WaveError(str(exc)) from exc
