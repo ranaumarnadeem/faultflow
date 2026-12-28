@@ -556,7 +556,8 @@ def test_write_patterns_writes_the_exported_patterns_as_stil(
 ) -> None:
     """ff.py write-patterns writes the export as STIL -- each chain's cells in
     ScanStructures, a load_unload call per pattern and a last one for the last
-    unload, or with --no-overlap a load and an unload call per pattern -- whose
+    unload, or with --no-overlap a load and an unload call per pattern, the chain
+    test's call before them -- whose
     cycles every replay here checks (replay_on_cells); an export that isn't there
     is an error."""
     from faultflow.cli import main
@@ -576,7 +577,8 @@ def test_write_patterns_writes_the_exported_patterns_as_stil(
             cells = set(re.findall(r'ScanCells "([^"]+)";', text))
             assert cells == {"r0", "r1", "r2"}
             calls[len(flags)] = text.count('Call "load_unload"')
-        assert calls == {0: len(exported) + 1, 1: 2 * len(exported)}
+        # And one for the chain test.
+        assert calls == {0: len(exported) + 2, 1: 2 * len(exported) + 1}
         missing = ["--patterns", str(tmp_path / "none.json"), "-o", str(stil)]
         with pytest.raises(SystemExit) as exc:
             main([*common, *missing])

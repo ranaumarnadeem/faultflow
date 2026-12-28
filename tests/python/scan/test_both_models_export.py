@@ -125,6 +125,8 @@ def test_the_stil_has_a_block_per_kind_in_one_burst_or_a_file_each(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    from faultflow.scan.cell_map import resolve_scan_cell_map
+    from faultflow.scan.chain_test import chain_test
     from faultflow.scan.tester_program import chip_of, pattern_blocks
 
     c, exported = _exported(tmp_path, monkeypatch, core, *NEEDS_BOTH)
@@ -134,6 +136,8 @@ def test_the_stil_has_a_block_per_kind_in_one_burst_or_a_file_each(
     }
     assert all(kinds.values())
     chip = chip_of(json.loads(c.cfg.scan_manifest_path.read_text("utf-8")))
+    # The chains' own test is each file's first block: either can be run alone.
+    chains = chain_test(core, chip, exported[0], resolve_scan_cell_map(c.cfg))
     for flags in ([], ["--no-overlap"]):
         blocks = pattern_blocks(chip, exported, overlap=not flags)
         stil = tmp_path / "both.stil"
@@ -141,8 +145,9 @@ def test_the_stil_has_a_block_per_kind_in_one_burst_or_a_file_each(
         assert _write(tmp_path, stil, *flags) == 0
         assert f"patterns={len(exported)} " in capsys.readouterr().out
         text = stil.read_text("utf-8")
-        assert 'PatList { "two_clock"; "one_clock"; }' in text
-        assert expand(text) == model(list(chain.from_iterable(blocks.values())))
+        assert 'PatList { "chain_test"; "two_clock"; "one_clock"; }' in text
+        every = chain.from_iterable(blocks.values())
+        assert expand(text) == model([*chains, *every])
         assert parser_verdict(stil) == ""
 
         assert _write(tmp_path, stil, "--split", *flags) == 0
@@ -151,11 +156,12 @@ def test_the_stil_has_a_block_per_kind_in_one_burst_or_a_file_each(
             path = tmp_path / f"both_{kind}.stil"
             assert str(path) in said
             text = path.read_text("utf-8")
-            assert f'PatList {{ "{kind}"; }}' in text
-            assert expand(text) == model(blocks[kind])
+            assert f'PatList {{ "chain_test"; "{kind}"; }}' in text
+            assert expand(text) == model([*chains, *blocks[kind]])
             assert parser_verdict(path) == ""
             # A pattern has the number it has in the file of both kinds.
-            assert [f'"pattern {i}":' in text for i in range(len(exported))] == [
+            own = text[text.index(f'Pattern "{kind}"') :]
+            assert [f'"pattern {i}":' in own for i in range(len(exported))] == [
                 i in numbers for i in range(len(exported))
             ]
         assert "stuck-at coverage needs" in text.lower()
@@ -192,7 +198,7 @@ def test_a_plain_run_exports_and_writes_as_before(
     assert not c.cfg.coverage_report_path.with_name("coverage_summary.rpt").exists()
     stil = tmp_path / "chip.stil"
     assert _write(tmp_path, stil) == 0
-    assert 'PatList { "_pattern_"; }' in stil.read_text("utf-8")
+    assert 'PatList { "chain_test"; "_pattern_"; }' in stil.read_text("utf-8")
     capsys.readouterr()
     assert _write(tmp_path, stil, "--split") != 0
     assert "stuck_at,transition" in capsys.readouterr().err

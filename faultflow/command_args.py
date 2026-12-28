@@ -314,6 +314,11 @@ _WAVE = (
     Flag("str", "Slow to rise there", switch=True),
     Flag("stf", "Slow to fall there", switch=True),
     Flag("pattern", "This pattern, or several in a row: 17 or 17,18"),
+    Flag(
+        "chain-test",
+        "The chain test, 00110011 through every scan chain; with -pattern, before it",
+        switch=True,
+    ),
     Flag("patterns", "The exported pattern file (default: the campaign's last)", Path),
     Flag(
         "signals",
@@ -325,7 +330,15 @@ _WAVE = (
     Flag(
         "phase",
         "Only this part of the pattern (repeatable)",
-        choices=("setup", "preamble", "load", "launch", "capture", "unload"),
+        choices=(
+            "setup",
+            "preamble",
+            "chain_test",
+            "load",
+            "launch",
+            "capture",
+            "unload",
+        ),
         many=True,
     ),
     Flag(

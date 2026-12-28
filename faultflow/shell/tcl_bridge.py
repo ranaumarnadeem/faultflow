@@ -1031,6 +1031,7 @@ proc {name} {{args}} {{
         output: Path | None = None
         overlap = True
         split = False
+        chain_test = True
         index = 0
         while index < len(args):
             key = args[index]
@@ -1039,6 +1040,9 @@ proc {name} {{args}} {{
                 index += 1
             elif key == "-split":
                 split = True
+                index += 1
+            elif key == "-no_chain_test":
+                chain_test = False
                 index += 1
             elif key == "-patterns" and index + 1 < len(args):
                 patterns = Path(args[index + 1])
@@ -1055,12 +1059,16 @@ proc {name} {{args}} {{
         if patterns is None or output is None:
             raise ShellError(
                 "usage: write_patterns -patterns <file.json> -o <file.stil> "
-                "[-no_overlap] [-split]",
+                "[-no_overlap] [-split] [-no_chain_test]",
                 "CONFIG",
                 "INVALID_OPTION",
             )
         return self.session.write_patterns(
-            patterns=patterns, output=output, overlap=overlap, split=split
+            patterns=patterns,
+            output=output,
+            overlap=overlap,
+            split=split,
+            chain_test=chain_test,
         )
 
     def _write_cnf(self, args: list[str]) -> Any:

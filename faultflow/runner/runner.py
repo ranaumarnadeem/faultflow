@@ -133,11 +133,15 @@ from faultflow.scan.sharing import (
     pin_sharing,
     shared_scan_inputs,
 )
+from faultflow.scan.chain_test import CHAIN_TEST, NoChainTest
+from faultflow.scan.chain_test import chain_test as chain_test_of
 from faultflow.scan.stil import write_stil
 from faultflow.scan.timing import Timing
 from faultflow.scan.tester_program import (
     ONE_CLOCK,
     TWO_CLOCK,
+    Chip,
+    Cycle,
     check_chip_setup,
     chip_of,
     for_both_models,
@@ -1914,13 +1918,17 @@ class Runner:
         *,
         overlap: bool = True,
         split: bool = False,
+        chain_test: bool = True,
     ) -> str:
         """Scan patterns `sim --scan --export-patterns` exported, as STIL: the
         cycles a tester applies to the chip (faultflow.scan.tester_program), the
         scanned netlist or the one compression or compaction composed -- each
         load overlapping the unload before, or each pattern alone. A run for both
         fault models has a pattern block per kind of pattern, in one file, or with
-        ``split`` a file each, beside ``output`` and named after it and the kind."""
+        ``split`` a file each, beside ``output`` and named after it and the kind. A
+        block of its own, first in each file, tests the scan chains
+        (faultflow.scan.chain_test), unless ``chain_test`` is off or the chip is taken
+        through a decompressor or compactor."""
         manifest_path = self._scan_manifest_path()
         if not manifest_path.exists():
             raise RunnerError(f"scan manifest not found: {manifest_path}")
@@ -1947,12 +1955,16 @@ class Runner:
         try:
             chip = chip_of(manifest)
             blocks = pattern_blocks(chip, exported, overlap=overlap)
+            tested, why = (
+                self._chain_test(chip, exported) if chain_test else ({}, "off")
+            )
             timing = Timing(self.cfg.clock_speeds, chip.clocks, self.cfg.clock_groups)
-            files = {output: blocks}
+            files = {output: {**tested, **blocks}}
             if split:
                 files = {
                     output.with_name(f"{output.stem}_{name}{output.suffix}"): {
-                        name: blocks[name]
+                        **tested,
+                        name: blocks[name],
                     }
                     for name in (TWO_CLOCK, ONE_CLOCK)
                     if name in blocks
@@ -1976,8 +1988,33 @@ class Runner:
             f"patterns written top={self.cfg.top} chip={chip.top} "
             f"patterns={len(exported)} cycles={sum(map(len, blocks.values()))} "
             f"overlapped={'yes' if overlap else 'no'} "
+            f"chain_test={'yes' if tested else f'no ({why})'} "
             + " ".join(f"stil={path}" for path in texts)
         )
+
+    def _chain_test(
+        self, chip: Chip, patterns: Sequence[Mapping[str, Any]]
+    ) -> tuple[dict[str, list[Cycle]], str]:
+        """The chain test as a pattern block, or none and why."""
+        core = _load_core()
+        if core is None:
+            raise RunnerError("C++ extension _faultflow_core is required")
+        if not patterns:
+            return {}, "no patterns"
+        if self.cfg.simulation.engine == "x":
+            return {}, "the X engine"
+        try:
+            program = chain_test_of(
+                core,
+                chip,
+                patterns[0],
+                resolve_scan_cell_map(self.cfg),
+                unsupported=self.cfg.simulation.unsupported_cells,
+                blackbox_instances=self.cfg.blackbox_instances,
+            )
+        except NoChainTest as exc:
+            return {}, str(exc)
+        return {CHAIN_TEST: program}, ""
 
     def write_cnf(self, site: str, fault_type: str, output: Path) -> str:
         """The per-fault CNF native ATPG solves for one fault of the

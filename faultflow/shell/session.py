@@ -874,11 +874,17 @@ class ProjectSession:
         output: Path,
         overlap: bool = True,
         split: bool = False,
+        chain_test: bool = True,
     ) -> OperationResult:
         if not self.scan_inserted:
             raise precondition("run add_scan first", "SCAN_REQUIRED")
         return self.service.write_patterns(
-            self.materialize_config(), patterns, output, overlap=overlap, split=split
+            self.materialize_config(),
+            patterns,
+            output,
+            overlap=overlap,
+            split=split,
+            chain_test=chain_test,
         )
 
     def scan_compress(self, options: Mapping[str, str]) -> OperationResult:

@@ -205,11 +205,18 @@ class FlowService:
         *,
         overlap: bool = True,
         split: bool = False,
+        chain_test: bool = True,
     ) -> OperationResult:
         log.info("patterns start  top=%s", cfg.top)
         runner = self._runner(cfg)
         message = str(
-            runner.write_patterns(patterns, output, overlap=overlap, split=split)
+            runner.write_patterns(
+                patterns,
+                output,
+                overlap=overlap,
+                split=split,
+                chain_test=chain_test,
+            )
         )
         return OperationResult("write-patterns", cfg.top, message)
 

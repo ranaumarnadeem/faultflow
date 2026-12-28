@@ -655,6 +655,12 @@ def _parser() -> argparse.ArgumentParser:
         "(<output>_two_clock) and one for the one-clock ones (<output>_one_clock), not "
         "one file with a pattern block each",
     )
+    write_patterns.add_argument(
+        "--no-chain-test",
+        action="store_true",
+        help="Leave out the chain test, 00110011 through every scan chain, that "
+        "otherwise comes first",
+    )
 
     write_cnf = sub.add_parser(
         "write-cnf",
@@ -1225,6 +1231,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.output,
                 overlap=not args.no_overlap,
                 split=args.split,
+                chain_test=not args.no_chain_test,
             )
             print(written.message)
         elif args.command == "write-cnf":

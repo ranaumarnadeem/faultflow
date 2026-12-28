@@ -467,6 +467,13 @@ The chip is the scanned netlist, or with scan compression or compaction the one
 `scan-compress` or `scan-compact` wrote (with both, the compacted one). Patterns of a
 `--bypass` run go through its plain pins, the bypass pin at 1; a file holds either those
 or the compressed ones, not both.
+The first pattern block, `chain_test`, tests the scan chains themselves: `00110011...` through
+every chain at once, with no capture, compared as it comes out. It takes every flop through both
+values and both changes, so a tester that fails it has a broken chain, not broken logic. It runs
+under the patterns' own test setup and input values, and its expected values are simulated on the
+chip's netlist. It adds no coverage: the scan path's faults stay `excluded_scan`.
+`--no-chain-test` leaves it out. A chip taken through a decompressor or a compactor has none, nor
+has a run on the X engine: the command's output says why.
 The patterns of a run for
 [both fault models](configuration.md#one-pattern-set-for-both-fault-models) are two
 pattern blocks in one burst: `two_clock`, the patterns with a launch and a capture pulse,
@@ -476,8 +483,8 @@ pattern's number is its place in the exported file. With `--split` each block is
 `-o chip.stil` gives `chip_two_clock.stil` and `chip_one_clock.stil` (none when no
 pattern is of that kind). The patterns are compacted before they are split, so two files
 and one file with two blocks are the same test.
-The Tcl shell's `write_patterns -patterns PATH -o PATH [-no_overlap] [-split]` does the
-same.
+The Tcl shell's `write_patterns -patterns PATH -o PATH [-no_overlap] [-split]
+[-no_chain_test]` does the same.
 
 | Option | Required | Meaning |
 |---|---|---|
@@ -485,6 +492,7 @@ same.
 | `-o PATH`, `--output PATH` | yes | The STIL file to write |
 | `--no-overlap` | no | Apply each pattern alone: its unload doesn't overlap the next load |
 | `--split` | no | Patterns of a run for both fault models: a file for the two-clock patterns and one for the one-clock ones |
+| `--no-chain-test` | no | Leave out the chain test |
 
 What the STIL holds:
 
@@ -577,7 +585,8 @@ one, for GTKWave, Surfer or any other viewer. `view-wave` also opens it.
   Without a fault the waveform is the good chip's.
 - **The pattern** is the first exported one that shows the fault, found by simulating it, or the
   one `--pattern` names, which also works for a fault no pattern shows. Two or more are
-  applied in a row, each loading while the one before unloads. Numbers are places in the
+  applied in a row, each loading while the one before unloads. `--chain-test` shows the STIL's
+  chain test, alone or before them, with `chain_test` and `scan_test` in `info`. Numbers are places in the
   exported file, from 0. The file is the scan campaign's last `--export-patterns`, or `--patterns`.
 - **Without scan**, the vectors of the last `sim` campaign, for a design without flip-flops.
 

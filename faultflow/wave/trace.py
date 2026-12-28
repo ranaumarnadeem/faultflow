@@ -10,7 +10,8 @@ ScanProtocolFaultRequest): not in the setup, the preamble or the load, which Fau
 takes as fault-free. A stuck-at acts from the launch or the capture through the unload,
 a transition only in the capture. Of a launch-on-capture pattern, a stuck-at on a scan
 flop's data, clear or preset pin leaves the unload alone. A load that also unloads the
-pattern before runs with the fault, as on the chip."""
+pattern before runs with the fault, as on the chip, and so does a chain test: a
+transition fault's net, which it shifts slowly, is taken as stuck."""
 
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from faultflow.scan.chain_test import CHAIN_TEST
 from faultflow.scan.errors import ScanError
 from faultflow.scan.tester_program import Chip, Cycle
 from faultflow.scan.timing import CycleTiming, Timing
@@ -58,6 +60,8 @@ class Steps:
 def _acts(cycle: Cycle, fault: Fault | None, launched: bool) -> bool:
     if fault is None:
         return False
+    if cycle.phase == CHAIN_TEST:
+        return True
     if fault.kind in TRANSITION:
         return cycle.phase == "capture"
     if cycle.phase in ("launch", "capture"):
@@ -155,8 +159,13 @@ def failures(
     """What the tester sees fail on the faulty chip (without a fault, the good one),
     from every power-up state alike. ``column``: an output's place in ``values``, and
     ``site`` the fault's. A transition fault fails only the patterns that make the good
-    chip switch its net between launch and capture."""
+    chip switch its net between launch and capture.
+
+    A fault may leave a chain test's bits to how the flops powered up (a flop that no
+    longer shifts, but counts): if every power-up state fails somewhere, all the
+    compares any of them fails are given."""
     found: list[Seen] = []
+    loose: list[tuple[Seen, set[int]]] = []  # a chain test's, and the states failing
     switched: dict[int, bool] = {}
     if fault is not None and fault.kind in TRANSITION:
         before: dict[int, int] = {}
@@ -173,13 +182,18 @@ def failures(
     masks = [(1 if fault is None else 2) << 2 * k for k in range(power_ups)]
     for number, cycle in enumerate(program):
         source = cycle.pattern if cycle.unloading is None else cycle.unloading
-        if switched and not switched.get(source):
+        if switched and cycle.phase != CHAIN_TEST and not switched.get(source):
             continue
         row = values[steps.first[number]]
         for output, wanted in cycle.expect.items():
             if wanted is None:
                 continue
-            seen = {int(bool(row[column[output]] & mask)) for mask in masks}
-            if seen == {1 - int(wanted)}:
+            bits = [int(bool(row[column[output]] & mask)) for mask in masks]
+            failing = {k for k, bit in enumerate(bits) if bit != int(wanted)}
+            if cycle.phase == CHAIN_TEST and failing:
+                loose.append((Seen(number, output), failing))
+            elif len(failing) == power_ups:
                 found.append(Seen(number, output))
+    if len(set().union(*(states for _, states in loose))) == power_ups:
+        found = [seen for seen, _ in loose] + found
     return found

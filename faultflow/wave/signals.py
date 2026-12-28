@@ -7,11 +7,13 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from faultflow.scan.chain_test import CHAIN_TEST
 from faultflow.scan.tester_program import Chip, Cycle
 from faultflow.wave.trace import Seen, Steps
 from faultflow.wave.vcd import Signal
 
 POWER_UPS = 4
+SHIFTS = ("load", "unload", CHAIN_TEST)
 _BIT = re.compile(r"(.*)\[(\d+)\]")
 
 
@@ -95,6 +97,8 @@ def build(
             ("phase", "string"),
             ("pattern", "integer"),
             ("unloading", "integer"),
+            ("chain_test", "wire"),
+            ("scan_test", "wire"),
             ("shift_count", "integer"),
             ("fault_active", "wire"),
             ("fail", "wire"),
@@ -102,8 +106,10 @@ def build(
     }
     if all(c.unloading in (None, c.pattern) for c in program):
         del info["unloading"]
-    if not any(c.phase in ("load", "unload") for c in program):
+    if not any(c.phase in SHIFTS for c in program):
         del info["shift_count"]
+    if not any(c.phase == CHAIN_TEST for c in program):
+        del info["chain_test"], info["scan_test"]
     if not faulty:
         del info["fault_active"]
     pins = []
@@ -161,8 +167,12 @@ def build(
             source = cycle.pattern if cycle.unloading is None else cycle.unloading
             info["unloading"].at(start, str(source))
         if "shift_count" in info:
-            shifting = cycle.phase in ("load", "unload")
+            shifting = cycle.phase in SHIFTS
             info["shift_count"].at(start, str(count if shifting else 0))
+        if "chain_test" in info:
+            info["chain_test"].at(start, str(int(cycle.phase == CHAIN_TEST)))
+            scan = cycle.phase not in (CHAIN_TEST, "setup", "preamble")
+            info["scan_test"].at(start, str(int(scan)))
         if faulty:
             info["fault_active"].at(start, str(int(steps.active[steps.first[number]])))
         if number in failing:

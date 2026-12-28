@@ -529,7 +529,8 @@ COMMAND_HELP = {
     ),
     "write_patterns": CommandHelp(
         "Output",
-        "write_patterns -patterns <file.json> -o <file.stil> [-no_overlap] [-split]",
+        "write_patterns -patterns <file.json> -o <file.stil> [-no_overlap] [-split] "
+        "[-no_chain_test]",
         "Write exported scan patterns as STIL",
         "The patterns run_atpg -export-patterns wrote, as the cycles a tester "
         "applies to the chip -- the scanned netlist, or the one scan compression "
@@ -537,7 +538,8 @@ COMMAND_HELP = {
         "one load_unload procedure. Each load also unloads the pattern before; "
         "-no_overlap applies each pattern alone, as FaultFlow grades it. Patterns of "
         "a run for both fault models are two pattern blocks, two_clock and one_clock; "
-        "-split writes a file for each. No WGL.",
+        "-split writes a file for each. First comes a chain test, 00110011 through "
+        "every scan chain; -no_chain_test leaves it out. No WGL.",
         "add_scan, and patterns exported from this scan campaign.",
         "write_patterns -patterns patterns.json -o chip.stil",
     ),

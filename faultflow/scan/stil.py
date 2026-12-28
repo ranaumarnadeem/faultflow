@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from typing import Any, Mapping, Sequence
 
+from faultflow.scan.chain_test import CHAIN_TEST
 from faultflow.scan.errors import ScanError
 from faultflow.scan.timing import CycleTiming, Timing, in_ns
 from faultflow.scan.tester_program import ONE_BLOCK, ONE_CLOCK, TWO_CLOCK, Chip, Cycle
@@ -46,8 +47,10 @@ AT_SPEED_TABLE = "_at_speed_"
 PROCEDURE = "load_unload"
 SETUP_MACRO = "test_setup"
 BURST = "_burst_"
-# What the header says of a run for both fault models' Pattern blocks.
+# What the header says of the Pattern blocks with a name of their own.
 BLOCK_NOTES = {
+    CHAIN_TEST: "00110011 through every scan chain, no capture: run it first, a chip "
+    "that fails it has a broken chain.",
     TWO_CLOCK: "a launch and a capture pulse after each load, for transition and "
     "stuck-at faults.",
     ONE_CLOCK: "one capture pulse after each load, for the stuck-at faults the "
@@ -348,7 +351,7 @@ class _Patterns:
                 self._setup(pattern, cycles)
             elif phase == "preamble":
                 self._preamble(pattern, cycles)
-            elif phase in ("load", "unload"):
+            elif phase in ("load", "unload", CHAIN_TEST):
                 self._shifts(pattern, cycles)
             elif phase in ("launch", "capture"):
                 self._table(table)

@@ -69,6 +69,8 @@ Implemented today:
 - **Waveforms** (`write_vcd`, `view_wave`): the exported pattern that shows a fault, played on
   the good and the faulty chip and written as a VCD for GTKWave or Surfer. Plain scan patterns,
   stuck-at and launch on capture, and combinational vectors.
+- **A chain test** before the patterns in the STIL: `00110011` through every scan chain, which
+  tells a broken chain from broken logic.
 - **Two tester clock speeds** (`[clocks] test_mhz`, `functional_mhz`, by clock where they
   differ): the STIL runs a transition pattern's launch and capture at functional speed.
 - **Per-fault CNF export** (`write-cnf`): the CNF native ATPG solves for one fault, as

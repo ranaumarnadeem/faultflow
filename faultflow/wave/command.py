@@ -24,6 +24,7 @@ from faultflow.db import CAMPAIGN_TYPE_COMB, connect
 from faultflow.netlist.cell_names import FLOP, LATCH
 from faultflow.netlist.graph import NetlistGraph, Place
 from faultflow.netlist.show import Looker, fault_kind
+from faultflow.scan.chain_test import CHAIN_TEST, chain_test
 from faultflow.scan.cell_map import resolve_scan_cell_map
 from faultflow.scan.errors import ScanError
 from faultflow.scan.tester_program import Chip, Cycle, chip_of, cycles, port_bits
@@ -73,6 +74,7 @@ class _Bench:
         self.patterns: Sequence[Any]
         self.source = ""
         self.flops: frozenset[str] = frozenset()  # on the chains
+        self.before: list[Cycle] = []  # the chain test, when asked for
 
     def _index(self) -> None:
         """Compiled nets, by fault site key and by Yosys net."""
@@ -119,7 +121,7 @@ class _Bench:
     ) -> tuple[list[Cycle], Steps, list[bytes], dict[int, int], list[Seen]]:
         """The patterns' cycles, their steps, the values of ``nets`` and of what the
         compares need, each net's column in them, and what fails."""
-        program = self.program(numbers)
+        program = [*self.before, *(self.program(numbers) if numbers else [])]
         steps = steps_of(self.chip, program, self.timing, fault)
         outputs = {
             port: self.nets[net]
@@ -247,6 +249,15 @@ class _ScanBench(_Bench):
 
     def launches(self, number: int) -> bool:
         return bool(self.patterns[number].get("launch"))
+
+    def add_chain_test(self) -> None:
+        self.before = chain_test(
+            self.core,
+            self.chip,
+            self.patterns[0],
+            self.cell_map,
+            unsupported=self.policy,
+        )
 
 
 class _VectorBench(_Bench):
@@ -545,7 +556,13 @@ def make(cfg: FaultflowConfig, args: argparse.Namespace) -> tuple[str, Path]:
         raise WaveError(f"{bench.source} has no patterns")
     fault = bench.fault(target)
     which = ""
-    if args.pattern is not None:
+    if args.chain_test:
+        if not isinstance(bench, _ScanBench):
+            raise WaveError("a chain test needs scan chains: run scan first")
+        bench.add_chain_test()
+    if args.chain_test and args.pattern is None:
+        numbers = []
+    elif args.pattern is not None:
         numbers = _numbers(args.pattern, len(bench.patterns))
     elif fault is None:
         numbers = [0]
@@ -581,14 +598,17 @@ def make(cfg: FaultflowConfig, args: argparse.Namespace) -> tuple[str, Path]:
     )
     start, end = _window(wave, args.phase)
     output = Path(args.output) if args.output else _default_output(cfg, args, numbers)
-    comment = f"{cfg.top}: {target.text or 'fault-free'}, pattern {args_text(numbers)}"
+    what = f"pattern {args_text(numbers)}" if numbers else ""
+    if args.chain_test:
+        what = f"the chain test{f' and {what}' if what else ''}"
+    comment = f"{cfg.top}: {target.text or 'fault-free'}, {what}"
     write_vcd(output, wave.signals, start=start, end=end, comment=comment)
     save = output.with_suffix(".gtkw")
     write_gtkw(save, output, wave.signals, marker=max(start, min(wave.marker, end)))
     lines = [
         f"waveform written: {output} ({in_ns(end - start)}, "
         f"{len(wave.signals)} signals; GTKWave: {save})",
-        f"  {target.text or 'fault-free'}, pattern {args_text(numbers)}{which}",
+        f"  {target.text or 'fault-free'}, {what}{which}",
     ]
     if fault is not None:
         lines.append(f"  {_seen(bench, program, steps, failed)}")
@@ -603,7 +623,11 @@ def _default_output(
     cfg: FaultflowConfig, args: argparse.Namespace, numbers: Sequence[int]
 ) -> Path:
     what = f"fault{args.fault}_" if args.fault is not None else ""
-    name = f"{what}pattern{'_'.join(str(n) for n in numbers)}.vcd"
+    if args.chain_test:
+        what += "chain_test_" if numbers else "chain_test"
+    if numbers:
+        what += f"pattern{'_'.join(str(n) for n in numbers)}"
+    name = f"{what}.vcd"
     return Path(cfg.output_dir) / "waves" / name
 
 
@@ -623,12 +647,12 @@ def _seen(
     """Where the fault is first seen: the output, and in an unload the flop whose
     captured bit it is."""
     if not failed:
-        return "no compare fails: these patterns don't show it"
+        return "no compare fails: this doesn't show it"
     first = failed[0]
     cycle = program[first.cycle]
     when = steps.start[first.cycle] + steps.timing[first.cycle].strobe
     where = f"at {first.output}"
-    if cycle.phase != "capture" and first.output in bench.chip.scan_outs:
+    if cycle.phase in ("load", "unload") and first.output in bench.chip.scan_outs:
         index = bench.chip.scan_outs.index(first.output)
         shifted = 0
         while (
@@ -644,6 +668,9 @@ def _seen(
             name = bench.graph.row(flops[at]).name
             where += f", the bit {name} captured ({chain}, place {at})"
     more = f"; {len(failed)} compares fail" if len(failed) > 1 else ""
+    if cycle.phase == CHAIN_TEST:
+        chain = list(bench.graph.chains)[bench.chip.scan_outs.index(first.output)]
+        where += f", the end of {chain}"
     wanted = cycle.expect[first.output]
     return (
         f"first seen in the {cycle.phase}, at {in_ns(when)}, {where}: "
