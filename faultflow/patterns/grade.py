@@ -13,6 +13,8 @@ from faultflow.scan.sharing import shared_scan_inputs
 from faultflow.wave.command import ScanBench
 from faultflow.wave.trace import TRANSITION, Fault
 
+PART = 63 * 8  # faults whose failing bits are asked for at once
+
 
 class ProtocolGrader:
     def __init__(self, bench: ScanBench, manifest: Mapping[str, Any]) -> None:
@@ -67,19 +69,26 @@ class ProtocolGrader:
         """What each fault the pattern detects fails, by the fault's index: outputs at
         the capture, and scan outputs with the shift of the unload."""
         found = {}
-        for (transition, own_pin), members in self._groups(raw, faults, False).items():
-            for index, lane in self._passing(
-                raw, faults, members, transition, own_pin, bits=True
-            ):
-                found[index] = (
-                    list(lane["diff_outputs"]),
-                    [
-                        (self._bench.chip.scan_outs[chain], shift)
-                        for chain, wrong in lane["diff_unload_seqs"].items()
-                        for shift, bit in enumerate(wrong)
-                        if bit
-                    ],
-                )
+        # Every bit of every fault is a lot of memory: only of the detected, in parts.
+        shown = sorted(self.detects(raw, faults))
+        for at in range(0, len(shown), PART):
+            part = shown[at : at + PART]
+            some = [faults[i] for i in part]
+            for (transition, own_pin), members in self._groups(
+                raw, some, False
+            ).items():
+                for index, lane in self._passing(
+                    raw, some, members, transition, own_pin, bits=True
+                ):
+                    found[part[index]] = (
+                        list(lane["diff_outputs"]),
+                        [
+                            (self._bench.chip.scan_outs[chain], shift)
+                            for chain, wrong in lane["diff_unload_seqs"].items()
+                            for shift, bit in enumerate(wrong)
+                            if bit
+                        ],
+                    )
         return found
 
     def _passing(

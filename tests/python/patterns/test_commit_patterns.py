@@ -268,3 +268,26 @@ def test_the_shell_commands(tmp_path: Path, require_cpp_core: Any) -> None:
         bridge.eval(code % fault["id"])
     text = bridge.decode_result(bridge.eval("commit_patterns"))
     assert text is not None and "run write_patterns" in str(text["message"])
+
+
+@pytest.mark.parametrize("says", ["everything", "nothing"])
+def test_only_the_protocol_credits(
+    short: Work, monkeypatch: pytest.MonkeyPatch, says: str
+) -> None:
+    """The ATPG view chooses the patterns, but isn't believed: with one that says a
+    pattern detects every fault, or none, no credit is lost and none is made up."""
+
+    def detects(self: Any, index: int, faults: set[int]) -> set[int]:
+        return set(faults) if says == "everything" else set()
+
+    monkeypatch.setattr(commit_module._View, "detects", detects)
+    before = set(short.faults("detected"))
+    for fault in list(short.faults("undetected"))[:6]:
+        try:
+            main(["new-pattern", "--fault", str(fault), *RAISED, *short.where])
+        except SystemExit:
+            continue  # no pattern can show it
+    said = short.json("commit-patterns")
+    after = set(short.faults("detected"))
+    assert after == before | set(said["faults_gained"])
+    short.credits_hold()

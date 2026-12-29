@@ -1,10 +1,12 @@
 """``commit-patterns``: put the waiting patterns into the campaign.
 
-Fault simulation runs again on the old patterns and the new ones together, every fault
-by the full scan protocol. By default the smallest set found is kept: the new patterns
-go first, then the old ones from the last back, and one that detects nothing the set
-doesn't is dropped; a second pass drops what that leaves spare. With ``keep_all`` the
-old ones stay, with their numbers, and the new ones follow.
+Fault simulation runs again on the old patterns and the new ones together. By default
+the smallest set found is kept: the new patterns go first, then the old ones from the
+last back, and one that detects nothing the set doesn't is dropped; a second pass drops
+what that leaves spare. That is done on the campaign's ATPG view, which is fast. The
+full scan protocol then grades every fault on the pattern kept for it, and only its word
+counts: a fault it doesn't confirm there is tried on the other patterns, the kept ones
+first. With ``keep_all`` the old ones stay, with their numbers, and the new ones follow.
 
 No fault may be lost: if the patterns don't show one the campaign credits, nothing is
 changed. The database, the exported file and the reports change together: the file is
@@ -22,10 +24,57 @@ from typing import Any
 from faultflow.patterns.campaign import Campaign, Graded, PatternError, Waiting
 from faultflow.patterns.grade import ProtocolGrader
 from faultflow.runner.compaction import _drop_spares, _insert_compacted_run
+from faultflow.scan.site_resolution import fault_type_to_sa_code
+from faultflow.wave.command import over_patterns
 from faultflow.wave.fresh import view_of
 
 # Not an ATPG run of the campaign's: its patterns are other runs' (_pattern_runs).
 SOURCE = "compacted_commit_patterns"
+
+
+class _View:
+    """The patterns on the campaign's ATPG view: what each detects there."""
+
+    def __init__(self, campaign: Campaign, patterns: list[dict[str, Any]]) -> None:
+        bench = campaign.bench
+        self._core, self._policy = bench.core, bench.policy
+        self._cell_map = str(bench.cell_map)
+        path, _, self._inputs = view_of(bench)
+        self._path = str(path)
+        self._rows = _vector_rows(campaign, patterns)
+        with campaign.db() as conn:
+            self._targets = {
+                int(row["id"]): (
+                    int(row["id"]),
+                    int(row["net"]),
+                    fault_type_to_sa_code(str(row["fault_type"])),
+                )
+                for row in conn.execute(
+                    "SELECT id, atpg_compiled_net_index AS net, fault_type FROM faults "
+                    "WHERE campaign_id = ? AND atpg_compiled_net_index IS NOT NULL",
+                    (campaign.id,),
+                )
+            }
+
+    def has(self, fault_id: int) -> bool:
+        return fault_id in self._targets
+
+    def detects(self, index: int, faults: set[int]) -> set[int]:
+        def frame(bits: str) -> dict[str, bool]:
+            return {name: bit == "1" for name, bit in zip(self._inputs, bits)}
+
+        _, capture, launch = self._rows[index]
+        targets = [self._targets[fault_id] for fault_id in sorted(faults)]
+        common: tuple[Any, ...] = (self._inputs, targets, self._policy, [])
+        if launch:
+            found = self._core.compaction_pair_detections_preloaded(
+                self._path, self._cell_map, frame(launch), frame(capture), *common
+            )
+        else:
+            found = self._core.compaction_detections_preloaded(
+                self._path, self._cell_map, frame(capture), *common
+            )
+        return set(found)
 
 
 @dataclass(frozen=True)
@@ -55,20 +104,47 @@ def choose(campaign: Campaign, waiting: list[Waiting], *, keep_all: bool) -> Res
         rejected = {fresh[i] for i in range(len(fresh))} - {fresh[i] for i in kept}
         return {open_[i].id for i in found - rejected}
 
-    def select(order: list[int]) -> tuple[list[int], dict[int, set[int]]]:
-        left = {g.id: g for g in faults}
-        chosen: list[int] = []
-        reasons: dict[int, set[int]] = {}
-        for index in order:
+    def smallest() -> dict[int, set[int]]:
+        """The patterns of the smallest set found, each with the faults it is kept
+        for."""
+        view = _View(campaign, patterns)
+        seen = {g.id for g in faults if view.has(g.id)}
+
+        def select(order: list[int]) -> tuple[list[int], dict[int, set[int]]]:
+            left = set(seen)
+            kept_for: dict[int, set[int]] = {}
+            for index in order:
+                if not left:
+                    break
+                found = view.detects(index, left)
+                if found:
+                    kept_for[index] = found
+                    left -= found
+            return sorted(kept_for), kept_for
+
+        order = [*range(len(old), len(patterns)), *reversed(range(len(old)))]
+        chosen, kept_for = _drop_spares(select, select(order)[0])
+        by_id = {g.id: g for g in faults}
+        confirmed = over_patterns(
+            lambda i: detects(i, [by_id[f] for f in sorted(kept_for[i])]), chosen
+        )
+        shown = dict(zip(chosen, confirmed))
+        left = set(by_id) - set().union(*shown.values())
+        # The kept patterns first, then the others: what the protocol sees there of the
+        # faults that are left.
+        for numbers in (chosen, [i for i in order if i not in shown]):
             if not left:
                 break
-            found = detects(index, list(left.values()))
-            if found:
-                chosen.append(index)
-                reasons[index] = found
-                for fault_id in found:
-                    del left[fault_id]
-        return sorted(chosen), reasons
+            open_ = [by_id[f] for f in sorted(left)]
+            for index, found in zip(
+                numbers, over_patterns(lambda i: detects(i, open_), numbers)
+            ):
+                if found & left:
+                    shown.setdefault(index, set()).update(found & left)
+                    left -= found
+                if not left:
+                    break
+        return {index: found for index, found in sorted(shown.items()) if found}
 
     if keep_all:
         kept = list(range(len(patterns)))
@@ -78,9 +154,8 @@ def choose(campaign: Campaign, waiting: list[Waiting], *, keep_all: bool) -> Res
             reasons[index] = detects(index, opened)
             opened = [g for g in opened if g.id not in reasons[index]]
     else:
-        new = list(range(len(old), len(patterns)))
-        kept, reasons = select([*new, *reversed(range(len(old)))])
-        kept, reasons = _drop_spares(select, kept)
+        reasons = smallest()
+        kept = list(reasons)
         shown = set().union(*reasons.values()) if reasons else set()
         lost = [g for g in faults if g.detected and g.id not in shown]
         if lost:
@@ -123,8 +198,9 @@ def _vector_rows(campaign: Campaign, patterns: list[dict[str, Any]]) -> list[Any
         ]
         for entry in ports.values()
     }
-    rows = []
-    for number, pattern in enumerate(patterns):
+
+    def row(number: int) -> tuple[int, str, str]:
+        pattern = bench.patterns[first + number]
         loaded = {
             # The first bit in goes farthest; a short chain's is behind padding.
             port: bool(pattern["load_seqs"][chain][longest - 1 - position])
@@ -140,21 +216,29 @@ def _vector_rows(campaign: Campaign, patterns: list[dict[str, Any]]) -> list[Any
             )
 
         if not pattern.get("launch"):
-            rows.append((number + 1, bits(loaded), ""))
-            continue
+            return number + 1, bits(loaded), ""
         # What the launch leaves in the flops, as the capture finds it.
-        bench.patterns.append(pattern)
-        try:
-            at = len(bench.patterns) - 1
-            program, steps, values, place, _ = bench.play(
-                [at], list(q_nets.values()), None, until="capture", strobes=True
-            )
-        finally:
-            bench.patterns.pop()
-        row = values[steps.first[len(program) - 1]]
-        captured = {port: bool(row[place[net]] & 1) for port, net in q_nets.items()}
-        rows.append((number + 1, bits(captured), bits(loaded)))
-    return rows
+        program, steps, values, place, _ = bench.play(
+            [first + number],
+            list(q_nets.values()),
+            None,
+            until="capture",
+            strobes=True,
+        )
+        at = values[steps.first[len(program) - 1]]
+        captured = {port: bool(at[place[net]] & 1) for port, net in q_nets.items()}
+        return number + 1, bits(captured), bits(loaded)
+
+    # The simulator plays the bench's patterns.
+    first = len(bench.patterns)
+    bench.patterns += patterns
+    try:
+        numbers = range(len(patterns))
+        if any(pattern.get("launch") for pattern in patterns):
+            return list(over_patterns(row, numbers))
+        return [row(number) for number in numbers]
+    finally:
+        del bench.patterns[first:]
 
 
 def commit(campaign: Campaign, result: Result, waiting: list[Waiting]) -> Path:
