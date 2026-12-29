@@ -1,0 +1,30 @@
+s13207 stuck_at dynamic test_stuck_at=100.000 fault_stuck_at=98.592 atpg=272 reversed=205 merged=36 patterns=36 two_clock=0 compaction_s=6.2 missed=0 warnings=0 load=19.68
+s13207 stuck_at reverse test_stuck_at=100.000 fault_stuck_at=98.592 atpg=272 patterns=205 two_clock=0 compaction_s=3.8 missed=0 warnings=0 load=19.35
+s13207 transition dynamic test_transition=99.738 fault_transition=78.006 atpg=334 reversed=265 merged=59 patterns=59 two_clock=59 compaction_s=15.3 missed=0 warnings=0 load=18.52
+s13207 transition reverse test_transition=99.738 fault_transition=78.006 atpg=334 patterns=265 two_clock=265 compaction_s=6.8 missed=0 warnings=0 load=18.40
+s9234_1 stuck_at reverse test_stuck_at=100.000 fault_stuck_at=98.906 atpg=347 patterns=226 two_clock=0 compaction_s=1.0 missed=0 warnings=0 load=18.56
+s9234_1 stuck_at dynamic test_stuck_at=100.000 fault_stuck_at=98.906 atpg=347 reversed=226 merged=87 patterns=86 two_clock=0 compaction_s=2.7 missed=0 warnings=0 load=18.35
+s13207 stuck_at,transition dynamic test_stuck_at=100.000 fault_stuck_at=98.592 test_transition=99.738 fault_transition=78.006 reversed=86 merged=71 patterns=70 two_clock=67 compaction_s=41.6 missed=0 warnings=0 load=19.45
+s13207 stuck_at,transition reverse test_stuck_at=100.000 fault_stuck_at=98.592 test_transition=99.738 fault_transition=78.006 patterns=285 two_clock=280 compaction_s=30.4 missed=0 warnings=0 load=19.86
+s9234_1 transition reverse test_transition=99.651 fault_transition=86.839 atpg=509 patterns=372 two_clock=372 compaction_s=8.0 missed=0 warnings=0 load=20.75
+s9234_1 transition dynamic test_transition=99.651 fault_transition=86.839 atpg=509 reversed=372 merged=209 patterns=200 two_clock=200 compaction_s=25.1 missed=0 warnings=0 load=20.72
+s5378 stuck_at reverse test_stuck_at=100.000 fault_stuck_at=99.552 atpg=404 patterns=304 two_clock=0 compaction_s=1.9 missed=0 warnings=0 load=26.94
+s5378 stuck_at dynamic test_stuck_at=100.000 fault_stuck_at=99.552 atpg=404 reversed=304 merged=126 patterns=126 two_clock=0 compaction_s=5.8 missed=0 warnings=0 load=26.34
+s9234_1 stuck_at,transition reverse test_stuck_at=100.000 fault_stuck_at=98.906 test_transition=99.651 fault_transition=86.839 patterns=378 two_clock=377 compaction_s=23.4 missed=0 warnings=0 load=25.91
+s9234_1 stuck_at,transition dynamic test_stuck_at=100.000 fault_stuck_at=98.906 test_transition=99.651 fault_transition=86.839 reversed=215 merged=202 patterns=198 two_clock=197 compaction_s=65.1 missed=0 warnings=0 load=23.29
+s5378 transition reverse test_transition=99.379 fault_transition=71.702 atpg=503 patterns=364 two_clock=364 compaction_s=9.9 missed=0 warnings=0 load=21.65
+s5378 transition dynamic test_transition=99.379 fault_transition=71.702 atpg=503 reversed=364 merged=145 patterns=144 two_clock=144 compaction_s=26.1 missed=0 warnings=0 load=21.52
+s1423 stuck_at reverse test_stuck_at=100.000 fault_stuck_at=99.903 atpg=149 patterns=101 two_clock=0 compaction_s=0.4 missed=0 warnings=0 load=22.41
+s1423 stuck_at dynamic test_stuck_at=100.000 fault_stuck_at=99.903 atpg=149 reversed=101 merged=55 patterns=54 two_clock=0 compaction_s=0.7 missed=0 warnings=0 load=23.09
+s5378 stuck_at,transition reverse test_stuck_at=100.000 fault_stuck_at=99.552 test_transition=99.379 fault_transition=71.702 patterns=479 two_clock=370 compaction_s=38.3 missed=0 warnings=0 load=22.83
+s5378 stuck_at,transition dynamic test_stuck_at=100.000 fault_stuck_at=99.552 test_transition=99.379 fault_transition=71.702 reversed=274 merged=232 patterns=230 two_clock=147 compaction_s=83.5 missed=0 warnings=0 load=22.82
+s1423 transition reverse test_transition=99.745 fault_transition=76.019 atpg=271 patterns=137 two_clock=137 compaction_s=2.6 missed=0 warnings=0 load=22.04
+s1423 transition dynamic test_transition=99.745 fault_transition=76.019 atpg=271 reversed=137 merged=98 patterns=95 two_clock=95 compaction_s=10.8 missed=0 warnings=0 load=21.96
+s1196 stuck_at reverse test_stuck_at=100.000 fault_stuck_at=98.943 atpg=263 patterns=170 two_clock=0 compaction_s=0.3 missed=0 warnings=0 load=17.61
+s1196 stuck_at dynamic test_stuck_at=100.000 fault_stuck_at=98.943 atpg=263 reversed=170 merged=141 patterns=140 two_clock=0 compaction_s=1.0 missed=0 warnings=0 load=17.50
+s1423 stuck_at,transition reverse test_stuck_at=100.000 fault_stuck_at=99.903 test_transition=99.745 fault_transition=76.019 patterns=144 two_clock=141 compaction_s=7.0 missed=0 warnings=0 load=17.54
+s1423 stuck_at,transition dynamic test_stuck_at=100.000 fault_stuck_at=99.903 test_transition=99.745 fault_transition=76.019 reversed=104 merged=101 patterns=100 two_clock=98 compaction_s=17.2 missed=0 warnings=0 load=19.07
+s1196 transition reverse test_transition=99.736 fault_transition=19.979 atpg=147 patterns=46 two_clock=46 compaction_s=0.4 missed=0 warnings=0 load=26.92
+s1196 transition dynamic test_transition=99.736 fault_transition=19.979 atpg=147 reversed=46 merged=39 patterns=37 two_clock=37 compaction_s=1.2 missed=0 warnings=0 load=27.20
+s1196 stuck_at,transition reverse test_stuck_at=100.000 fault_stuck_at=98.943 test_transition=99.736 fault_transition=19.979 patterns=171 two_clock=127 compaction_s=2.9 missed=0 warnings=0 load=26.72
+s1196 stuck_at,transition dynamic test_stuck_at=100.000 fault_stuck_at=98.943 test_transition=99.736 fault_transition=19.979 reversed=166 merged=155 patterns=152 two_clock=111 compaction_s=6.2 missed=0 warnings=0 load=25.60

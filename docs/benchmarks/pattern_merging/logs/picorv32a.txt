@@ -1,0 +1,5 @@
+# Earlier runs, not made by run.sh: see "picorv32a" in ../README.md. missed: credited
+# faults that a replay of the exported patterns doesn't detect.
+stuck_at             reversed=2104 merged=354 patterns=338 compaction_s=492.8 missed=0/87517
+transition           atpg=3236 reversed=2242 merged=966 patterns=911 compaction_s=1092.3
+stuck_at,transition  reversed=932 merged=863 patterns=856 two_clock=852 missed=0/87517+0/85372

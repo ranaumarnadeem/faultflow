@@ -1,0 +1,7 @@
+date 2026-12-29T16:20:57+05:00
+faultflow 97b0988
+Yosys 0.61+129 (git sha1 6dbe03f0f, g++ 13.3.0-6ubuntu2~24.04 -fPIC -O3)
+6.6.87.2-microsoft-standard-WSL2
+CPU(s):                               10
+Model name:                           Intel(R) Core(TM) Ultra 5 125U
+Mem:              23          10           6           0           6          12

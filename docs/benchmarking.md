@@ -336,6 +336,38 @@ each phase's active compute time (~1.0 h + 3.887 h), excluding an intervening pa
 This is a different provenance than most other rows in this table -- see the note
 above the table.
 
+## Pattern Merging
+
+`[atpg] compaction = dynamic` merges scan patterns whose needed inputs agree, then drops
+the ones the others make spare. The default, `reverse`, only drops patterns. Both keep
+the same coverage. Patterns on five ISCAS-89 circuits, Sky130 HD, one run each
+(2026-12-29, dev 97b0988):
+
+| Design | Stuck-at: `reverse` | `dynamic` | Transition: `reverse` | `dynamic` | Both models: `reverse` | `dynamic` |
+|---|---:|---:|---:|---:|---:|---:|
+| s1196 | 170 | 140 | 46 | 37 | 171 | 152 |
+| s1423 | 101 | 54 | 137 | 95 | 144 | 100 |
+| s5378 | 304 | 126 | 364 | 144 | 479 | 230 |
+| s9234_1 | 226 | 86 | 372 | 200 | 378 | 198 |
+| s13207 | 205 | 36 | 265 | 59 | 285 | 70 |
+| **Total** | 1,006 | 442 | 1,184 | 535 | 1,457 | 750 |
+| **Change** | | -56% | | -55% | | -49% |
+| picorv32a¹ | 2,104 | 338 | 2,242 | 911 | not run | 856 |
+
+- **No fault is lost:** every fault a run credits is detected again when its exported
+  patterns are simulated on the scanned netlist through the full scan protocol.²
+- **Cost:** compaction takes 2 to 3 times as long: 309 s against 137 s over the 15 ISCAS
+  runs, on a busy machine.
+- **One set for both models is smaller than two:** 750 patterns against 442 + 535 = 977
+  with `dynamic`.
+
+¹ Earlier runs with `dynamic`, on a netlist synthesized outside FaultFlow. The `reverse`
+counts are those of its first step, which is the same pass.<br>
+² Except picorv32a's 911 transition patterns, which were not checked on their own.
+
+Setup, coverage, counts by step, times and scripts:
+[docs/benchmarks/pattern_merging](https://github.com/ranaumarnadeem/faultflow/tree/dev/docs/benchmarks/pattern_merging).
+
 ## Hierarchical Testing
 
 | SoC | Chip denominator | Chip detected | Chip coverage | Guards |
