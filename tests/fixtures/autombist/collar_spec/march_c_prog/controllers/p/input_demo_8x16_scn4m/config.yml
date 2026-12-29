@@ -1,0 +1,47 @@
+memory_name: input_demo_8x16_scn4m
+wrapper_module_name: input_demo_8x16_scn4m_mbist_p
+addr_width: 4
+data_width: 8
+we_active_low: true
+ports:
+  clk: clk0
+  addr: addr0
+  din: din0
+  dout: dout0
+  we: web0
+  csb: csb0
+read_latency: 0
+programmable:
+  max_elements: 6
+  max_ops: 2
+normalized_ports:
+  p0:
+    type: rw
+    clk: clk0
+    addr: addr0
+    din: din0
+    dout: dout0
+    we: web0
+    csb: csb0
+memory_has_fixed_geometry: false
+use_saboteur: false
+pulse_width_ns: 2
+algo: march-c
+fault_type: stuck-at
+fault_count: 0
+fault_seed: null
+algo_dir: march_c
+algo_top_module: march_prog_top
+algo_port_suffixes:
+  p0: '0'
+programmable_rtl:
+  dir: march_prog
+  top: march_prog_top
+  fsm: u_march_prog_fsm
+  shape: single
+  width: 58
+  default_prog: 58'h2d1c8b4320205
+  max_elements: 6
+  max_ops: 2
+  pause_bits: 16
+  words_per_row: 1

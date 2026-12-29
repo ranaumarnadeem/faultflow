@@ -11,7 +11,8 @@ Synthesis made each a few flops named under its instance, and stitching and the
 scan techmap keep those names. A data crossing enters the first flop: the one
 whose D its synchronizer doesn't drive. A reset crossing enters every flop's
 clear or preset. A synchronizer with no flop to name is refused: every object
-must resolve in the netlist.
+must resolve in the netlist. A control input wider than one bit is only listed, in
+a comment.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from faultflow.integrations.autombist import (
     AutombistTestAccessInstance,
 )
 from faultflow.mbist.manifest import SHELL_CATEGORY
+from faultflow.mbist.sdc import unconstrained
 
 RESET_SYNC = "u_rst_sync"
 _SYNC_PREFIX = "u_sync_"
@@ -43,6 +45,7 @@ class NetlistSdcError(RuntimeError):
 class NetlistCrossing:
     pins: tuple[str, ...]  # "<cell>/<pin>" of the netlist
     what: str
+    constrained: bool = True  # False for a control input wider than one bit
 
 
 def synchronizers(manifest: AutombistManifest) -> list[tuple[str, str, str]]:
@@ -109,12 +112,14 @@ def netlist_crossings(
                 if driver is None or not driver[0].startswith(inside):
                     firsts.append(f"{flop.instance}/{data}")
             pins = tuple(firsts)
-        if len(pins) == 0 or (kind == "data" and len(pins) != 1):
+        # An input wider than one bit: two flops for each of its bits.
+        wide = kind == "data" and len(pins) > 1 and len(members) == 2 * len(pins)
+        if len(pins) == 0 or (kind == "data" and len(pins) != 1 and not wide):
             raise NetlistSdcError(
                 f"the synchronizer {path} has {len(pins)} flops a {kind} crossing "
                 "enters in the netlist"
             )
-        found.append(NetlistCrossing(pins, f"{path}: {what}"))
+        found.append(NetlistCrossing(pins, f"{path}: {what}", constrained=not wide))
     return found
 
 
@@ -131,6 +136,12 @@ def netlist_sdc(netlist_name: str, found: Sequence[NetlistCrossing]) -> str:
         "# analysis, and timing sign-off stays the designer's.",
     ]
     for crossing in found:
+        if not crossing.constrained:
+            lines += [
+                "",
+                *unconstrained(f"{crossing.what} ({len(crossing.pins)} bits)"),
+            ]
+            continue
         objects = " ".join(_pattern(pin) for pin in crossing.pins)
         lines += [
             "",

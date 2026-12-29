@@ -2,8 +2,9 @@
 test with a stand-in for autoMBIST's spec flow (collar_autombist): `convert`
 writes a one-controller spec from a collar config, and `generate` copies the
 collar autoMBIST generated for the spec's test, from tests/fixtures/autombist/
-collar_spec: march_x (from mbist/sram_demo_x.yml) or march_c (from
-mbist/sram_demo.yml)."""
+collar_spec: march_x (from mbist/sram_demo_x.yml), march_c (from
+mbist/sram_demo.yml) or march_c_prog (programmable, from
+mbist/sram_demo_prog.yml)."""
 
 from __future__ import annotations
 
@@ -57,11 +58,14 @@ if command == "convert":
         "memories": {{memory: {{"module": memory, "ports": config["ports"]}}}},
         "controllers": {{"mbist": {{"memories": [memory], "test": test}}}},
     }}
+    if "programmable" in config:
+        spec["controllers"]["mbist"]["programmable"] = config["programmable"]
     out.write_text(yaml.safe_dump(spec, sort_keys=False), encoding="utf-8")
 elif command == "generate":
     spec = yaml.safe_load(target.read_text(encoding="utf-8"))
     ((name, controller),) = spec["controllers"].items()
-    collar = collars / controller["test"].replace("-", "_")
+    suffix = "_prog" if "programmable" in controller else ""
+    collar = collars / (controller["test"].replace("-", "_") + suffix)
     if not collar.is_dir():
         sys.exit("no collar fixture for test " + controller["test"])
     built = json.loads((collar / "build.json").read_text(encoding="utf-8"))

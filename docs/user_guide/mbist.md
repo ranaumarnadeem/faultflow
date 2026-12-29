@@ -91,7 +91,7 @@ In `--out` (default `mbist_<top>`):
 |---|---|
 | `<top>_mbist.v` | Your design with the shells in, written by Yosys: hierarchy kept, comments, generate blocks and parameters baked in |
 | `manifest.json` | Every inserted instance, in autoMBIST's instance-manifest format, with its category (`mbist_shell` for the shell's own logic). With `jtag`, a `test_access` block: the network, the instruction that selects it, the chip reset the TDRs clear on |
-| `<top>_mbist.sdc` | Every clock-domain crossing inserted, by hierarchical pin of that RTL |
+| `<top>_mbist.sdc` | Every clock-domain crossing inserted, by hierarchical pin of that RTL. A test input wider than one bit is only listed, without a constraint: hold it steady and constrain it yourself |
 | `insertion.json` | What was inserted where |
 | `<top>_mbist.icl`, `<top>_mbist.bsd` | With `jtag`: the IJTAG network's ICL, and the TAP-only BSDL |
 | `<top>_run_mbist.pdl`, `<top>_run_mbist.vec` | With `jtag`: the program that runs every BIST and checks it, as PDL and as TCK and clock vectors |

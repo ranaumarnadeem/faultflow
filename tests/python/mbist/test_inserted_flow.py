@@ -103,6 +103,51 @@ def test_scan_writes_the_sdc_of_the_crossings_by_pin_of_its_netlist(
             assert cell in verilog, pin
 
 
+def test_inputs_wider_than_one_bit_get_no_constraint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A programmable controller loads its test through wide inputs. Both SDC files
+    list each with its width and give it no command, and scan runs through."""
+    from faultflow.cli import main
+    from faultflow.mbist.insert import insert_command
+    from faultflow.runner.runner import _load_core
+
+    if _load_core() is None:
+        pytest.skip("needs the C++ core")
+    yaml = pytest.importorskip("yaml")
+
+    def one_programmable(text: str) -> str:
+        spec = yaml.safe_load(text)
+        spec["memories"] = spec["memories"][:1]
+        spec["memories"][0]["autombist_config"] = "mbist/sram_demo_prog.yml"
+        return str(yaml.safe_dump(spec))
+
+    spec = chip_copy(tmp_path, one_programmable)
+    base = tmp_path / "chip.ofs"
+    base.write_text(
+        f"[design]\ncell_lib = {CELL_MAP}\nliberty = {LIBERTY}\n\n"
+        "[scan]\nchains = 8\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    insert_command(spec, TOP, out, base)
+    ofs = out / f"{TOP}_mbist.ofs"
+    monkeypatch.chdir(out)
+    for step in ("init", "scan", "scan-check"):
+        assert main([step, "--top", TOP, "-c", str(ofs)]) == 0, step
+    cfg = load_config(ofs, TOP)
+    wide = {"prog_data": 58, "prog_background": 8, "prog_pause_cycles": 16}
+    for path in (out / f"{TOP}_mbist.sdc", cfg.output_dir / f"{TOP}_scan.sdc"):
+        text = path.read_text(encoding="utf-8")
+        commands = [x for x in text.splitlines() if x and not x.startswith("#")]
+        for name, width in wide.items():
+            listed = f"{name}, into clk ({width} bits): no constraint written."
+            assert listed in text, path
+            assert not any(name in command for command in commands), path
+        for name in ("test_mode", "bist_start", "prog_en"):
+            assert sum(f"u_sync_{name}" in c for c in commands) == 1, (path, name)
+
+
 def test_scan_settles_the_synchronizers_and_leaves_the_tap_to_jtag(
     flowed: tuple[Path, Any],
 ) -> None:

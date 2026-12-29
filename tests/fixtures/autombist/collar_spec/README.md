@@ -15,6 +15,9 @@ autombist generate mbist.yml --out out
 |---|---|---|---|---|
 | `march_c` | `sram_demo.yml` | march-c | `input_demo_8x16_scn4m` / `mbist` | `input_demo_8x16_scn4m_mbist` |
 | `march_x` | `sram_demo_x.yml` | march-x | `input_demo_8x16_scn4m_mbist` / `x` | `input_demo_8x16_scn4m_mbist_x` |
+| `march_c_prog` | `sram_demo_prog.yml` | march-c, programmable | `input_demo_8x16_scn4m_mbist` / `p` | `input_demo_8x16_scn4m_mbist_p` |
+
+`march_c_prog` is from openMBIST 9671fe0 (0.9.3).
 
 Kept: `build.json`, and the controller's `config.yml`, `manifest.json`, sources,
 memory stub and testbench (`tb/tb_<wrapper>.sv`, whose `MBIST_MAX_CYCLES` bounds

@@ -16,6 +16,8 @@ from faultflow.mbist.netlist_sdc import (
     netlist_crossings,
     netlist_sdc,
 )
+from faultflow.mbist.sdc import crossings, rtl_sdc
+from faultflow.mbist.shell import CollarPort
 
 ROOT = Path(__file__).resolve().parents[3]
 CELL_MAP = json.loads((ROOT / "cells/sky130/sky130_fd_sc_hd.json").read_text("utf-8"))
@@ -90,6 +92,46 @@ def test_each_crossing_enters_its_synchronizer_by_its_own_pins() -> None:
 def test_a_synchronizer_with_no_flop_in_the_netlist_is_refused() -> None:
     with pytest.raises(NetlistSdcError, match="u_sync_bist_start"):
         netlist_crossings(_module(), CELL_MAP, _manifest("u_sync_bist_start"))
+
+
+def _add_wide_input(module: dict[str, Any], leaf: str) -> None:
+    for bit in range(2):
+        first, second = f"{SHELL}__{leaf}__{bit}_1", f"{SHELL}__{leaf}__{bit}_2"
+        module["cells"][first] = _flop(CLK=2, D=40 + bit, RESET_B=11, Q=50 + bit)
+        module["cells"][second] = _flop(CLK=2, D=50 + bit, RESET_B=11, Q=60 + bit)
+
+
+def test_an_input_wider_than_one_bit_is_listed_without_a_constraint() -> None:
+    module, wide = _module(), "u_sync_fuse_faulty_row_addr"
+    _add_wide_input(module, wide)
+    found = netlist_crossings(module, CELL_MAP, _manifest("u_sync_test_mode", wide))
+    assert [c.constrained for c in found] == [False, True]
+    sdc = netlist_sdc("chip_top_scan.v", found)
+    assert "fuse_faulty_row_addr, into clk (2 bits): no constraint written." in sdc
+    commands = [x for x in sdc.splitlines() if x and not x.startswith("#")]
+    assert len(commands) == 1 and "u_sync_test_mode" in commands[0]
+
+
+def test_a_wide_synchronizer_with_a_missing_flop_is_refused() -> None:
+    module, wide = _module(), "u_sync_fuse_faulty_row_addr"
+    _add_wide_input(module, wide)
+    del module["cells"][f"{SHELL}__{wide}__1_2"]
+    with pytest.raises(NetlistSdcError, match="fuse_faulty_row_addr"):
+        netlist_crossings(module, CELL_MAP, _manifest(wide))
+
+
+def test_the_rtl_file_lists_a_wide_input_without_a_constraint() -> None:
+    ports = [
+        CollarPort("clk", "input", 1),
+        CollarPort("rst_n", "input", 1),
+        CollarPort("test_mode", "input", 1),
+        CollarPort("fuse_faulty_row_addr", "input", 8),
+    ]
+    sdc = rtl_sdc("chip_mbist.v", crossings([(("u_mem",), ports)], None))
+    assert "fuse_faulty_row_addr, into clk (8 bits): no constraint written." in sdc
+    commands = [x for x in sdc.splitlines() if x and not x.startswith("#")]
+    assert len(commands) == 2
+    assert not any("fuse_faulty_row_addr" in x for x in commands)
 
 
 def test_a_prefix_names_them_inside_a_compressed_design() -> None:
