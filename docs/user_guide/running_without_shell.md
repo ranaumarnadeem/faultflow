@@ -556,8 +556,11 @@ line `PASS` or `FAIL`:
 
 ```
 MISMATCH pattern 12 capture, cycle 340, any: expected 1, got 0
-FAIL: 1 of 9120 compares wrong
+MISMATCH pattern 12 unload, in pattern 13's load, cycle 344, shift 3, scan_out_0: expected 0, got 1
+FAIL: 2 of 9120 compares wrong
 ```
+
+[`diagnose`](#diagnose-and-write-fail-log) reads this output and says which fault explains it.
 
 | File | Holds |
 |---|---|
@@ -739,6 +742,69 @@ patterns renumbers the rest, so the STIL and testbench files from before are out
 
 The campaign must be the last scan campaign, run with `--export-patterns`, its file unchanged since.
 Refused for now: a run for both fault models, and the runs `write-vcd` doesn't show.
+
+## `diagnose` and `write-fail-log`
+
+```bash
+python3 ff.py diagnose --fail-log fails.csv --top <top> -c config.ofs
+```
+
+A chip fails some patterns: which fault would make it fail exactly like that?
+
+```
+12 failing bits in patterns 3, 17, 40
+1. sa0 at C41/A (fault 310): explains 12 of 12, predicts none that passed
+   the same on these patterns: sa0 at C41/B, sa1 at C41/Y
+2. sa1 at FF7/Q (fault 58): explains 10 of 12, predicts 3 that passed
+```
+
+Every stuck-at fault of the logic is played on the patterns that failed, by the full scan protocol,
+and the best of them on the patterns that passed; with launch-on-capture patterns the transition
+faults are too (`str`, slow to rise, and `stf`, slow to fall). The places are named as
+[`show-cell`](#looking-around-the-netlist) and [`write-vcd`](#write-vcd-and-view-wave) take them.
+
+The fail log is the output of [`write-testbench`](#write-testbench)'s testbench as it is, or a CSV
+with a line for each wrong bit:
+
+```
+pattern,where,seen
+3,any,0
+3,scan_out_1:12,1
+17,chain0:5,0
+stopped
+```
+
+| `where` | Is |
+|---|---|
+| `any`, `q[2]` | An output, at the capture |
+| `scan_out_1:12` | A scan output, and the shift of the unload the bit came out in; the first is 0 |
+| `chain0:5` | The same by the flop, with its place in the chain as `show-chain` counts |
+
+`seen` may be left out. The chain test's bits have `chain_test` for a pattern. A tester gives up
+after so many failures: a last line `stopped`, or `--max-fails N`, says so, and then no fault is
+held to what comes after the last failure.
+
+| Option | Meaning |
+|---|---|
+| `--pattern 17` or `17,18` | Only these patterns were applied (default: all) |
+| `--patterns FILE` | The exported pattern file (default: the last the campaign exported) |
+| `--max-fails N` | The tester stops after this many failures |
+| `--limit N` | Explanations shown at most (default: 5) |
+| `--json` | Print JSON |
+
+`write-fail-log --fault 1234 -o fails.csv` writes the log a chip with that fault would give, to try
+it out; the fault is given as for `write-vcd`, and `--max-fails` cuts it.
+
+What it can't say:
+
+- **One fault at a time.** If no single fault explains the log, it says so and shows the closest:
+  there may be two defects, or one of another kind, such as a bridge.
+- **A broken scan chain** spoils what every pattern loads. If the chain test fails, it names the
+  chain and stops.
+- FaultFlow takes a pattern's load as fault-free. A fault that also changes what is loaded, without
+  failing the chain test, may not be found.
+
+It covers and refuses the same runs as `write-vcd`: plain scan patterns.
 
 ## `write-cnf`
 
@@ -1228,6 +1294,7 @@ single dash and underscores: `--ring-width 16` is `-ring_width 16`.
 | See a pattern as a waveform | `write_vcd`, `view_wave` | `write-vcd`, `view-wave` |
 | Add patterns to a campaign | `new_pattern`, `list_new_patterns`, `drop_new_pattern`, `commit_patterns` | `new-pattern`, `list-new-patterns`, `drop-new-pattern`, `commit-patterns` |
 | See why patterns miss a fault | `show_block` | `show-block` |
+| Find the fault behind a fail log | `diagnose`, `write_fail_log` | `diagnose`, `write-fail-log` |
 | INTEST | `set_testmode intest`, `run_atpg -scan` | `intest` |
 | EXTEST | `set_testmode extest`, `run_atpg -scan` | `extest` |
 | TAP, IJTAG controls, boundary scan | `insert_tap` | `insert-tap` |

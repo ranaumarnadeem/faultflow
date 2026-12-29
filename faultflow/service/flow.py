@@ -17,6 +17,7 @@ from faultflow.db import (
     summary,
 )
 from faultflow.netlist.show import look
+from faultflow.diagnosis.command import run as run_diagnosis
 from faultflow.patterns.command import run as run_patterns
 from faultflow.project.profiles import profile_for_config
 from faultflow.reporter.unified import write_unified_report
@@ -250,6 +251,12 @@ class FlowService:
     ) -> OperationResult:
         """A command that adds to a finished scan campaign (faultflow.patterns)."""
         return OperationResult(command, cfg.top, run_patterns(cfg, command, args))
+
+    def diagnosis(
+        self, cfg: FaultflowConfig, command: str, args: argparse.Namespace
+    ) -> OperationResult:
+        """diagnose or write-fail-log (faultflow.diagnosis.command)."""
+        return OperationResult(command, cfg.top, run_diagnosis(cfg, command, args))
 
     def wave(
         self, cfg: FaultflowConfig, command: str, args: argparse.Namespace

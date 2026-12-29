@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from time import sleep
 from typing import Any
 
 import pytest
@@ -522,7 +523,7 @@ def test_options_and_refusals(
     for _ in range(100):
         if (tmp_path / "opened").exists() and (tmp_path / "opened").read_text("utf-8"):
             break
-        subprocess.run(["sleep", "0.05"], check=True)
+        sleep(0.05)
     assert (tmp_path / "opened").read_text("utf-8").strip() == out
 
 

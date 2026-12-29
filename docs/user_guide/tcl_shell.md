@@ -151,6 +151,8 @@ Write a bus bit in braces, `{data[3]}`, since Tcl runs what brackets hold.
 | `write_vcd -fault ID [-o PATH]` | Write a [waveform](running_without_shell.md#write-vcd-and-view-wave) of the first exported pattern that shows the fault: the good chip beside the faulty one. Or `-node C12/Y -sa0`, or a pattern alone, `-pattern 17`. `-new` makes a pattern for the fault |
 | `view_wave -fault ID` | Write it, and open it in GTKWave or Surfer |
 | `show_block -fault ID [-pattern N]` | [Why patterns miss a fault](running_without_shell.md#show-block): where its effect stops in one, or what stops it most over all |
+| `diagnose -fail_log PATH` | [Which fault explains](running_without_shell.md#diagnose-and-write-fail-log) what a tester, or `write_testbench`'s testbench, saw fail |
+| `write_fail_log -fault ID [-o PATH]` | The fail log a chip with that fault would give |
 
 A trace stops at a flop, a latch, a port, a constant and a blackbox. `-through_ffs` goes on past
 flops and latches by their data, enable, clear and preset pins, never by the clock or the scan

@@ -2,8 +2,8 @@
 simulator.
 
 Three files. ``tb.v`` drives the chip's pins, compares every bit a cycle compares at
-its strobe, prints each mismatch by pattern, phase, cycle and pin, and ends in a line
-PASS or FAIL. ``tb.dat`` holds the cycles, a word each, which it reads with
+its strobe, prints each mismatch by pattern, phase, cycle, shift and pin, and ends in a
+line PASS or FAIL. ``tb.dat`` holds the cycles, a word each, which it reads with
 ``$readmemh``. ``tb.sh`` compiles and runs them in Icarus Verilog with the chip's
 netlist and its library's cell models; the testbench itself is plain Verilog, for any
 simulator.
@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from faultflow.scan.errors import ScanError
-from faultflow.scan.tester_program import Chip, Cycle
+from faultflow.scan.tester_program import Chip, Cycle, compared_shifts
 from faultflow.scan.timing import CycleTiming, Timing
 
 FLOP_DELAY_NS = "0.01"
@@ -114,6 +114,7 @@ def write_testbench(
     fields = [
         ("pattern", 32),
         ("owner", 32),
+        ("shift", 32),
         ("phase", 4),
         ("timing", 8),
         ("pulse", len(clocks) or 1),
@@ -123,13 +124,14 @@ def write_testbench(
     ]
     if len(tables) > 256:
         raise ScanError("more than 256 cycle timings")
-    for cycle, at in zip(program, timings):
+    for cycle, at, shift in zip(program, timings, compared_shifts(program)):
         values.update({n: int(v) for n, v in cycle.inputs.items() if n in values})
         pulsed = clocks if cycle.clocks is None else cycle.clocks
         given = {
             "pattern": cycle.pattern,
             # Whose response it compares: in a load, the pattern before's.
             "owner": cycle.pattern if cycle.unloading is None else cycle.unloading,
+            "shift": shift or 0,
             "phase": _PHASES.index(cycle.phase),
             "timing": tables[at],
             "pulse": sum(
@@ -145,10 +147,10 @@ def write_testbench(
                 given["mask"] |= 1 << i
                 given["wanted"] |= int(wanted) << i
                 compares += 1
-        word = shift = 0
+        word = at_bit = 0
         for field, width in fields:
-            word |= given[field] << shift
-            shift += width
+            word |= given[field] << at_bit
+            at_bit += width
         words.append(word)
     width = sum(w for _, w in fields)
     data = "".join(f"{word:0{(width + 3) // 4}x}\n" for word in words)
@@ -223,6 +225,8 @@ def write_testbench(
         "            if (owner != pattern)",
         '              $write("unload, in pattern %0d\'s ", pattern);',
         '            $write("%0s, cycle %0d, ", phase_name, cycle);',
+        f"            if (phase != {_PHASES.index('capture')})",
+        '              $write("shift %0d, ", shift);',
         "            pin(i);",
         '            $display(": expected %b, got %b", wanted[i], seen[i]);',
         "          end",

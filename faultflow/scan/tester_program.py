@@ -502,6 +502,23 @@ def cycles(
     return program + previous
 
 
+def compared_shifts(program: Sequence[Cycle]) -> list[int | None]:
+    """Each cycle's shift number in the unload, or the chain test, whose bits it
+    compares: the first is 0. None for the other cycles."""
+    found: list[int | None] = []
+    before: tuple[str, int] | None = None
+    for cycle in program:
+        run = None
+        if cycle.unloading is not None:
+            run = ("unload", cycle.unloading)
+        elif cycle.phase == "chain_test":
+            run = (cycle.phase, cycle.pattern)
+        last = found[-1] if found and run == before else None
+        found.append(None if run is None else 0 if last is None else last + 1)
+        before = run
+    return found
+
+
 def _arms_reseed(chip: Chip, captures: list[Cycle]) -> bool:
     """Whether the captures arm the decompressor's reseed: each pulses its clock (or
     every clock), scan enable low. Always true without a decompressor."""

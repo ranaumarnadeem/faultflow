@@ -7,6 +7,7 @@ from typing import Any, Callable
 from faultflow.command_args import (
     LOOK,
     PATTERNS,
+    DIAGNOSIS,
     WAVES,
     option_values,
     parse_tcl,
@@ -72,6 +73,7 @@ class TclBridge:
             **{name.replace("-", "_"): self._look(name) for name in LOOK},
             **{name.replace("-", "_"): self._wave(name) for name in WAVES},
             **{name.replace("-", "_"): self._patterns(name) for name in PATTERNS},
+            **{name.replace("-", "_"): self._diagnosis(name) for name in DIAGNOSIS},
             "cell_map": self._cell_map,
             "insert_tap": self._insert_tap,
             "project": self._project,
@@ -1003,6 +1005,12 @@ proc {name} {{args}} {{
     def _patterns(self, command: str) -> Callable[[list[str]], Any]:
         def run(args: list[str]) -> Any:
             return self.session.patterns(command, parse_tcl(command, args))
+
+        return run
+
+    def _diagnosis(self, command: str) -> Callable[[list[str]], Any]:
+        def run(args: list[str]) -> Any:
+            return self.session.diagnosis(command, parse_tcl(command, args))
 
         return run
 

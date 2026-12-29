@@ -13,7 +13,9 @@ from faultflow.command_args import (
     LOOK_HELP,
     PATTERNS,
     PATTERNS_HELP,
+    DIAGNOSIS,
     WAVES,
+    DIAGNOSIS_HELP,
     WAVES_HELP,
     add_flags,
     describe_options,
@@ -828,6 +830,7 @@ def _parser() -> argparse.ArgumentParser:
         **LOOK_HELP,
         **WAVES_HELP,
         **PATTERNS_HELP,
+        **DIAGNOSIS_HELP,
         "write-testbench": "Write exported scan patterns as a Verilog testbench",
     }.items():
         looking = sub.add_parser(name, help=what)
@@ -1250,6 +1253,8 @@ def main(argv: list[str] | None = None) -> int:
             print(service.write_testbench(cfg, args).message)
         elif args.command in PATTERNS:
             print(service.patterns(cfg, args.command, args).message)
+        elif args.command in DIAGNOSIS:
+            print(service.diagnosis(cfg, args.command, args).message)
         elif args.command in WAVES:
             print(service.wave(cfg, args.command, args).message)
         elif args.command in LOOK:

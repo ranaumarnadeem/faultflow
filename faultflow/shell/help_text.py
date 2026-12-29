@@ -13,6 +13,7 @@ from rich.text import Text
 from faultflow.command_args import (
     LOOK_HELP,
     PATTERNS_HELP,
+    DIAGNOSIS_HELP,
     WAVES_HELP,
     look_example,
     tcl_usage,
@@ -383,6 +384,23 @@ COMMAND_HELP = {
             }[name],
         )
         for name, what in PATTERNS_HELP.items()
+    },
+    **{
+        name.replace("-", "_"): CommandHelp(
+            "Look around",
+            tcl_usage(name),
+            what,
+            "Plays every fault of the logic on the patterns that failed, and ranks "
+            "those that fail the same bits. The log is a CSV with a line for each "
+            "wrong bit (pattern,where,seen), or what write_testbench's testbench "
+            "printed. write_fail_log makes one of a fault, to try it out.",
+            "A scan campaign run with -export-patterns.",
+            {
+                "diagnose": "diagnose -fail_log fails.csv",
+                "write-fail-log": "write_fail_log -fault 1234 -o fails.csv",
+            }[name],
+        )
+        for name, what in DIAGNOSIS_HELP.items()
     },
     "rule_check": CommandHelp(
         "Run",

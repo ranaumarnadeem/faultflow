@@ -29,14 +29,12 @@ class ProtocolGrader:
             "functional_scan_inputs": shared_scan_inputs(manifest),
         }
 
-    def detects(
-        self, raw: Mapping[str, Any], faults: Sequence[Fault], *, strict: bool = False
-    ) -> set[int]:
-        """The indices of the faults the pattern detects. A transition fault needs a
-        launch. ``strict``: a fault on a scan flop's data, clear or preset pin leaves
-        the unload alone, as a launch-on-capture pattern always has it: where such a
-        pin's net is the scan path's too, the shift would show it for the wrong
-        reason."""
+    @staticmethod
+    def _groups(
+        raw: Mapping[str, Any], faults: Sequence[Fault], strict: bool
+    ) -> dict[tuple[bool, bool], list[int]]:
+        """The faults to simulate together, by index: whether they are transition
+        faults, and whether the unload runs without them."""
         launched = raw.get("launch") == "loc"
         groups: dict[tuple[bool, bool], list[int]] = {}
         for index, fault in enumerate(faults):
@@ -45,20 +43,57 @@ class ProtocolGrader:
                 continue
             own_pin = fault.at_flop_data and not transition and (launched or strict)
             groups.setdefault((transition, own_pin), []).append(index)
-        found: set[int] = set()
-        for (transition, own_pin), members in groups.items():
-            found |= self._group(raw, faults, members, launched, transition, own_pin)
+        return groups
+
+    def detects(
+        self, raw: Mapping[str, Any], faults: Sequence[Fault], *, strict: bool = False
+    ) -> set[int]:
+        """The indices of the faults the pattern detects. A transition fault needs a
+        launch. ``strict``: a fault on a scan flop's data, clear or preset pin leaves
+        the unload alone, as a launch-on-capture pattern always has it: where such a
+        pin's net is the scan path's too, the shift would show it for the wrong
+        reason."""
+        return {
+            index
+            for (transition, own_pin), members in self._groups(
+                raw, faults, strict
+            ).items()
+            for index, _ in self._passing(raw, faults, members, transition, own_pin)
+        }
+
+    def shows(
+        self, raw: Mapping[str, Any], faults: Sequence[Fault]
+    ) -> dict[int, tuple[list[str], list[tuple[str, int]]]]:
+        """What each fault the pattern detects fails, by the fault's index: outputs at
+        the capture, and scan outputs with the shift of the unload."""
+        found = {}
+        for (transition, own_pin), members in self._groups(raw, faults, False).items():
+            for index, lane in self._passing(
+                raw, faults, members, transition, own_pin, bits=True
+            ):
+                found[index] = (
+                    list(lane["diff_outputs"]),
+                    [
+                        (self._bench.chip.scan_outs[chain], shift)
+                        for chain, wrong in lane["diff_unload_seqs"].items()
+                        for shift, bit in enumerate(wrong)
+                        if bit
+                    ],
+                )
         return found
 
-    def _group(
+    def _passing(
         self,
         raw: Mapping[str, Any],
         faults: Sequence[Fault],
         members: list[int],
-        launched: bool,
         transition: bool,
         own_pin: bool,
-    ) -> set[int]:
+        bits: bool = False,
+    ) -> list[tuple[int, dict[str, Any]]]:
+        """The members the pattern detects and the simulator's record of each, with the
+        bits that differ if asked for."""
+        launched = raw.get("launch") == "loc"
         bench = self._bench
         pattern = scan_pattern_from_dict(dict(raw))
         given = pattern.capture_pi_values
@@ -84,11 +119,12 @@ class ProtocolGrader:
             stuck_at=launched and not transition,
             fault_free_unload=own_pin,
             sim_threads=self._threads,
+            capture_diffs=bits,
             **self._fixed,
         )
-        return {
-            members[int(lane["fault_index"])]
+        return [
+            (members[int(lane["fault_index"])], lane)
             for batch in result["batches"]
             for lane in batch["lanes"]
             if lane["outcome"] == "pass"
-        }
+        ]

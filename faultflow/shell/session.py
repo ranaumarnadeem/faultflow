@@ -34,6 +34,7 @@ from faultflow.project.profiles import TechnologyProfile, get_profile
 from faultflow.netlist.graph import NetlistLookupError
 from faultflow.patterns.campaign import PatternError
 from faultflow.wave.command import WaveError
+from faultflow.diagnosis.command import DiagnosisError
 from faultflow.service import ArtifactPolicy, FlowService, OperationResult
 from faultflow.shell.errors import ShellError, precondition, unsupported
 
@@ -941,6 +942,12 @@ class ProjectSession:
         if command == "commit-patterns":
             self._refresh_report()
         return result
+
+    def diagnosis(self, command: str, args: argparse.Namespace) -> OperationResult:
+        try:
+            return self.service.diagnosis(self.materialize_config(), command, args)
+        except (NetlistLookupError, WaveError, DiagnosisError) as exc:
+            raise ShellError(str(exc), "INPUT", "NOT_FOUND") from exc
 
     def wave(self, command: str, args: argparse.Namespace) -> OperationResult:
         try:

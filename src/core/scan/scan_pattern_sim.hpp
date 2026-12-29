@@ -144,6 +144,8 @@ struct ScanProtocolFaultLaneResult {
   // capture_diffs only: whether a compared functional output differs at the
   // capture. No compactor hides that, whatever the unload's differences fold to.
   bool po_differs = false;
+  // capture_diffs only: the functional outputs that differ, by name.
+  std::vector<std::string> diff_outputs;
 };
 
 struct ScanProtocolFaultBatchResult {

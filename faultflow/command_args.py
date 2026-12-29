@@ -441,6 +441,42 @@ PATTERNS_HELP = {
     "commit-patterns": "Put the waiting patterns into the scan campaign",
 }
 
+_APPLIED = (
+    Flag("pattern", "Only these patterns were applied: 17 or 17,18 (default: all)"),
+    Flag("patterns", "The exported pattern file (default: the campaign's last)", Path),
+    Flag("max-fails", "The tester stops after this many failures", int),
+)
+# The commands about a chip that failed (faultflow.diagnosis.command).
+DIAGNOSIS: dict[str, tuple[Flag, ...]] = {
+    "diagnose": (
+        Flag(
+            "fail-log",
+            "What failed: a CSV of pattern,where,seen, or write-testbench's output",
+            Path,
+            required=True,
+        ),
+        *_APPLIED,
+        Flag("limit", "Explanations shown at most (default: 5)", int, default=5),
+        _JSON,
+    ),
+    "write-fail-log": (
+        *_FAULT,
+        *_APPLIED,
+        Flag(
+            "output",
+            "The CSV to write (default: fails.csv in the design's output)",
+            Path,
+            short="-o",
+        ),
+        _OVERWRITE,
+    ),
+}
+FLAGS.update(DIAGNOSIS)
+DIAGNOSIS_HELP = {
+    "diagnose": "Find the faults that explain what a tester saw fail",
+    "write-fail-log": "Write the fail log a chip with a fault would give",
+}
+
 LOOK_HELP = {
     "show-cell": "Show a cell: its type, pins and what they connect to",
     "show-chain": "Show a scan chain's flops in shift order, or list the chains",

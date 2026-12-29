@@ -75,6 +75,8 @@ Implemented today:
   dropped. `write_patterns -append` adds them to an STIL that is there.
 - **Why a fault is missed** (`show_block`): whether a pattern activates it, and which gate input
   stops its effect; over all patterns, what stops it most.
+- **Logic diagnosis** (`diagnose`): which stuck-at or transition fault explains what a tester, or the
+  testbench, saw fail, best first. `write_fail_log` makes the log a fault would give.
 - **A Verilog testbench** (`write_testbench`) of the exported patterns, for Icarus Verilog or any
   other simulator, which names every wrong bit.
 - **A chain test** before the patterns in the STIL: `00110011` through every scan chain, which
@@ -159,8 +161,8 @@ model's coverage. The models below join it. In build order:
 
 After that:
 
-- **Logic diagnosis** ([#21](https://github.com/ranaumarnadeem/faultflow/issues/21)). A tester's fail log for exported patterns gives a ranked list of
-  the faults and locations that explain it; scan chain diagnosis follows.
+- **More diagnosis** ([#21](https://github.com/ranaumarnadeem/faultflow/issues/21)). The broken flop of a scan chain, two faults at once, and
+  compressed or compacted patterns.
 - **On-chip clock controller** ([#22](https://github.com/ranaumarnadeem/faultflow/issues/22)). Inserted at-speed launch and capture pulses from the
   chip's PLL, so launch-on-capture patterns don't need at-speed clocks from the tester.
 - **Timing-aware transition test** ([#23](https://github.com/ranaumarnadeem/faultflow/issues/23)). Path slack from OpenSTA steers detections onto

@@ -262,6 +262,8 @@ class Bench:
 
 
 class ScanBench(Bench):
+    refuses = "waveforms don't show"
+
     def __init__(
         self,
         cfg: FaultflowConfig,
@@ -301,7 +303,7 @@ class ScanBench(Bench):
             "the X engine": self.cfg.simulation.engine == "x",
         }.items():
             if present:
-                raise WaveError(f"waveforms don't show {what} yet")
+                raise WaveError(f"{self.refuses} {what} yet")
 
     def program(self, numbers: Sequence[int]) -> list[Cycle]:
         """One pattern alone, as FaultFlow grades it, or several as a tester applies
@@ -450,12 +452,12 @@ def target_of(looker: Looker, args: argparse.Namespace) -> tuple[Target, str]:
     return Target(place, key, kind, f"{kind} at {args.node}".strip()), ""
 
 
-def _export(cfg: FaultflowConfig, args: argparse.Namespace) -> Path | None:
+def export_of(cfg: FaultflowConfig, given: Path | None) -> Path | None:
     """The pattern file: the one given, else the last the scan campaign exported."""
-    if args.patterns is not None:
-        if not args.patterns.exists():
-            raise WaveError(f"exported patterns not found: {args.patterns}")
-        return Path(args.patterns)
+    if given is not None:
+        if not given.exists():
+            raise WaveError(f"exported patterns not found: {given}")
+        return Path(given)
     from faultflow.runner.runner import _hash_file
 
     with connect(cfg.db_path) as conn:
@@ -483,7 +485,7 @@ def bench_of(
     core = _load_core()
     if core is None or not hasattr(core, "trace_sequence"):
         raise WaveError("waveforms need this version's C++ core: rebuild it")
-    path = None if campaign == CAMPAIGN_TYPE_COMB else _export(cfg, args)
+    path = None if campaign == CAMPAIGN_TYPE_COMB else export_of(cfg, args.patterns)
     if path is not None:
         if not cfg.scan_manifest_path.exists():
             raise WaveError("the design has no scan chains: run scan first")
