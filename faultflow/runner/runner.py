@@ -1945,11 +1945,12 @@ class Runner:
         (faultflow.scan.chain_test), unless ``chain_test`` is off or the chip is taken
         through a decompressor or compactor. A file that is there stops it, unless
         ``overwrite`` or ``append`` is given (faultflow.scan.appending)."""
+        self._names_a_file(output)
         split_files = [
             output.with_name(f"{output.stem}_{name}{output.suffix}")
             for name in (TWO_CLOCK, ONE_CLOCK)
         ]
-        self._may_write(split_files if split else [output], overwrite, append)
+        self._may_write(split_files if split else [output], patterns, overwrite, append)
         if split and append:
             raise RunnerError("-append doesn't take -split")
         exported = self._exported(patterns)
@@ -2012,9 +2013,15 @@ class Runner:
             + " ".join(f"stil={path}" for path in texts)
         )
 
-    def _may_write(self, paths: Sequence[Path], overwrite: bool, append: bool) -> None:
+    def _names_a_file(self, output: Path) -> None:
+        if not output.name or output.is_dir():
+            raise RunnerError(f"{output} is a folder: name a file")
+
+    def _may_write(
+        self, paths: Sequence[Path], source: Path, overwrite: bool, append: bool
+    ) -> None:
         try:
-            may_write(paths, overwrite=overwrite, append=append)
+            may_write(paths, source, overwrite=overwrite, append=append)
         except ScanError as exc:
             raise RunnerError(str(exc)) from exc
 
@@ -2053,10 +2060,11 @@ class Runner:
         (faultflow.scan.testbench): ``output``, its cycles beside it (``.dat``) and a
         script that runs it in Icarus Verilog (``.sh``). ``numbers``: only these, by
         their place in the file. ``overwrite``, ``append``: as `write_patterns`."""
+        self._names_a_file(output)
         if output.suffix in (".dat", ".sh", ".vcd"):
             raise RunnerError(f"{output}: name the Verilog file, such as tb.v")
         data, script = output.with_suffix(".dat"), output.with_suffix(".sh")
-        self._may_write([output, data, script], overwrite, append)
+        self._may_write([output, data, script], patterns, overwrite, append)
         exported = self._exported(patterns)
         if numbers is not None and append:
             raise RunnerError("-append takes every pattern: leave out -pattern")

@@ -86,6 +86,20 @@ def test_a_file_that_is_there_is_an_error(
     assert write.out.read_text(encoding="utf-8") == text
 
 
+@pytest.mark.parametrize("command", ["write-patterns", "write-testbench"])
+def test_the_patterns_themselves_are_never_written_over(
+    design: Any, tmp_path: Path, capsys: Any, command: str
+) -> None:
+    write = Writer(design, tmp_path, command, "some.json")
+    # The source is written by the call itself: it must be there after it.
+    said = write.refused(capsys, write.patterns, "--overwrite", "TRUE")
+    assert "holds the patterns to write" in said
+    text = write.out.read_text(encoding="utf-8")
+    assert json.loads(text) == write.patterns
+    write.out = tmp_path
+    assert "is a folder" in write.refused(capsys, write.patterns)
+
+
 def test_any_of_a_testbenchs_files_stops_it(
     design: Any, tmp_path: Path, capsys: Any
 ) -> None:

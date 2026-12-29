@@ -27,7 +27,10 @@ def new_pattern(cfg: FaultflowConfig, args: argparse.Namespace) -> str:
     if args.patterns is not None:
         if not args.patterns.exists():
             raise PatternError(f"no such file: {args.patterns}")
-        given = json.loads(args.patterns.read_text(encoding="utf-8"))
+        try:
+            given = json.loads(args.patterns.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise PatternError(f"{args.patterns} isn't JSON: {exc}") from exc
         if not isinstance(given, list) or not given:
             raise PatternError(f"{args.patterns} holds no list of patterns")
         for number, pattern in enumerate(given):

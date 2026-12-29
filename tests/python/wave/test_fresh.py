@@ -140,6 +140,16 @@ def test_a_new_pattern_keeps_the_reset_off(
         cfg = load_config(ofs, "acc")
         assert replay_on_cells(cfg, new, tmp_path / "cells") == []
 
+    # It is written beside the waveform: never over the campaign's own patterns.
+    export = tmp_path / "p.json"
+    before = export.read_bytes()
+    capsys.readouterr()
+    beside = ["--new", "-o", str(tmp_path / "p.vcd")]
+    with pytest.raises(SystemExit):
+        main(["write-vcd", "--fault", str(fault["id"]), *beside, *where])
+    assert "choose another -o" in capsys.readouterr().err
+    assert export.read_bytes() == before
+
     made[0]["capture_pi_values"]["rst_n"] = False
     new.write_text(json.dumps(made[:1]), encoding="utf-8")
     capsys.readouterr()

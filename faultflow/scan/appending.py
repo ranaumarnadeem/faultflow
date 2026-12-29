@@ -24,10 +24,19 @@ from faultflow.scan.tester_program import Chip, Cycle, for_both_models, pattern_
 _RECORD = re.compile(r"patterns in blocks of ([\d ]+), sha256 ([0-9a-f]{64})")
 
 
-def may_write(paths: Iterable[Path], *, overwrite: bool, append: bool) -> None:
-    """Refuse to touch a file that is there, unless one of the two is asked for."""
+def may_write(
+    paths: Iterable[Path], source: Path, *, overwrite: bool, append: bool
+) -> None:
+    """Refuse to touch a file that is there, unless one of the two is asked for, and
+    ``source``, the patterns that are read, whatever is."""
+    paths = list(paths)
     if overwrite and append:
         raise ScanError("-overwrite and -append: choose one")
+    for path in paths:
+        if path.exists() and source.exists() and path.samefile(source):
+            raise ScanError(
+                f"{path} holds the patterns to write: choose a new filename"
+            )
     if overwrite or append:
         return
     for path in paths:

@@ -152,6 +152,15 @@ class Campaign:
         )
         if not shape or set(pattern["load_seqs"]) != chains:
             raise PatternError(f"{what} is no exported scan pattern of this design")
+        length = pattern.get("shift_length") or self.bench.chip.max_chain_length
+        if any(
+            set(pattern[key]) != chains
+            or any(len(bits) != length for bits in pattern[key].values())
+            for key in ("load_seqs", "expected_unload")
+        ):
+            raise PatternError(
+                f"{what} doesn't load and unload every chain with {length} bits"
+            )
         if pattern.get("launch", "") not in ("", "loc") or pattern.get("access"):
             raise PatternError(f"{what}: only plain scan patterns are taken")
         if self.cfg.fault_model.model == "transition" and not pattern.get("launch"):

@@ -678,9 +678,14 @@ def make(cfg: FaultflowConfig, args: argparse.Namespace) -> tuple[str, Path]:
     if args.chain_test:
         what = f"the chain test{f' and {what}' if what else ''}"
     comment = f"{cfg.top}: {target.text or 'fault-free'}, {what}"
+    made = output.with_suffix(".json")
+    if args.new and made.exists() and made.samefile(bench.source):
+        raise WaveError(
+            f"the new pattern goes into {made}, which holds the patterns it is added "
+            "to: choose another -o"
+        )
     write_vcd(output, wave.signals, start=start, end=end, comment=comment)
     if args.new:
-        made = output.with_suffix(".json")
         made.write_text(json.dumps([bench.patterns[-1]]) + "\n", encoding="utf-8")
     save = output.with_suffix(".gtkw")
     write_gtkw(save, output, wave.signals, marker=max(start, min(wave.marker, end)))

@@ -202,6 +202,15 @@ def test_patterns_of_a_file_and_the_waiting_list(short: Work, tmp_path: Path) ->
     assert "no exported scan pattern" in short.refused(
         "new-pattern", "--patterns", str(mine)
     )
+    good = short.patterns()[0]
+    for key in ("load_seqs", "expected_unload"):
+        # A bit too few, or none: nothing would compare what the fault changes.
+        for cut in ({**good[key], "0": good[key]["0"][1:]}, {}):
+            mine.write_text(json.dumps([{**good, key: cut}]), encoding="utf-8")
+            said = short.refused("new-pattern", "--patterns", str(mine))
+            assert "every chain with" in said or "no exported scan pattern" in said
+    mine.write_text("not JSON", encoding="utf-8")
+    assert "isn't JSON" in short.refused("new-pattern", "--patterns", str(mine))
     assert "give a fault" in short.refused("new-pattern")
     assert "no new pattern 7" in short.refused("drop-new-pattern", "7")
     assert "or -all" in short.refused("drop-new-pattern")
