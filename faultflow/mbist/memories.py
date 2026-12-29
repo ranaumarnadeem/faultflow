@@ -76,6 +76,20 @@ def _port_order(module: dict[str, Any]) -> list[str]:
     return list(module.get("ports", {}))
 
 
+def read_nets(module: dict[str, Any]) -> set[int]:
+    """The nets of `module` that a cell or an output port of it reads."""
+    read: set[int] = set()
+    for cell in module.get("cells", {}).values():
+        directions = cell.get("port_directions", {})
+        for pin, bits in cell.get("connections", {}).items():
+            if directions.get(pin, "input") != "output":
+                read.update(b for b in bits if isinstance(b, int))
+    for port in module.get("ports", {}).values():
+        if port.get("direction") in ("output", "inout"):
+            read.update(b for b in port.get("bits", []) if isinstance(b, int))
+    return read
+
+
 def analyze_pins(
     parent: dict[str, Any], cell_name: str, macro: dict[str, Any]
 ) -> tuple[PinUse, ...]:
@@ -84,15 +98,7 @@ def analyze_pins(
     cell = parent["cells"][cell_name]
     conns: dict[str, list[Any]] = cell.get("connections", {})
     directions = cell.get("port_directions", {})
-    read: set[int] = set()
-    for other_name, other in parent.get("cells", {}).items():
-        other_dirs = other.get("port_directions", {})
-        for pin, bits in other.get("connections", {}).items():
-            if other_dirs.get(pin, "input") != "output":
-                read.update(b for b in bits if isinstance(b, int))
-    for port in parent.get("ports", {}).values():
-        if port.get("direction") in ("output", "inout"):
-            read.update(b for b in port.get("bits", []) if isinstance(b, int))
+    read = read_nets(parent)
     named: dict[tuple[Any, ...], str] = {}
     for name, net in sorted(parent.get("netnames", {}).items()):
         if not net.get("hide_name"):

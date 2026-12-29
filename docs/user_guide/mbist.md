@@ -83,6 +83,42 @@ It never writes the file.
 
 ---
 
+### Memories with spare rows and columns
+
+A compiled memory with spares is wider than the words you use: a Sky130 OpenRAM memory of 256 words
+of 32 bits has 9 address bits, 33 data bits and a `spare_wen0` pin. Give its autoMBIST config the
+size you use, and say that the memory's own size is fixed:
+
+```yaml
+addr_width: 8
+data_width: 32
+memory_has_fixed_geometry: true
+ports: {clk: clk0, addr: addr0, din: din0, dout: dout0, we: web0, csb: csb0, spare_wen: spare_wen0}
+redundancy: {num_spare_rows: 1, num_spare_cols: 1}   # leave both out for no repair
+repair_ports:
+  - {name: row_repair_en, dir: input, width: 1}
+  - {name: faulty_row_addr, dir: input, width: 8}
+  - {name: col_repair_en, dir: input, width: 1}
+  - {name: faulty_bit, dir: input, width: 5}
+```
+
+The collar takes over the bits above those you use, so your RTL must not use them, or it is refused:
+
+| Bits above the word | Your RTL |
+|---|---|
+| Address | ties them to 0 where it instantiates the memory |
+| Data in | ties them, or leaves them open |
+| Data out | reads none of them |
+| The `spare_wen` pin | ties it to 0, or leaves it open |
+
+A memory too narrow for the spares its config gives is refused too.
+
+The repair inputs become test inputs of the chip, like `test_mode`: `<memory>_row_repair_en` and so
+on. **A repair works only while they are held**, in the BIST and in normal use, because the memory's
+address and data go through it. With `jtag` they are registers that clear on every chip reset: load
+the repair again after each. A repair that must survive a reset needs pins, or autoMBIST's own
+on-chip repair. The BIST program `mbist-insert` writes runs without one.
+
 ## What `mbist-insert` writes
 
 In `--out` (default `mbist_<top>`):

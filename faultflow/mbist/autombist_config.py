@@ -2,9 +2,11 @@
 macro, the collar's module name, and which macro pin plays which role.
 
 Only a dedicated, single-port collar can stand in for a memory: one controller
-for one memory, its six roles on six pins. A shared-bus config (several memories
-behind one controller) or a named multi-port config is refused. autoMBIST itself
-validates the rest when it generates the collar.
+for one memory, its six roles on six pins, and a spare column's write enable on
+one more. A memory with spares is wider than the words its config describes. A
+shared-bus config (several memories behind one controller) or a named multi-port
+config is refused. autoMBIST itself validates the rest when it generates the
+collar.
 
 autoMBIST generates a controller from a spec (mbist.yml) only, and names its
 wrapper `<spec name>_<controller>`. generate_collar runs `autombist convert` on
@@ -52,10 +54,28 @@ class CollarConfig:
     # f"{spec_name}_{controller}" (spec_names).
     spec_name: str = ""
     controller: str = ""
+    # The spares its collar repairs with, and the pin that writes the spare columns.
+    spare_rows: int = 0
+    spare_cols: int = 0
+    words_per_row: int = 1
+    spare_wen: str | None = None
 
     @property
     def role_pins(self) -> frozenset[str]:
-        return frozenset(self.pins.values())
+        spare = () if self.spare_wen is None else (self.spare_wen,)
+        return frozenset((*self.pins.values(), *spare))
+
+    @property
+    def macro_addr_width(self) -> int:
+        """The address bits that reach every word and every spare row, which follow
+        the words."""
+        words = (1 << self.addr_width) + self.spare_rows * self.words_per_row
+        return (words - 1).bit_length()
+
+    @property
+    def macro_data_width(self) -> int:
+        """The data bits, the spare columns after the word's."""
+        return self.data_width + self.spare_cols
 
 
 def spec_names(wrapper: str) -> tuple[str, str] | None:
@@ -98,7 +118,10 @@ def load_collar_config(path: Path) -> CollarConfig:
     if missing:
         raise AutombistConfigError(f"{path}: ports is missing {missing}")
     pins = {role: str(ports[role]) for role in ROLES}
-    if len(set(pins.values())) != len(pins):
+    spare_wen = ports.get("spare_wen")
+    if spare_wen is not None and not isinstance(spare_wen, str):
+        raise AutombistConfigError(f"{path}: ports: spare_wen is a pin's name")
+    if len({*pins.values(), spare_wen}) != len(pins) + 1:
         raise AutombistConfigError(f"{path}: two roles share a pin: {pins}")
     for key in ("memory_name", "wrapper_module_name"):
         if not isinstance(data.get(key), str) or not data[key]:
@@ -109,6 +132,20 @@ def load_collar_config(path: Path) -> CollarConfig:
             raise AutombistConfigError(f"{path}: {key} must be a positive integer")
     if not isinstance(data.get("we_active_low"), bool):
         raise AutombistConfigError(f"{path}: we_active_low must be true or false")
+    repair = data.get("redundancy") or {}
+    if not isinstance(repair, dict):
+        raise AutombistConfigError(f"{path}: redundancy is a mapping")
+    spares = {
+        key: repair.get(key, least)
+        for key, least in (
+            ("num_spare_rows", 0),
+            ("num_spare_cols", 0),
+            ("words_per_row", 1),
+        )
+    }
+    for key, value in spares.items():
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise AutombistConfigError(f"{path}: redundancy.{key} must be a number")
     wrapper = data["wrapper_module_name"]
     names = spec_names(wrapper)
     if names is None:
@@ -127,6 +164,10 @@ def load_collar_config(path: Path) -> CollarConfig:
         pins=pins,
         spec_name=names[0],
         controller=names[1],
+        spare_rows=spares["num_spare_rows"],
+        spare_cols=spares["num_spare_cols"],
+        words_per_row=spares["words_per_row"],
+        spare_wen=spare_wen,
     )
 
 

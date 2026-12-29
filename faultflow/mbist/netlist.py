@@ -13,7 +13,7 @@ from typing import Any
 
 from faultflow.config import ConfigError
 from faultflow.mbist.autombist_config import CollarConfig
-from faultflow.mbist.memories import analyze_pins
+from faultflow.mbist.memories import analyze_pins, read_nets
 from faultflow.mbist.shell import CollarPort
 from faultflow.mbist.spec import MemorySpec
 
@@ -118,7 +118,8 @@ def verify_pins(
     """Every pin of the memory instance plays a collar role or is declared in
     the insertion file, and every declaration matches the design: a tie pin is
     driven by exactly that constant, a share_clock pin is on the clock pin's
-    net, an unused output is read by nothing."""
+    net, an unused output is read by nothing. The design uses no bit of a pin
+    wider than the config's words (_verify_spares)."""
     cell = modules[parent]["cells"][cell_name]
     if cell.get("type") != collar.memory_name:
         raise InsertError(
@@ -184,6 +185,64 @@ def verify_pins(
             raise InsertError(
                 f"{where}: unused output {pin} is read in the design ({use.describe()})"
             )
+    _verify_spares(modules[parent], cell, macro, collar, where)
+
+
+def _verify_spares(
+    parent: dict[str, Any],
+    cell: dict[str, Any],
+    macro: dict[str, Any],
+    collar: CollarConfig,
+    where: str,
+) -> None:
+    """The macro is wide enough for the words and the spares its config gives, and the
+    design uses none of the bits above the words: the collar takes them over, for the
+    spares or not at all."""
+    conns = cell.get("connections", {})
+    spares = []
+    if collar.spare_rows:
+        spares.append(f"{collar.spare_rows} spare row(s)")
+    if collar.spare_cols:
+        spares.append(f"{collar.spare_cols} spare column(s)")
+    has = f" with {' and '.join(spares)}" if spares else ""
+    for role, used, needed in (
+        ("addr", collar.addr_width, collar.macro_addr_width),
+        ("din", collar.data_width, collar.macro_data_width),
+        ("dout", collar.data_width, collar.macro_data_width),
+    ):
+        pin = collar.pins[role]
+        width = len(macro["ports"][pin]["bits"])
+        if width < needed:
+            raise InsertError(
+                f"{where}: {pin} is {width} bits, but a memory of "
+                f"{1 << collar.addr_width} words of {collar.data_width} bits{has} "
+                f"needs {needed}"
+            )
+        above = list(conns.get(pin, []))[used:]
+        if role == "addr" and any(bit != "0" for bit in above):
+            raise InsertError(
+                f"{where}: the config has {1 << used} words, so the design must tie "
+                f"{pin}'s bits from {used} up to 0: an address there is a spare "
+                "row's, or none's"
+            )
+        if role == "din" and any(isinstance(bit, int) for bit in above):
+            raise InsertError(
+                f"{where}: the config has words of {used} bits, but the design drives "
+                f"{pin}'s bits from {used} up: they are a spare column's, or none's"
+            )
+        if role == "dout" and read_nets(parent) & {
+            bit for bit in above if isinstance(bit, int)
+        }:
+            raise InsertError(
+                f"{where}: the config has words of {used} bits, but the design reads "
+                f"{pin}'s bits from {used} up: they are a spare column's, or none's"
+            )
+    pin_ = collar.spare_wen
+    if pin_ is not None and any(b not in ("0", "x", "z") for b in conns.get(pin_, [])):
+        raise InsertError(
+            f"{where}: {pin_} writes the spare columns, which the collar does: the "
+            "design must tie it to 0"
+        )
 
 
 def _module_base(name: str) -> str:
@@ -329,12 +388,17 @@ def swap_and_thread(
     conns = macro_cell["connections"]
     widths = {p.name: p.width for p in ports}
     role = collar.pins
+
+    def word(name: str, width: int) -> list[Any]:
+        """The pin's bits of the config's words, without a spare's (verify_pins)."""
+        return list(conns.get(role[name], []))[:width]
+
     binding: dict[str, list[Any]] = {
         "clk": list(conns.get(role["clk"], [])),
         "func_csb": list(conns.get(role["csb"], [])),
-        "func_addr": list(conns.get(role["addr"], [])),
-        "func_din": list(conns.get(role["din"], [])),
-        "func_dout": list(conns.get(role["dout"], [])),
+        "func_addr": word("addr", collar.addr_width),
+        "func_din": word("din", collar.data_width),
+        "func_dout": word("dout", collar.data_width),
     }
     we = list(conns.get(role["we"], []))
     binding["func_we"] = (

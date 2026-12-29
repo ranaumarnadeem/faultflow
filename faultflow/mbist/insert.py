@@ -366,7 +366,9 @@ def _check_sram(
         if params != collar_params:
             raise InsertError(
                 f"memory {memory.name!r}: the collar instantiates "
-                f"{config.memory_name} with {collar_params}, the design with {params}"
+                f"{config.memory_name} with {collar_params}, the design with {params}. "
+                "For a compiled memory, whose size is fixed, set "
+                "memory_has_fixed_geometry: true in its autoMBIST config"
             )
 
 

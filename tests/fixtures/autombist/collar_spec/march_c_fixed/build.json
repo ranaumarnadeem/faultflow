@@ -1,0 +1,94 @@
+{
+  "format": "autombist-spec-build",
+  "schema_version": 1,
+  "spec": "../mbist.yml",
+  "name": "spare_8x16",
+  "top": "spare_8x16.v",
+  "controllers": [
+    {
+      "name": "mbist",
+      "wrapper": "spare_8x16_mbist",
+      "test": "march-c",
+      "memories": [
+        "spare_8x16"
+      ],
+      "config": "controllers/mbist/spare_8x16/config.yml",
+      "sources": [
+        "controllers/mbist/spare_8x16/spare_8x16_mbist.v",
+        "controllers/mbist/spare_8x16/march_c/march_c_algo.sv",
+        "controllers/mbist/spare_8x16/march_c/march_c_fsm.sv",
+        "controllers/mbist/spare_8x16/march_c/march_c_top.sv"
+      ],
+      "blackbox": "controllers/mbist/spare_8x16/spare_8x16_bbox.v",
+      "pins": [
+        {
+          "top": "clk",
+          "wrapper": "clk",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "rst_n",
+          "wrapper": "rst_n",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "mbist_test_mode",
+          "wrapper": "test_mode",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "mbist_bist_start",
+          "wrapper": "bist_start",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "mbist_bist_done",
+          "wrapper": "bist_done",
+          "direction": "output",
+          "width": 1
+        },
+        {
+          "top": "mbist_bist_fail",
+          "wrapper": "bist_fail",
+          "direction": "output",
+          "width": 1
+        },
+        {
+          "top": "spare_8x16_csb",
+          "wrapper": "func_csb",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "spare_8x16_addr",
+          "wrapper": "func_addr",
+          "direction": "input",
+          "width": 4
+        },
+        {
+          "top": "spare_8x16_din",
+          "wrapper": "func_din",
+          "direction": "input",
+          "width": 8
+        },
+        {
+          "top": "spare_8x16_we",
+          "wrapper": "func_we",
+          "direction": "input",
+          "width": 1
+        },
+        {
+          "top": "spare_8x16_dout",
+          "wrapper": "func_dout",
+          "direction": "output",
+          "width": 8
+        }
+      ],
+      "area": null
+    }
+  ]
+}

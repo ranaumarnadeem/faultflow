@@ -1,0 +1,68 @@
+memory_name: spare_8x16
+wrapper_module_name: spare_8x16_mbist
+addr_width: 4
+data_width: 8
+we_active_low: true
+ports:
+  clk: clk0
+  addr: addr0
+  din: din0
+  dout: dout0
+  we: web0
+  csb: csb0
+  spare_wen: spare_wen0
+read_latency: 0
+memory_has_fixed_geometry: true
+redundancy:
+  base_words: 16
+  word_size: 8
+  num_spare_rows: 1
+  num_spare_cols: 1
+  mem_addr_width: 5
+  mem_data_width: 9
+  bit_index_width: 3
+  words_per_row: 1
+  onchip_selfrepair: false
+  onchip_repair_persistence: false
+  onchip_diagnosis: false
+  num_diagnosis_entries: 0
+  onchip_col_repair: false
+  onchip_spare_retry: false
+  onchip_analyzer: greedy
+repair_ports:
+- name: row_repair_en
+  width: 1
+  dir: input
+  bind: row
+- name: faulty_row_addr
+  width: 4
+  dir: input
+  bind: row
+- name: col_repair_en
+  width: 1
+  dir: input
+  bind: col
+- name: faulty_bit
+  width: 3
+  dir: input
+  bind: col
+normalized_ports:
+  p0:
+    type: rw
+    clk: clk0
+    addr: addr0
+    din: din0
+    dout: dout0
+    we: web0
+    csb: csb0
+    spare_wen: spare_wen0
+use_saboteur: false
+pulse_width_ns: 2
+algo: march-c
+fault_type: stuck-at
+fault_count: 0
+fault_seed: null
+algo_dir: march_c
+algo_top_module: march_c_top
+algo_port_suffixes:
+  p0: '0'

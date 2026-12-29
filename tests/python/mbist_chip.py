@@ -3,8 +3,9 @@ test with a stand-in for autoMBIST's spec flow (collar_autombist): `convert`
 writes a one-controller spec from a collar config, and `generate` copies the
 collar autoMBIST generated for the spec's test, from tests/fixtures/autombist/
 collar_spec: march_x (from mbist/sram_demo_x.yml), march_c (from
-mbist/sram_demo.yml) or march_c_prog (programmable, from
-mbist/sram_demo_prog.yml)."""
+mbist/sram_demo.yml), march_c_prog (programmable, from
+mbist/sram_demo_prog.yml), or of the spare chip (tests/fixtures/spare_chip)
+march_c_spare and march_c_fixed (mbist/spare.yml, mbist/plain.yml)."""
 
 from __future__ import annotations
 
@@ -60,11 +61,17 @@ if command == "convert":
     }}
     if "programmable" in config:
         spec["controllers"]["mbist"]["programmable"] = config["programmable"]
+    if "redundancy" in config:
+        spec["controllers"]["mbist"]["repair"] = config["redundancy"]
+    if config.get("memory_has_fixed_geometry"):
+        spec["memories"][memory]["memory_has_fixed_geometry"] = True
     out.write_text(yaml.safe_dump(spec, sort_keys=False), encoding="utf-8")
 elif command == "generate":
     spec = yaml.safe_load(target.read_text(encoding="utf-8"))
     ((name, controller),) = spec["controllers"].items()
+    fixed = any("memory_has_fixed_geometry" in m for m in spec["memories"].values())
     suffix = "_prog" if "programmable" in controller else ""
+    suffix = "_spare" if "repair" in controller else "_fixed" if fixed else suffix
     collar = collars / (controller["test"].replace("-", "_") + suffix)
     if not collar.is_dir():
         sys.exit("no collar fixture for test " + controller["test"])
@@ -99,14 +106,15 @@ def chip_copy(
     spec_edit: Callable[[str], str] = lambda text: text,
     rtl_edit: Callable[[Path], None] | None = None,
     insertion: str = "mbist.yml",
+    chip: Path = CHIP,
 ) -> Path:
-    """The fixture chip in `tmp`, its insertion file (`insertion`) running the
+    """The fixture chip (`chip`) in `tmp`, its insertion file (`insertion`) running the
     stand-in for autoMBIST (collar_autombist); `spec_edit` and `rtl_edit` change
     the copy. Returns the insertion file."""
     for rel in ("rtl", "macros", "mbist", "sim"):
-        shutil.copytree(CHIP / rel, tmp / rel)
+        shutil.copytree(chip / rel, tmp / rel)
     cmd, _ = collar_autombist(tmp)
-    text = (CHIP / insertion).read_text(encoding="utf-8")
+    text = (chip / insertion).read_text(encoding="utf-8")
     text = f"autombist_cmd: {json.dumps(cmd)}\n{text}"
     spec = tmp / insertion
     spec.write_text(spec_edit(text), encoding="utf-8")

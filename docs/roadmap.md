@@ -94,7 +94,7 @@ Implemented today:
   autoMBIST collar, in a shell, in place of each configured memory, optionally behind a
   TAP with a dedicated IJTAG_ACCESS instruction and an IJTAG network (warptap); frozen
   DFT synthesis, settled non-scan reset synchronizers, and RTL and netlist SDCs of the
-  inserted crossings.
+  inserted crossings. Memories compiled with spare rows and columns, with or without repair.
 - **JTAG network-integrity grading** (`jtag`): a TCK program played through the TAP of
   the scanned netlist and graded at TDO, after an X-isolation proof, with scan and JTAG
   coverage combined. On the X engine it also grades the BIST run `mbist-insert` writes,

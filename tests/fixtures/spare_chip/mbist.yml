@@ -1,0 +1,12 @@
+# MBIST insertion file for the spare chip.
+design:
+  sources: [rtl/chip.v]
+  libs: [macros/spare_8x16.v]
+reset: {port: rst_n, active: low}
+jtag: false
+memory_patterns: ["spare_*"]
+memories:
+  - name: ram
+    instance: u_mem
+    autombist_config: mbist/spare.yml
+    algo: march-c
