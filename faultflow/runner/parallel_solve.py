@@ -10,7 +10,7 @@ it has had a chance to warm the cache explicitly.
 
 Solve kinds
 -----------
-"scan_stuck_at"         core.solve_fault_atpg (fused view; the seed if compressed)
+"scan_stuck_at"         core.solve_fault_atpg (fused view)
 "broadside_transition"  core.solve_scan_transition_fault_atpg
 "los_transition"        core.solve_scan_los_transition_fault_atpg
 "native_stuck_at"       core.solve_fault_atpg (full signature with blackboxes)
@@ -24,18 +24,18 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Scan compression: the decompressor constraints every scan solve of this
-# worker process carries (detection_pipeline._seed_kwargs; empty without
-# compression). Installed once per process by the pool's initializer
-# (install_seed), not pickled into every task: it holds one row of seed bits
-# per scan cell, big on a big design.
-_seed: dict[str, Any] = {}
+# What every scan solve of this worker process may apply to the inputs: the resets
+# held inactive (detection_pipeline._hold_kwargs) and, with scan compression, the
+# decompressor's constraints (_seed_kwargs). Installed once per process by the
+# pool's initializer (install_constraints), not pickled into every task: they hold
+# one row of seed bits per scan cell, big on a big design.
+_constraints: dict[str, Any] = {}
 
 
-def install_seed(seed: dict[str, Any]) -> None:
-    """The pool initializer: this process's scan solves' seed constraints."""
-    global _seed
-    _seed = dict(seed)
+def install_constraints(constraints: dict[str, Any]) -> None:
+    """The pool initializer: this process's scan solves' input constraints."""
+    global _constraints
+    _constraints = dict(constraints)
 
 
 def solve_fault_worker(args: tuple) -> tuple[int, str, dict[str, Any]]:
@@ -44,7 +44,7 @@ def solve_fault_worker(args: tuple) -> tuple[int, str, dict[str, Any]]:
     ``args`` is a 14-element tuple so multiprocessing can pickle it without
     any process-local state.  All values must be plain Python scalars or
     lists — no Path objects, no dataclasses. The scan kinds also carry the
-    seed constraints install_seed installed.
+    input constraints install_constraints installed.
 
     The returned ``solved_dict`` is the raw dict from the C++ solver plus
     'solve_seconds', the call's wall time (the coordinator tells a wall-clock
@@ -73,7 +73,7 @@ def solve_fault_worker(args: tuple) -> tuple[int, str, dict[str, Any]]:
     # A LOS task's capture-set selects (detection_pipeline.los_select_nets);
     # the other tasks' tuples stop at `incremental`.
     los_selects: dict[str, int] = dict(extra[0]) if extra else {}
-    seed = _seed
+    constraints = _constraints
 
     # The C extension lives in build/src/core/, not on the default sys.path.
     # Mirror the path search from runner._load_core() so forked workers can
@@ -110,7 +110,7 @@ def solve_fault_worker(args: tuple) -> tuple[int, str, dict[str, Any]]:
                     blackbox_instances=bb_instances,
                     cone_restrict=cone_restrict,
                     select_nets=los_selects,
-                    **seed,
+                    **constraints,
                 )
             )
         elif solve_kind == "broadside_transition":
@@ -126,7 +126,7 @@ def solve_fault_worker(args: tuple) -> tuple[int, str, dict[str, Any]]:
                     unsupported,
                     blackbox_instances=bb_instances,
                     cone_restrict=cone_restrict,
-                    **seed,
+                    **constraints,
                 )
             )
         elif solve_kind == "native_stuck_at":
@@ -172,7 +172,7 @@ def solve_fault_worker(args: tuple) -> tuple[int, str, dict[str, Any]]:
                     timeout,
                     unsupported,
                     blackbox_instances=bb_instances,
-                    **seed,
+                    **constraints,
                 )
             )
     except Exception as exc:

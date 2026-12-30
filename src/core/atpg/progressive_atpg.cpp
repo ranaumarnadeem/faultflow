@@ -151,6 +151,35 @@ void apply_net_index_override(CompactFault& fault, const CompiledSimGraph& cg,
   fault.net_index = static_cast<uint32_t>(net_index_override);
 }
 
+std::map<std::string, uint32_t> compiled_by_pi_name(
+    const std::vector<AtpgPiInfo>& pis) {
+  std::map<std::string, uint32_t> out;
+  for (const AtpgPiInfo& pi : pis) {
+    out.emplace(pi.name, pi.compiled);
+  }
+  return out;
+}
+
+// HeldInputs resolved against the view's PIs. A name that is no PI is refused:
+// dropping its constraint would give tests the scan protocol doesn't apply.
+std::vector<std::pair<uint32_t, bool>> held_pis_of(const std::vector<AtpgPiInfo>& pis,
+                                                   const HeldInputs& held) {
+  std::vector<std::pair<uint32_t, bool>> out;
+  if (held.empty()) {
+    return out;
+  }
+  const auto compiled_by_name = compiled_by_pi_name(pis);
+  out.reserve(held.size());
+  for (const auto& [name, value] : held) {
+    const auto it = compiled_by_name.find(name);
+    if (it == compiled_by_name.end()) {
+      throw std::runtime_error("held input is not a PI of the view: " + name);
+    }
+    out.emplace_back(it->second, value);
+  }
+  return out;
+}
+
 // SeedRows resolved against the view's PIs. A name that is no PI is refused:
 // dropping its constraint would credit tests the decompressor cannot load.
 std::vector<SeededInput> seeded_pis(const std::vector<AtpgPiInfo>& pis,
@@ -159,10 +188,7 @@ std::vector<SeededInput> seeded_pis(const std::vector<AtpgPiInfo>& pis,
   if (rows.empty()) {
     return out;
   }
-  std::map<std::string, uint32_t> compiled_by_name;
-  for (const AtpgPiInfo& pi : pis) {
-    compiled_by_name.emplace(pi.name, pi.compiled);
-  }
+  const auto compiled_by_name = compiled_by_pi_name(pis);
   out.reserve(rows.size());
   for (const auto& [name, bits] : rows) {
     const auto it = compiled_by_name.find(name);
@@ -439,7 +465,8 @@ SolveFaultResult solve_fault_for_db(
     int sat_timeout_seconds, const std::string& unsupported_policy,
     const std::vector<std::string>& blackbox_instances, bool cone_restrict,
     bool incremental, int64_t net_index_override, int seed_width,
-    const SeedRows& seeded_inputs, const SeedDefs& seed_defs) {
+    const SeedRows& seeded_inputs, const SeedDefs& seed_defs,
+    const HeldInputs& held_inputs) {
   const CachedGraph& ctx =
       load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
   const db::FaultRecord rec = db::load_fault(db_path, fault_id);
@@ -459,6 +486,7 @@ SolveFaultResult solve_fault_for_db(
   options.seed_width = seed_width;
   options.seeded_inputs = seeded_pis(pis, seeded_inputs);
   options.seed_defs = seed_defs;
+  options.held_inputs = held_pis_of(pis, held_inputs);
   options.seed_out = &out.seed;
 
   std::map<std::string, bool> vector;
@@ -694,7 +722,7 @@ SolveTransitionResult solve_scan_transition_fault_for_db(
     int sat_timeout_seconds, const std::string& unsupported_policy,
     const std::vector<std::string>& blackbox_instances, bool cone_restrict,
     int64_t net_index_override, int seed_width, const SeedRows& seeded_inputs,
-    const SeedDefs& seed_defs) {
+    const SeedDefs& seed_defs, const HeldInputs& held_inputs) {
   const CachedGraph& ctx =
       load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
   const db::FaultRecord rec = db::load_fault(db_path, fault_id);
@@ -719,6 +747,7 @@ SolveTransitionResult solve_scan_transition_fault_for_db(
   options.seed_width = seed_width;
   options.seeded_inputs = seeded_pis(pis, seeded_inputs);
   options.seed_defs = seed_defs;
+  options.held_inputs = held_pis_of(pis, held_inputs);
   options.seed_out = &out.seed;
 
   std::map<std::string, bool> launch;
@@ -748,7 +777,8 @@ SolveTransitionResult solve_scan_los_transition_fault_for_db(
     const std::vector<std::string>& blackbox_instances, bool cone_restrict,
     int64_t net_index_override, int seed_width, const SeedRows& seeded_inputs,
     const SeedRows& seeded_heads, const SeedDefs& seed_defs,
-    const std::map<std::string, int64_t>& select_nets) {
+    const std::map<std::string, int64_t>& select_nets,
+    const HeldInputs& held_inputs) {
   const CachedGraph& ctx =
       load_graph(json_path, cell_map_path, unsupported_policy, blackbox_instances);
   const db::FaultRecord rec = db::load_fault(db_path, fault_id);
@@ -808,6 +838,7 @@ SolveTransitionResult solve_scan_los_transition_fault_for_db(
   options.seeded_inputs = seeded_pis(pis, seeded_inputs);
   options.seeded_capture_inputs = seeded_pis(pis, seeded_heads);
   options.seed_defs = seed_defs;
+  options.held_inputs = held_pis_of(pis, held_inputs);
   options.seed_out = &out.seed;
 
   std::map<std::string, bool> launch;

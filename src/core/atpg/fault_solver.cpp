@@ -193,14 +193,18 @@ void add_seeded_inputs(CaDiCaL::Solver& solver, CnfVarMap& vars,
   }
 }
 
+// What the test may apply to its inputs. options.held_inputs: each at its value.
 // Scan compression (options.seed_width / seed_defs / seeded_inputs): ONE seed for
 // the whole test, so both frames of a two-frame CNF read the same seed
 // variables. `launch` is the only frame of a stuck-at CNF; `capture` is null
 // there. Returns the seed_width free seed variables (none without seeded
 // inputs), for read_seed.
-std::vector<int> add_seed_constraints(CaDiCaL::Solver& solver, CnfVarMap& vars,
-                                      const SatSolveOptions& options,
-                                      const NetVar& launch, const NetVar* capture) {
+std::vector<int> add_input_constraints(CaDiCaL::Solver& solver, CnfVarMap& vars,
+                                       const SatSolveOptions& options,
+                                       const NetVar& launch, const NetVar* capture) {
+  for (const auto& [net, value] : options.held_inputs) {
+    add_unit(solver, value ? launch(net) : -launch(net));
+  }
   if (options.seed_width < 0) {
     throw std::runtime_error("seed width must be >= 0");
   }
@@ -537,7 +541,7 @@ SatSolveResult solve_stuck_at_fault(const CompiledSimGraph& cg,
                 vars.faulty_vars.at(pi.compiled));
     }
   }
-  const std::vector<int> free_seed = add_seed_constraints(
+  const std::vector<int> free_seed = add_input_constraints(
       solver, vars, options,
       [&](uint32_t net) { return vars.free_vars.at(net); }, nullptr);
 
@@ -896,12 +900,12 @@ SatSolveResult solve_stuck_at_fault_x(const CompiledSimGraph& cg,
   seed_vars.next = next;
   const NetVar seeded_var = [&](uint32_t net) {
     if (have_good[net] == 0) {
-      throw std::runtime_error("dual-rail SAT ATPG: a seeded input is no input");
+      throw std::runtime_error("dual-rail SAT ATPG: a constrained input is no input");
     }
     return good[net].h;
   };
   const std::vector<int> free_seed =
-      add_seed_constraints(solver, seed_vars, options, seeded_var, nullptr);
+      add_input_constraints(solver, seed_vars, options, seeded_var, nullptr);
   next = seed_vars.next;
 
   // A definite difference: the good machine known and the faulty one the
@@ -1001,7 +1005,7 @@ SatSolveResult solve_stuck_at_fault_incremental(
                        : -vars.faulty_vars.at(fault_net));
   // The decompressor's seed (permanent): the PIs' good vars exist before their
   // cones are encoded.
-  const std::vector<int> free_seed = add_seed_constraints(
+  const std::vector<int> free_seed = add_input_constraints(
       solver, vars, options,
       [&](uint32_t net) { return vars.free_vars.at(net); }, nullptr);
 
@@ -1473,7 +1477,7 @@ SatSolveResult solve_two_frame_transition(
   // Scan compression: the launch frame's load and (LOS) the capture frame's
   // launch-shift scan-in bits come from one seed.
   const NetVar capture_var = [&](uint32_t net) { return vars.free_vars.at(net); };
-  const std::vector<int> free_seed = add_seed_constraints(
+  const std::vector<int> free_seed = add_input_constraints(
       solver, vars, options,
       [&](uint32_t net) { return launch_vars.at(net); }, &capture_var);
 
@@ -1787,18 +1791,18 @@ SatSolveResult solve_two_frame_transition_x(
   seed_vars.next = next;
   const NetVar seeded_launch = [&](uint32_t net) {
     if (launch.have[net] == 0) {
-      throw std::runtime_error("dual-rail SAT ATPG: a seeded input is no input");
+      throw std::runtime_error("dual-rail SAT ATPG: a constrained input is no input");
     }
     return launch.rails[net].h;
   };
   const NetVar seeded_capture = [&](uint32_t net) {
     if (coupled.count(net) == 0 && good.have[net] == 0) {
-      throw std::runtime_error("dual-rail SAT ATPG: a seeded input is no input");
+      throw std::runtime_error("dual-rail SAT ATPG: a constrained input is no input");
     }
     return good_of(net).h;
   };
   const std::vector<int> free_seed =
-      add_seed_constraints(solver, seed_vars, options, seeded_launch, &seeded_capture);
+      add_input_constraints(solver, seed_vars, options, seeded_launch, &seeded_capture);
   next = seed_vars.next;
 
   const std::vector<int> differs =

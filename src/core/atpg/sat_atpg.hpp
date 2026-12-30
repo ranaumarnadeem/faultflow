@@ -78,6 +78,11 @@ struct SatSolveOptions {
   // name any of the seed_width + seed_defs.size() variables, so the CNF grows
   // with the program, not with each cell's expanded row.
   std::vector<std::vector<int>> seed_defs;
+  // (Pseudo-)PIs the test applies at a fixed value, by CompiledNetIndex -- in the
+  // only frame (stuck-at) or the launch frame (transition; the scan solves hold a
+  // real PI into the capture). A SAT vector has them at that value, and UNSAT means
+  // no test with them there. Empty: no constraint.
+  std::vector<std::pair<uint32_t, bool>> held_inputs;
   // When set, a SAT solve writes here the seed_width free seed bits it chose.
   std::vector<bool>* seed_out = nullptr;
   // When set, the CNF is written there before the solve (see CnfExport). The

@@ -611,3 +611,116 @@ TEST_CASE("seed definitions: an empty one is 0; reading itself or later throws",
   REQUIRE_THROWS_AS(solve_stuck_at_fault(cg, pis, fault, options, vector),
                     std::runtime_error);
 }
+
+// ---------------------------------------------------------------------------
+// Held inputs: a real PI every test applies at one value (a scan test's reset)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("held inputs: every stuck-at verdict matches brute force over the rest",
+          "[atpg][held]") {
+  const ParsedGraph pg = test::load_parsed("tiny_scan_view_seeded.json");
+  const CompiledSimGraph cg = test::load_compiled("tiny_scan_view_seeded.json");
+  const NormalizedGraph ng = test::load_normalized("tiny_scan_view_seeded.json");
+  const auto pis = ordered_pis(pg, cg);
+  const GoldenRefSim golden;
+  int sat = 0;
+  int only_free = 0;  // a test exists, but none with the input held
+  for (const AtpgPiInfo& pin : pis) {
+    for (bool value : {false, true}) {
+      for (const CompactFault& fault : enumerate_faults(ng, cg)) {
+        if (fault.exclusion != FaultExclusion::NONE) continue;
+        bool held_test = false;
+        bool any_test = false;
+        for (uint32_t bits = 0; bits < (1U << pis.size()); ++bits) {
+          std::map<std::string, bool> values;
+          for (size_t i = 0; i < pis.size(); ++i) {
+            values[pis[i].name] = ((bits >> i) & 1U) != 0;
+          }
+          const TestVector vec = vector_from_map(pg, values);
+          if (golden.is_detected(cg, golden.simulate_fault_free(cg, vec),
+                                 golden.simulate_with_fault(cg, vec, fault))) {
+            any_test = true;
+            held_test = held_test || values.at(pin.name) == value;
+          }
+        }
+        only_free += any_test && !held_test ? 1 : 0;
+        for (bool incremental : {false, true}) {
+          for (bool cone_restrict : {false, true}) {
+            SatSolveOptions options = unlimited_solve_options();
+            options.cone_restrict = cone_restrict;
+            options.held_inputs = {{pin.compiled, value}};
+            std::map<std::string, bool> vector;
+            const SatSolveResult result =
+                incremental
+                    ? solve_stuck_at_fault_incremental(cg, pis, fault, options, vector)
+                    : solve_stuck_at_fault(cg, pis, fault, options, vector);
+            REQUIRE(result ==
+                    (held_test ? SatSolveResult::SAT : SatSolveResult::UNSAT));
+            if (!held_test) continue;
+            ++sat;
+            REQUIRE(vector.at(pin.name) == value);
+            const TestVector vec = vector_from_map(pg, vector);
+            REQUIRE(golden.is_detected(cg, golden.simulate_fault_free(cg, vec),
+                                       golden.simulate_with_fault(cg, vec, fault)));
+          }
+        }
+      }
+    }
+  }
+  REQUIRE(sat > 0);
+  REQUIRE(only_free > 0);
+}
+
+TEST_CASE("held inputs: every LOC verdict matches brute force over the rest",
+          "[atpg][held][scan_transition]") {
+  const ParsedGraph pg = test::load_parsed("tiny_scan_view_loc.json");
+  const CompiledSimGraph cg = test::load_compiled("tiny_scan_view_loc.json");
+  const NormalizedGraph ng = test::load_normalized("tiny_scan_view_loc.json");
+  const auto pis = ordered_pis(pg, cg);
+  const std::vector<LocCouple> couples = {
+      LocCouple{cidx(pg, cg, "__ppi_ff0"), cidx(pg, cg, "__ppo_ff0")},
+      LocCouple{cidx(pg, cg, "__ppi_ff1"), cidx(pg, cg, "__ppo_ff1")}};
+  std::vector<uint32_t> held;
+  for (const AtpgPiInfo& pi : pis) {
+    if (pi.name.rfind("__ppi_", 0) != 0) held.push_back(pi.compiled);
+  }
+  const GoldenRefSim golden;
+  int sat = 0;
+  int unsat = 0;
+  for (bool value : {false, true}) {
+    SatSolveOptions options = unlimited_solve_options();
+    options.held_inputs = {{cidx(pg, cg, "A[0]"), value}};
+    for (const CompactFault& fault : enumerate_transition_faults(ng, cg)) {
+      if (fault.exclusion != FaultExclusion::NONE) continue;
+      bool detectable = false;
+      for (uint32_t bits = 0; bits < 8 && !detectable; ++bits) {
+        std::map<std::string, bool> v1 = {{"A[0]", value},
+                                          {"A[1]", (bits & 1U) != 0},
+                                          {"__ppi_ff0", (bits & 2U) != 0},
+                                          {"__ppi_ff1", (bits & 4U) != 0}};
+        const auto next = golden.simulate_fault_free(cg, vector_from_map(pg, v1));
+        std::map<std::string, bool> v2 = v1;
+        v2["__ppi_ff0"] = next.at(pg.net_id_by_name("__ppo_ff0"));
+        v2["__ppi_ff1"] = next.at(pg.net_id_by_name("__ppo_ff1"));
+        detectable = golden.simulate_transition_fault(
+            cg, vector_from_map(pg, v1), vector_from_map(pg, v2), fault);
+      }
+      std::map<std::string, bool> v1;
+      std::map<std::string, bool> v2;
+      REQUIRE(solve_scan_transition_fault(cg, pis, couples, held, fault, options, v1,
+                                          v2) ==
+              (detectable ? SatSolveResult::SAT : SatSolveResult::UNSAT));
+      if (!detectable) {
+        ++unsat;
+        continue;
+      }
+      ++sat;
+      REQUIRE(v1.at("A[0]") == value);
+      REQUIRE(v2.at("A[0]") == value);
+      REQUIRE(golden.simulate_transition_fault(cg, vector_from_map(pg, v1),
+                                               vector_from_map(pg, v2), fault));
+    }
+  }
+  REQUIRE(sat > 0);
+  REQUIRE(unsat > 0);
+}

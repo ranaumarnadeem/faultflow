@@ -214,9 +214,9 @@ def _undetected_reason(
     rather than excluded; blackbox_unresolved means it has a test only if a
     blackbox (memory) could be driven or observed, which no scan test can do
     (see detection_pipeline._twin_result; Tessent's AU.BB), and
-    hold_unresolved that it has one only if the [scan] hold inputs, and the
-    non-scan flops they keep in reset, were free (Tessent's AU.PC), both
-    counted the same way;
+    hold_unresolved that it has one only if the scan flops' resets, held
+    inactive, or the [scan] hold inputs, and the non-scan flops they keep in
+    reset, were free (Tessent's AU.PC), both counted the same way;
     a recorded SAT verdict gives timeout/unknown, or (the X engine) possible --
     unknown_unresolved: a test shows it only for some value of an unknown no test
     sets (a latch's or loop's state, a floating bus, an x bit); no record at all
@@ -574,17 +574,18 @@ def _category_lines(
 ) -> list[str]:
     from faultflow.integrations.autombist_coverage import JTAG_CATEGORIES
 
-    # hold_unresolved only with non-scan cells: it is 0 everywhere without.
+    # hold_unresolved only where there may be some: non-scan cells, or a reset held.
+    holds = nonscan or any(entry["hold_unresolved"] for entry in categories.values())
     lines = [
         "autombist categories (detected / denominator, blackbox_unresolved"
-        + (", hold_unresolved):" if nonscan else "):")
+        + (", hold_unresolved):" if holds else "):")
     ]
     for name, entry in categories.items():
         percent = entry["coverage_percent"]
         line = (
             f"  {name:17s} {entry['detected']:6d} / {entry['denominator']:<6d} "
             f"{entry['blackbox_unresolved']:6d}  "
-            + (f"{entry['hold_unresolved']:6d}  " if nonscan else "")
+            + (f"{entry['hold_unresolved']:6d}  " if holds else "")
             + ("n/a" if percent is None else f"{percent:.3f}%")
         )
         if "combined_detected" in entry:

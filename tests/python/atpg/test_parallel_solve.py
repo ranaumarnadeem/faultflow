@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from faultflow.runner.parallel_solve import install_seed, solve_fault_worker
+from faultflow.runner.parallel_solve import install_constraints, solve_fault_worker
 
 # ---------------------------------------------------------------------------
 # Unit tests — worker routing
@@ -62,8 +62,8 @@ def _args_tuple(solve_kind: str, **overrides) -> tuple:
 def seeded():
     """Install a worker process's decompressor seed (the pool initializer's
     job) for one test, and take it away after."""
-    yield install_seed
-    install_seed({})
+    yield install_constraints
+    install_constraints({})
 
 
 def _fake_core(result: str = "SAT", **extras: Any) -> MagicMock:
@@ -159,7 +159,7 @@ class TestWorkerRouting:
 
     def test_scan_kinds_forward_the_installed_decompressor_seed(self, seeded):
         """Scan compression: the seed constraints the pool initializer
-        installs (install_seed, see detection_pipeline._seed_kwargs) reach the
+        installs (install_constraints, see detection_pipeline._seed_kwargs) reach the
         scan solvers as keywords -- not the native ones."""
         seeded({"seed_width": 8, "seeded_inputs": {"__ppi_u0": [0, 3]}})
         for kind, solver in (

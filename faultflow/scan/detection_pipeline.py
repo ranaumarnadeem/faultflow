@@ -30,7 +30,7 @@ from faultflow.db.candidates import (
     load_blocked_patterns,
     load_rejection_reasons,
 )
-from faultflow.runner.parallel_solve import install_seed, solve_fault_worker
+from faultflow.runner.parallel_solve import install_constraints, solve_fault_worker
 from faultflow.runner.pools import shuts_down_pools, tracked
 from faultflow.runner.progressive_atpg import (
     ATPGRANDOM_SEED,
@@ -742,6 +742,24 @@ def _seed_kwargs(
     return kwargs
 
 
+def _held_inputs(
+    scan_ctx: ScanPipelineContext, input_order: Sequence[str]
+) -> dict[str, bool]:
+    """The view's inputs every scan test keeps at one value: the resets, inactive
+    (ScanPipelineContext.reset_pi_holds). None when the campaign grades reset faults,
+    whose tests may set a reset active in the capture."""
+    if scan_ctx.cfg.fault_model.include_reset_faults:
+        return {}
+    ports = set(input_order)
+    return {k: v for k, v in scan_ctx.reset_pi_holds.items() if k in ports}
+
+
+def _hold_kwargs(held: Mapping[str, bool]) -> dict[str, object]:
+    """A scan solve's held inputs (_held_inputs): told of them, SAT finds a test that
+    works with the resets inactive, as _applied_vector applies it."""
+    return {"held_inputs": dict(held)} if held else {}
+
+
 def _variable_values(program: SeedProgram, free: Sequence[bool]) -> list[int]:
     """Every variable of `program` (the free bits, then its definitions in order) for
     these free bits."""
@@ -968,7 +986,7 @@ class _Twin:
     """A twin of the scan ATPG view that frees what the view ties -- the hold
     twin (atpg_view.make_nonscan_free) or the blackbox-transparent one
     (make_blackbox_transparent) -- and each fault site's compiled net index in
-    it."""
+    it. Or the view itself, solved with its resets free (_held_inputs)."""
 
     json_path: str
     net_index_by_site: dict[str, int]
@@ -1120,15 +1138,17 @@ def _twin_result(
     los_couple_ports: list[tuple[str, str]],
     los_head_ports: list[str],
     los_selects: dict[str, int] | None = None,
+    blocked: Sequence[str] = (),
 ) -> str:
     """Re-solve a fault that is UNSAT in the scan ATPG view on a twin of it,
-    where what the view ties is free and what it leaves unread observed, and
-    return the solve's result. Anything but UNSAT means only what the twin
-    frees could test it: the holds (Tessent's AU.PC), or a blackbox (AU.BB) --
-    TIMEOUT and UNKNOWN too: whether such a fault is redundant is unknown, a
-    redundant verdict needs a proof, and the fault is untestable in the scan
-    view either way. POSSIBLE (the X engine): with what the twin frees, still
-    only for some value of an unknown it doesn't free."""
+    where what the view ties is free and what it leaves unread observed, no input
+    held, and return the solve's result (`blocked`: patterns it may not return).
+    Anything but UNSAT means only what the twin frees could test it: the holds
+    (Tessent's AU.PC), or a blackbox (AU.BB) -- TIMEOUT and UNKNOWN too: whether
+    such a fault is redundant is unknown, a redundant verdict needs a proof, and
+    the fault is untestable in the scan view either way. POSSIBLE (the X engine):
+    with what the twin frees, still only for some value of an unknown it doesn't
+    free."""
     index = twin.net_index_by_site[site_key]
     if los:
         solved = core.solve_scan_los_transition_fault_atpg(
@@ -1138,7 +1158,7 @@ def _twin_result(
             fault_id,
             los_couple_ports,
             los_head_ports,
-            [],
+            list(blocked),
             conflict_limit,
             timeout,
             unsupported,
@@ -1152,7 +1172,7 @@ def _twin_result(
             cell_map,
             db_path,
             fault_id,
-            [],
+            list(blocked),
             conflict_limit,
             timeout,
             unsupported,
@@ -1165,7 +1185,7 @@ def _twin_result(
             cell_map,
             db_path,
             fault_id,
-            [],
+            list(blocked),
             conflict_limit,
             timeout,
             unsupported,
@@ -2322,12 +2342,9 @@ def _applied_vector(
     # it only when the user opts into grading reset/set faults — then the SAT is
     # free to activate the control and the modeled mux makes the control-line fault
     # observable at a PPO (implication-based detection). No-op for designs without
-    # scannable async-reset/set FFs.
-    if scan_ctx.reset_pi_holds and not scan_ctx.cfg.fault_model.include_reset_faults:
-        vector = {
-            **vector,
-            **{k: v for k, v in scan_ctx.reset_pi_holds.items() if k in vector},
-        }
+    # scannable async-reset/set FFs. The SAT solves have the same holds (_hold_kwargs),
+    # so this changes random candidates and replayed vectors alone.
+    vector = {**vector, **_held_inputs(scan_ctx, input_order)}
     # X->0 fill don't-care PIs once, at the candidate's entry. Scan ATPG leaves PIs
     # that the target fault neither controls nor observes unassigned (e.g. a core's
     # wide irq bus), but every downstream consumer -- the reduced golden gate, the
@@ -3368,6 +3385,10 @@ def run_progressive_scan_atpg(
         )
         if twin is not None
     ]
+    held_inputs = _held_inputs(scan_ctx, input_order)
+    # The solves hold the resets inactive: UNSAT, a fault may still have a test with
+    # one active. The view with its resets free tells, as the twins do.
+    reset_free = _Twin(reduced_json_path, execution_map) if held_inputs else None
     unresolved = {"hold": 0, "blackbox": 0, "unknown": 0, "compression": 0}
 
     generic_site_index = build_site_key_index(
@@ -3460,14 +3481,19 @@ def run_progressive_scan_atpg(
             reduced_json_path, reduced_cell_map, [], [], unsupported
         )
         try:
-            # Each worker gets the decompressor's seed rows once, inherited
-            # through the fork, not pickled into every task.
+            # Each worker gets the held inputs and the decompressor's seed rows
+            # once, inherited through the fork, not pickled into every task.
             _executor = tracked(
                 ProcessPoolExecutor(
                     max_workers=cfg.atpg.workers,
                     mp_context=get_context("fork"),
-                    initializer=install_seed,
-                    initargs=(_seed_kwargs(scan_ctx, los=los),),
+                    initializer=install_constraints,
+                    initargs=(
+                        {
+                            **_hold_kwargs(held_inputs),
+                            **_seed_kwargs(scan_ctx, los=los),
+                        },
+                    ),
                 )
             )
         except Exception as _fork_exc:
@@ -3525,9 +3551,11 @@ def run_progressive_scan_atpg(
     def solve(
         fault_id: int, blocked: list[str], tier: SatTier, *, seeded: bool
     ) -> dict[str, Any]:
-        """One scan SAT solve on the view at `tier`; `seeded`: through the
-        decompressor (no constraint without compression)."""
-        seed = _seed_kwargs(scan_ctx, los=los) if seeded else {}
+        """One scan SAT solve on the view at `tier`, its resets held inactive;
+        `seeded`: through the decompressor (no constraint without compression)."""
+        constraints = _hold_kwargs(held_inputs)
+        if seeded:
+            constraints.update(_seed_kwargs(scan_ctx, los=los))
         if los:
             return dict(
                 core.solve_scan_los_transition_fault_atpg(
@@ -3543,7 +3571,7 @@ def run_progressive_scan_atpg(
                     unsupported,
                     cone_restrict=cfg.atpg.cone_restrict,
                     select_nets=los_selects,
-                    **seed,
+                    **constraints,
                 )
             )
         if transition:
@@ -3558,7 +3586,7 @@ def run_progressive_scan_atpg(
                     tier.seconds,
                     unsupported,
                     cone_restrict=cfg.atpg.cone_restrict,
-                    **seed,
+                    **constraints,
                 )
             )
         return dict(
@@ -3571,21 +3599,29 @@ def run_progressive_scan_atpg(
                 tier.conflicts,
                 tier.seconds,
                 unsupported,
-                **seed,
+                **constraints,
             )
         )
 
     head_chain_by_port = {port: chain for chain, port in los_head_by_chain.items()}
 
-    def untestable_by(row: _FaultRow, tier: SatTier, *, proven: bool) -> str | None:
+    def untestable_by(
+        row: _FaultRow, tier: SatTier, *, proven: bool, blocked: Sequence[str] = ()
+    ) -> str | None:
         """What only keeps a fault the view can't test from a test: "hold" if
-        the hold twin has one, "blackbox" if only the blackbox-transparent twin
-        has, "unknown" (the X engine) if some value of an unknown no twin frees
-        would show it, or None. `proven`: SAT proved the view has no test
-        (UNSAT), so None means redundant; else (a POSSIBLE solve whose candidate
-        earned no credit) a test exists for some value of the unknowns."""
+        there is one with a reset active or on the hold twin, "blackbox" if only
+        the blackbox-transparent twin has one, "unknown" (the X engine) if some
+        value of an unknown no twin frees would show it, or None. `proven`: SAT
+        proved the view has no test (UNSAT), so None means redundant; else (a
+        POSSIBLE solve whose candidate earned no credit) a test exists for some
+        value of the unknowns. `blocked`: the patterns the UNSAT solve could not
+        return. With some it isn't a proof the twins can classify; the resets
+        alone are freed then, those patterns still blocked."""
         unknown_blocks = not proven
-        for label, twin in twins:
+        tried = [] if blocked else list(twins)
+        if reset_free is not None:
+            tried.insert(0, ("hold", reset_free))
+        for label, twin in tried:
             verdict = _twin_result(
                 core,
                 twin,
@@ -3602,6 +3638,7 @@ def run_progressive_scan_atpg(
                 los_couple_ports=los_couple_ports,
                 los_head_ports=los_head_ports,
                 los_selects=los_selects,
+                blocked=blocked,
             )
             if verdict == "POSSIBLE":
                 # The X engine: what this twin frees doesn't settle it; an
@@ -4172,10 +4209,7 @@ def run_progressive_scan_atpg(
                 elif _is_compaction_only_rejected(rejection_reasons.get(fault_id)):
                     core.mark_fault_compaction_unresolved(effective_db_path, fault_id)
                 else:
-                    # UNSAT with patterns blocked isn't a proof to classify.
-                    untestable = (
-                        None if blocked else untestable_by(row, tier, proven=True)
-                    )
+                    untestable = untestable_by(row, tier, proven=True, blocked=blocked)
                     if untestable == "hold":
                         core.mark_fault_hold_unresolved(effective_db_path, fault_id)
                     elif untestable == "blackbox":
@@ -4261,8 +4295,8 @@ def run_progressive_scan_atpg(
     ceiling.warn()
     if unresolved["hold"]:
         log.info(
-            "atpg   %d faults are testable only with [scan] hold lifted "
-            "(hold_unresolved)",
+            "atpg   %d faults are testable only with a held input free: [scan] hold, "
+            "or a reset held inactive (hold_unresolved)",
             unresolved["hold"],
         )
     if unresolved["blackbox"]:

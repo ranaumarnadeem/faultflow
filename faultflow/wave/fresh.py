@@ -47,8 +47,9 @@ def _row(bench: ScanBench, target: Target) -> Any:
                 "run one first"
             )
         row = conn.execute(
-            "SELECT id, status, exclusion, atpg_compiled_net_index AS net FROM faults "
-            "WHERE campaign_id = ? AND fault_site_key = ? AND lower(fault_type) = ?",
+            "SELECT id, status, exclusion, hold_unresolved, "
+            "atpg_compiled_net_index AS net FROM faults WHERE campaign_id = ? "
+            "AND fault_site_key = ? AND lower(fault_type) = ?",
             (campaign, target.site_key, _STORED.get(target.kind, target.kind)),
         ).fetchone()
     if row is None:
@@ -131,14 +132,14 @@ def _solved(
 
     view, ports, inputs = view_of(bench)
     launched = fault.kind in TRANSITION
+    # Resets are held off, as the campaign holds them, unless it grades them.
+    held: dict[str, bool] = {}
+    if not bench.cfg.fault_model.include_reset_faults:
+        held = {n: v for n, v in bench.resets.items() if n in inputs}
 
     def shown(vector: dict[str, bool]) -> dict[str, Any] | None:
-        """The vector as a pattern, if the tester sees the fault with it. Resets are
-        held off, as the campaign holds them, unless it grades them."""
-        if not bench.cfg.fault_model.include_reset_faults:
-            held = {n: v for n, v in bench.resets.items() if n in vector}
-            vector = {**vector, **held}
-        found = _pattern(bench, vector, ports, manifest, launched)
+        """The vector as a pattern, if the tester sees the fault with it."""
+        found = _pattern(bench, {**vector, **held}, ports, manifest, launched)
         bench.patterns.append(found)
         try:
             number = len(bench.patterns) - 1
@@ -160,6 +161,7 @@ def _solved(
                 tier.conflicts,
                 tier.seconds,
                 bench.policy,
+                held_inputs=held,
             )
             result = str(solved["result"])
             if result in ("SAT", "UNSAT"):
@@ -197,7 +199,11 @@ def _solved(
         when = (
             "as the campaign proved"
             if row["status"] == "redundant"
-            else "ATPG proves now; the campaign stopped at its limits before that"
+            else (
+                "as the campaign proved: only with a held input free could one"
+                if row["hold_unresolved"]
+                else "ATPG proves now; the campaign stopped at its limits before that"
+            )
         )
         raise WaveError(f"{target.text}: no pattern can detect it, {when}")
     tried = f", and {len(blocked)} it found don't show it" if blocked else ""
