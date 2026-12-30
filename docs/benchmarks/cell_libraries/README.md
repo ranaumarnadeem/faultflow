@@ -19,7 +19,7 @@ python3 docs/benchmarks/cell_libraries/scripts/library_table.py ~/ff_libraries/r
 - **Libraries:** `sky130A`, `gf180mcuD` and `ihp-sg13g2`, each at its nominal corner;
   the versions are in `logs/machine.txt`. The cell maps are generated from the Liberty,
   Sky130 HD's too.
-- **FaultFlow:** dev at be8aa02, Hybrid ATPG with 128 random vectors, launch on capture,
+- **FaultFlow:** 12c6d59, Hybrid ATPG with 128 random vectors, launch on capture,
   `compaction = reverse` (the default), fault collapsing off, one worker and one
   simulation thread a run. `run.sh` writes the whole config.
 - **Machine:** Intel Core Ultra 5 125U, WSL2, 10 logical CPUs, shared with other work.
@@ -44,32 +44,30 @@ testable and redundant ones.
 
 | Library | Cells | Faults | Stuck-at test cov. | Stuck-at fault cov. | Patterns | Transition test cov. | Transition fault cov. | Patterns |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Sky130 HD | 3,192 | 14,670 | 100.000% | 99.155% | 1,006 | 99.615% | 70.498% | 1,184 |
-| Sky130 HDLL | 3,153 | 14,364 | 100.000% | 99.158% | 957 | 99.606% | 70.349% | 1,155 |
-| Sky130 HS, MS, LS¹ | 3,163 | 14,594 | 100.000% | 99.096% | 970 | 99.613% | 70.508% | 1,143 |
-| Sky130 LP | 3,190 | 14,664 | 99.993%² | 99.093% | 983 | 99.615% | 70.526% | 1,156 |
-| Sky130 HVL | 3,338 | 14,646 | 99.966%² | 99.126% | 929 | 99.617% | 70.982% | 1,120 |
-| GF180MCU 7-track | 3,254 | 14,682 | 100.000% | 99.074% | 954 | 99.614% | 70.270% | 1,137 |
-| GF180MCU 9-track | 3,264 | 14,706 | 100.000% | 99.109% | 939 | 99.616% | 70.645% | 1,113 |
-| IHP SG13G2 | 3,337 | 14,702 | 100.000% | 99.238% | 960 | 99.621% | 71.473% | 1,099 |
+| Sky130 HD | 3,192 | 14,670 | 100.000% | 99.155% | 1,006 | 99.615% | 70.498% | 1,178 |
+| Sky130 HDLL | 3,153 | 14,364 | 100.000% | 99.158% | 976 | 99.606% | 70.349% | 1,142 |
+| Sky130 HS, MS, LS¹ | 3,163 | 14,594 | 100.000% | 99.096% | 971 | 99.613% | 70.508% | 1,156 |
+| Sky130 LP | 3,190 | 14,664 | 100.000% | 99.100% | 1,016 | 99.615% | 70.526% | 1,143 |
+| Sky130 HVL | 3,338 | 14,646 | 100.000% | 99.160% | 920 | 99.617% | 70.982% | 1,090 |
+| GF180MCU 7-track | 3,254 | 14,682 | 100.000% | 99.074% | 970 | 99.614% | 70.270% | 1,106 |
+| GF180MCU 9-track | 3,264 | 14,706 | 100.000% | 99.109% | 950 | 99.616% | 70.645% | 1,123 |
+| IHP SG13G2 | 3,337 | 14,702 | 100.000% | 99.238% | 970 | 99.621% | 71.473% | 1,111 |
 
 ¹ Each was run. The three netlists are the same but for the cells' prefix, and so are
-the results.<br>
-² Testable faults the run gives up on: 1 on LP (s1196) and 5 on HVL (1 on s1196, 4 on
-s1423). See below.
+the results.
 
 - **Transition test coverage** is short of 100% by 40 faults on every library (1, 4, 18,
   10 and 7 by design): `protocol_unresolved`, not credited.
 - **Transition fault coverage** is low because most of the rest is redundant under
   launch on capture, on every library.
 
-### The 6 stuck-at faults given up
+### Before 12c6d59
 
-A FaultFlow defect, not the libraries'. A scan test holds the reset input inactive, but
-the SAT solve isn't told: for these faults it returns tests with the reset active. With
-the reset then held inactive they detect nothing and are rejected, until the run stops at
-its 20 rounds (`atpg_terminal: MAX_ROUNDS`). Each of the six has a test with the reset
-inactive, found by random search. It understates coverage, and credits nothing wrongly.
+A first set of runs, on dev at be8aa02, gave up on 6 testable stuck-at faults: 1 on LP
+(s1196) and 5 on HVL (1 on s1196, 4 on s1423). The SAT solve wasn't told that a scan test
+holds the reset inactive, and kept returning tests with it active. It is told now, and
+all six are detected. No other run's coverage changed; the pattern
+counts moved a little either way, SAT finding other tests.
 
 ## Patterns by design
 
@@ -77,27 +75,27 @@ Stuck-at:
 
 | Library | s1196 | s1423 | s5378 | s9234_1 | s13207 |
 |---|---:|---:|---:|---:|---:|
-| Sky130 HD | 170 | 101 | 304 | 226 | 205 |
-| Sky130 HDLL | 167 | 99 | 294 | 199 | 198 |
-| Sky130 HS, MS, LS | 164 | 99 | 298 | 209 | 200 |
-| Sky130 LP | 177 | 104 | 295 | 205 | 202 |
-| Sky130 HVL | 152 | 95 | 283 | 213 | 186 |
-| GF180MCU 7-track | 158 | 98 | 295 | 214 | 189 |
-| GF180MCU 9-track | 161 | 98 | 279 | 210 | 191 |
-| IHP SG13G2 | 160 | 103 | 299 | 208 | 190 |
+| Sky130 HD | 174 | 100 | 299 | 229 | 204 |
+| Sky130 HDLL | 171 | 99 | 299 | 208 | 199 |
+| Sky130 HS, MS, LS | 162 | 100 | 301 | 209 | 199 |
+| Sky130 LP | 181 | 98 | 301 | 235 | 201 |
+| Sky130 HVL | 148 | 98 | 278 | 210 | 186 |
+| GF180MCU 7-track | 165 | 104 | 296 | 216 | 189 |
+| GF180MCU 9-track | 164 | 102 | 287 | 207 | 190 |
+| IHP SG13G2 | 164 | 109 | 297 | 211 | 189 |
 
 Transition (pairs):
 
 | Library | s1196 | s1423 | s5378 | s9234_1 | s13207 |
 |---|---:|---:|---:|---:|---:|
-| Sky130 HD | 46 | 137 | 364 | 372 | 265 |
-| Sky130 HDLL | 49 | 134 | 370 | 339 | 263 |
-| Sky130 HS, MS, LS | 49 | 129 | 368 | 334 | 263 |
-| Sky130 LP | 51 | 132 | 346 | 365 | 262 |
-| Sky130 HVL | 47 | 129 | 352 | 335 | 257 |
-| GF180MCU 7-track | 46 | 143 | 352 | 340 | 256 |
-| GF180MCU 9-track | 47 | 136 | 347 | 333 | 250 |
-| IHP SG13G2 | 46 | 139 | 315 | 342 | 257 |
+| Sky130 HD | 42 | 140 | 368 | 363 | 265 |
+| Sky130 HDLL | 45 | 135 | 365 | 332 | 265 |
+| Sky130 HS, MS, LS | 50 | 140 | 356 | 344 | 266 |
+| Sky130 LP | 52 | 129 | 355 | 346 | 261 |
+| Sky130 HVL | 45 | 129 | 342 | 319 | 255 |
+| GF180MCU 7-track | 45 | 140 | 338 | 326 | 257 |
+| GF180MCU 9-track | 46 | 137 | 348 | 341 | 251 |
+| IHP SG13G2 | 47 | 142 | 324 | 340 | 258 |
 
 ## Not covered
 

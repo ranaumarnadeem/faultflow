@@ -1,5 +1,5 @@
-date 2026-12-30T09:29:10+05:00
-faultflow be8aa02
+date 2026-12-30T13:47:53+05:00
+faultflow 12c6d59
 sky130 abfc54bd87e0861b558989f7adc8a7f4917354c3
 gf180mcu abfc54bd87e0861b558989f7adc8a7f4917354c3
 ihp-sg13 89d42ee6d2fd9b50b86a1aada6fee6673c3e6008
@@ -8,4 +8,4 @@ Icarus Verilog version 13.0 (devel) (s20251012-94-g7786fb67c)
 6.6.87.2-microsoft-standard-WSL2
 CPU(s):                               10
 Model name:                           Intel(R) Core(TM) Ultra 5 125U
-Mem:              23           2          20           0           0          20
+Mem:              23           3          16           0           4          20

@@ -372,27 +372,25 @@ Setup, coverage, counts by step, times and scripts:
 
 The same five ISCAS-89 circuits (s1196, s1423, s5378, s9234_1, s13207), synthesized,
 scanned and tested on every library `[design] std_cell_library` supports. Totals of the
-five, one run each (2026-12-30, dev be8aa02, `compaction = reverse`):
+five, one run each (2026-12-30, 12c6d59, `compaction = reverse`):
 
 | Library | Cells | Stuck-at test cov. | Fault cov. | Patterns | Transition test cov. | Fault cov. | Patterns |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Sky130 HD | 3,192 | 100.000% | 99.155% | 1,006 | 99.615% | 70.498% | 1,184 |
-| Sky130 HDLL | 3,153 | 100.000% | 99.158% | 957 | 99.606% | 70.349% | 1,155 |
-| Sky130 HS, MS, LS¹ | 3,163 | 100.000% | 99.096% | 970 | 99.613% | 70.508% | 1,143 |
-| Sky130 LP | 3,190 | 99.993%² | 99.093% | 983 | 99.615% | 70.526% | 1,156 |
-| Sky130 HVL | 3,338 | 99.966%² | 99.126% | 929 | 99.617% | 70.982% | 1,120 |
-| GF180MCU 7-track | 3,254 | 100.000% | 99.074% | 954 | 99.614% | 70.270% | 1,137 |
-| GF180MCU 9-track | 3,264 | 100.000% | 99.109% | 939 | 99.616% | 70.645% | 1,113 |
-| IHP SG13G2 | 3,337 | 100.000% | 99.238% | 960 | 99.621% | 71.473% | 1,099 |
+| Sky130 HD | 3,192 | 100.000% | 99.155% | 1,006 | 99.615% | 70.498% | 1,178 |
+| Sky130 HDLL | 3,153 | 100.000% | 99.158% | 976 | 99.606% | 70.349% | 1,142 |
+| Sky130 HS, MS, LS¹ | 3,163 | 100.000% | 99.096% | 971 | 99.613% | 70.508% | 1,156 |
+| Sky130 LP | 3,190 | 100.000% | 99.100% | 1,016 | 99.615% | 70.526% | 1,143 |
+| Sky130 HVL | 3,338 | 100.000% | 99.160% | 920 | 99.617% | 70.982% | 1,090 |
+| GF180MCU 7-track | 3,254 | 100.000% | 99.074% | 970 | 99.614% | 70.270% | 1,106 |
+| GF180MCU 9-track | 3,264 | 100.000% | 99.109% | 950 | 99.616% | 70.645% | 1,123 |
+| IHP SG13G2 | 3,337 | 100.000% | 99.238% | 970 | 99.621% | 71.473% | 1,111 |
 
 - **The patterns work on the real cells:** in all 100 runs they give the expected value
   on every compared output when replayed on the library's own Verilog models.
 - **No fault is lost:** they also detect every fault the run credits when simulated
   again through the full scan protocol.
 
-¹ Each was run; the netlists differ only in the cells' prefix.<br>
-² 1 testable fault on LP and 5 on HVL are given up: the SAT solve isn't told that a scan
-test holds the reset inactive.
+¹ Each was run; the netlists differ only in the cells' prefix.
 
 Setup, numbers by design and scripts:
 [docs/benchmarks/cell_libraries](https://github.com/ranaumarnadeem/faultflow/tree/dev/docs/benchmarks/cell_libraries).
