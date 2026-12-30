@@ -395,6 +395,33 @@ five, one run each (2026-12-30, 12c6d59, `compaction = reverse`):
 Setup, numbers by design and scripts:
 [docs/benchmarks/cell_libraries](https://github.com/ranaumarnadeem/faultflow/tree/dev/docs/benchmarks/cell_libraries).
 
+## Scan Compression
+
+`scan-compress` and `scan-compact` put many short chains behind a few scan pins. Tester
+cycles on five ISCAS-89 circuits (s1423, s5378, s9234_1, s13207, s15850), all with two
+scan-in and two scan-out pins, Sky130 HD, one run each (2026-12-30, dev 3b45233):
+
+| Setup | Chains | Stuck-at cycles | Test cov. | Transition cycles | Test cov. |
+|---|---:|---:|---:|---:|---:|
+| Plain, `compaction = reverse` | 2 | 79,755 | 100.000% | 108,224 | 99.438% |
+| Plain, `compaction = dynamic` | 2 | 26,544 | 100.000% | 42,748 | 99.438% |
+| Compressed 4x | 8 | 20,108 | 100.000% | 27,688 | 99.377% |
+| Compressed 8x | 16 | 12,352 | 99.920% | 17,069 | 98.659% |
+| Compressed 16x | 32 | 7,593 | 97.848% | 10,939 | 94.413% |
+
+- **8x compression takes 6 times fewer cycles** than plain chains with the default
+  compaction, and 2.1 (stuck-at) to 2.5 (transition) times fewer than with merged
+  patterns. Compressed patterns can't be merged yet.
+- **16x is too much for circuits this small** (74 to 225 flops): two pins bring in too
+  few bits per load to set up some tests. Nearly all of the coverage lost is this; the
+  compactor hides no fault.
+- **The patterns work on the whole chip:** through the decompressor and compactor they
+  detect every fault the run credits, and they give the expected values on the library's
+  own Verilog models.
+
+Setup, numbers by design and scripts:
+[docs/benchmarks/scan_compression](https://github.com/ranaumarnadeem/faultflow/tree/dev/docs/benchmarks/scan_compression).
+
 ## Hierarchical Testing
 
 | SoC | Chip denominator | Chip detected | Chip coverage | Guards |
