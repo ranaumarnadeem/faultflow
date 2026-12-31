@@ -41,7 +41,10 @@ bool is_reset_name(const std::string& name) {
          lower.find("rst") != std::string::npos;
 }
 
-void tag_special_net(NormalizedGraph& ng, int bit, const std::string& name) {
+// An input port named like a clock or a reset is one. No other net is by its name: a
+// clk_en or a burst_len ("rst") inside the design is data unless it reaches a flop's
+// clock, clear or preset pin (tag_trees).
+void tag_input_port(NormalizedGraph& ng, int bit, const std::string& name) {
   if (is_clock_name(name)) {
     ng.nets[bit].is_clock = true;
     ng.clocks.insert(bit);
@@ -57,15 +60,22 @@ void tag_clock_net(NormalizedGraph& ng, int bit) {
   ng.clocks.insert(bit);
 }
 
+void tag_reset_net(NormalizedGraph& ng, int bit) {
+  ng.nets[bit].is_reset = true;
+  ng.resets.insert(bit);
+}
+
 // A clock tree: a net only the tree's buffers and inverters read is a clock net too
 // (Policy 3), whatever it is named -- the port a buffered clock starts at and each
-// buffer between. The tree starts at `clock_pins`, the nets on flops' and clock
-// gates' clock pins, not at a net merely named like a clock. A net also read as
+// buffer between. The tree starts at `pins`, the nets on flops' and clock gates'
+// clock pins, not at a net merely named like a clock. A reset tree is the same, from
+// the nets on flops' clear and preset pins. `tag` is tag_clock_net or tag_reset_net. A net also read as
 // data, or driving an output, stays data: its faults are ordinary ones. A mux or a
 // gate on the way is the scan flow's to follow (faultflow.scan.clock_gates), with
 // the inputs it holds.
-void tag_clock_trees(NormalizedGraph& ng, const std::set<int>& clock_pins) {
-  std::set<int> tree = clock_pins;
+void tag_trees(NormalizedGraph& ng, const std::set<int>& pins,
+               void (*tag)(NormalizedGraph&, int)) {
+  std::set<int> tree = pins;
   const auto buffer_at = [&](int node_id) -> const NormNode* {
     const auto it = ng.nodes.find(node_id);
     if (it == ng.nodes.end()) {
@@ -106,15 +116,10 @@ void tag_clock_trees(NormalizedGraph& ng, const std::set<int>& clock_pins) {
         !std::all_of(source.fanout.begin(), source.fanout.end(), on_tree)) {
       continue;
     }
-    tag_clock_net(ng, in);
+    tag(ng, in);
     tree.insert(in);
     work.push_back(in);
   }
-}
-
-void tag_reset_net(NormalizedGraph& ng, int bit) {
-  ng.nets[bit].is_reset = true;
-  ng.resets.insert(bit);
 }
 
 int first_conn_or_throw(const ParsedCell& cell, const std::string& pin,
@@ -360,7 +365,6 @@ NormalizedGraph NormalizedGraph::from_parsed(
     for (int bit : net.bits) {
       ensure_net(bit);
       ng.nets[bit].names.push_back(name);
-      tag_special_net(ng, bit, name);
     }
   }
 
@@ -368,8 +372,8 @@ NormalizedGraph NormalizedGraph::from_parsed(
     for (int bit : port.bits) {
       ensure_net(bit);
       ng.nets[bit].names.push_back(pname);
-      tag_special_net(ng, bit, pname);
       if (port.direction == "input") {
+        tag_input_port(ng, bit, pname);
         ng.nets[bit].is_pi = true;
         ng.PIs.insert(bit);
       } else if (port.direction == "output") {
@@ -381,6 +385,7 @@ NormalizedGraph NormalizedGraph::from_parsed(
   ng.unobserved = parse_unobserved_nets(mod, ng.POs);
 
   std::set<int> clock_pins;  // the nets on flops' and clock gates' clock pins
+  std::set<int> reset_pins;  // the nets on flops' clear and preset pins
 
   for (const auto& [inst, cell] : mod.cells) {
     for (const auto& [pin, bits] : cell.conns) {
@@ -664,9 +669,11 @@ NormalizedGraph NormalizedGraph::from_parsed(
       }
       if (node.ff_config.clear.present && node.ff_config.clear.net >= 0) {
         tag_reset_net(ng, node.ff_config.clear.net);
+        reset_pins.insert(node.ff_config.clear.net);
       }
       if (node.ff_config.preset.present && node.ff_config.preset.net >= 0) {
         tag_reset_net(ng, node.ff_config.preset.net);
+        reset_pins.insert(node.ff_config.preset.net);
       }
       node.level = 0;
     }
@@ -893,7 +900,8 @@ NormalizedGraph NormalizedGraph::from_parsed(
     }
   }
 
-  tag_clock_trees(ng, clock_pins);
+  tag_trees(ng, clock_pins, tag_clock_net);
+  tag_trees(ng, reset_pins, tag_reset_net);
 
   // Levelization: level = 1 + max(driver levels); sources at 0.
   //

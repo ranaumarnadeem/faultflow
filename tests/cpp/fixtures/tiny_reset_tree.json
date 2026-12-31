@@ -1,0 +1,356 @@
+{
+  "creator": "hand-written FaultFlow fixture",
+  "modules": {
+    "tiny_reset_tree": {
+      "attributes": {
+        "top": "1"
+      },
+      "ports": {
+        "por": {
+          "direction": "input",
+          "bits": [
+            2
+          ]
+        },
+        "clk": {
+          "direction": "input",
+          "bits": [
+            5
+          ]
+        },
+        "arm": {
+          "direction": "input",
+          "bits": [
+            6
+          ]
+        },
+        "stop": {
+          "direction": "input",
+          "bits": [
+            9
+          ]
+        },
+        "d": {
+          "direction": "input",
+          "bits": [
+            12
+          ]
+        },
+        "y": {
+          "direction": "output",
+          "bits": [
+            20
+          ]
+        },
+        "q1": {
+          "direction": "output",
+          "bits": [
+            21
+          ]
+        },
+        "q3": {
+          "direction": "output",
+          "bits": [
+            23
+          ]
+        }
+      },
+      "cells": {
+        "u_i1": {
+          "hide_name": 0,
+          "type": "sky130_fd_sc_hd__inv_1",
+          "parameters": {},
+          "attributes": {},
+          "port_directions": {
+            "A": "input",
+            "Y": "output"
+          },
+          "connections": {
+            "A": [
+              2
+            ],
+            "Y": [
+              3
+            ]
+          }
+        },
+        "u_b1": {
+          "hide_name": 0,
+          "type": "sky130_fd_sc_hd__buf_1",
+          "parameters": {},
+          "attributes": {},
+          "port_directions": {
+            "A": "input",
+            "X": "output"
+          },
+          "connections": {
+            "A": [
+              3
+            ],
+            "X": [
+              4
+            ]
+          }
+        },
+        "u_f1": {
+          "hide_name": 0,
+          "type": "sky130_fd_sc_hd__dfrtp_1",
+          "parameters": {},
+          "attributes": {},
+          "port_directions": {
+            "CLK": "input",
+            "D": "input",
+            "RESET_B": "input",
+            "Q": "output"
+          },
+          "connections": {
+            "CLK": [
+              5
+            ],
+            "D": [
+              12
+            ],
+            "RESET_B": [
+              4
+            ],
+            "Q": [
+              21
+            ]
+          }
+        },
+        "u_i2": {
+          "hide_name": 0,
+          "type": "sky130_fd_sc_hd__inv_1",
+          "parameters": {},
+          "attributes": {},
+          "port_directions": {
+            "A": "input",
+            "Y": "output"
+          },
+          "connections": {
+            "A": [
+              6
+            ],
+            "Y": [
+              7
+            ]
+          }
+        },
+        "u_f2": {
+          "hide_name": 0,
+          "type": "sky130_fd_sc_hd__dfrtp_1",
+          "parameters": {},
+          "attributes": {},
+          "port_directions": {
+            "CLK": "input",
+            "D": "input",
+            "RESET_B": "input",
+            "Q": "output"
+          },
+          "connections": {
+            "CLK": [
+              5
+            ],
+            "D": [
+              12
+            ],
+            "RESET_B": [
+              7
+            ],
+            "Q": [
+              22
+            ]
+          }
+        },
+        "u_a1": {
+          "hide_name": 0,
+          "type": "sky130_fd_sc_hd__and3_1",
+          "parameters": {},
+          "attributes": {},
+          "port_directions": {
+            "A": "input",
+            "B": "input",
+            "C": "input",
+            "X": "output"
+          },
+          "connections": {
+            "A": [
+              22
+            ],
+            "B": [
+              7
+            ],
+            "C": [
+              10
+            ],
+            "X": [
+              20
+            ]
+          }
+        },
+        "u_b2": {
+          "hide_name": 0,
+          "type": "sky130_fd_sc_hd__buf_1",
+          "parameters": {},
+          "attributes": {},
+          "port_directions": {
+            "A": "input",
+            "X": "output"
+          },
+          "connections": {
+            "A": [
+              9
+            ],
+            "X": [
+              10
+            ]
+          }
+        },
+        "u_i3": {
+          "hide_name": 0,
+          "type": "sky130_fd_sc_hd__inv_1",
+          "parameters": {},
+          "attributes": {},
+          "port_directions": {
+            "A": "input",
+            "Y": "output"
+          },
+          "connections": {
+            "A": [
+              10
+            ],
+            "Y": [
+              11
+            ]
+          }
+        },
+        "u_f3": {
+          "hide_name": 0,
+          "type": "sky130_fd_sc_hd__dfrtp_1",
+          "parameters": {},
+          "attributes": {},
+          "port_directions": {
+            "CLK": "input",
+            "D": "input",
+            "RESET_B": "input",
+            "Q": "output"
+          },
+          "connections": {
+            "CLK": [
+              5
+            ],
+            "D": [
+              12
+            ],
+            "RESET_B": [
+              11
+            ],
+            "Q": [
+              23
+            ]
+          }
+        }
+      },
+      "netnames": {
+        "por": {
+          "hide_name": 0,
+          "bits": [
+            2
+          ],
+          "attributes": {}
+        },
+        "clk": {
+          "hide_name": 0,
+          "bits": [
+            5
+          ],
+          "attributes": {}
+        },
+        "arm": {
+          "hide_name": 0,
+          "bits": [
+            6
+          ],
+          "attributes": {}
+        },
+        "stop": {
+          "hide_name": 0,
+          "bits": [
+            9
+          ],
+          "attributes": {}
+        },
+        "d": {
+          "hide_name": 0,
+          "bits": [
+            12
+          ],
+          "attributes": {}
+        },
+        "y": {
+          "hide_name": 0,
+          "bits": [
+            20
+          ],
+          "attributes": {}
+        },
+        "q1": {
+          "hide_name": 0,
+          "bits": [
+            21
+          ],
+          "attributes": {}
+        },
+        "q3": {
+          "hide_name": 0,
+          "bits": [
+            23
+          ],
+          "attributes": {}
+        },
+        "n1": {
+          "hide_name": 0,
+          "bits": [
+            3
+          ],
+          "attributes": {}
+        },
+        "n2": {
+          "hide_name": 0,
+          "bits": [
+            4
+          ],
+          "attributes": {}
+        },
+        "n3": {
+          "hide_name": 0,
+          "bits": [
+            7
+          ],
+          "attributes": {}
+        },
+        "n4": {
+          "hide_name": 0,
+          "bits": [
+            10
+          ],
+          "attributes": {}
+        },
+        "n5": {
+          "hide_name": 0,
+          "bits": [
+            11
+          ],
+          "attributes": {}
+        },
+        "q2": {
+          "hide_name": 0,
+          "bits": [
+            22
+          ],
+          "attributes": {}
+        }
+      }
+    }
+  }
+}

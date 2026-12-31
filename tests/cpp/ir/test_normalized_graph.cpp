@@ -375,13 +375,42 @@ TEST_CASE("NormalizedGraph identifies clock and reset names", "[normalized_graph
   REQUIRE(ng.nets.at(3).is_reset);
 }
 
-TEST_CASE("A net merely named like a clock starts no clock tree",
+TEST_CASE("A net inside the design is no clock or reset by its name",
           "[normalized_graph]") {
-  // stall -> inv -> clk_en (4) -> and2 -> y: clk_en is a clock by its name alone
-  // and reaches no clock pin, so what drives it stays data.
+  // stall -> inv -> clk_en (4) -> and2 -> y: clk_en reaches no clock pin.
   const NormalizedGraph ng = test::load_normalized("tiny_clock_tree_data.json");
-  REQUIRE(ng.nets.at(4).is_clock);
+  REQUIRE_FALSE(ng.nets.at(4).is_clock);
   REQUIRE_FALSE(ng.nets.at(2).is_clock);
+
+  // The same net named like a reset ("rst" is in both), or a port that is an output.
+  ParsedGraph parsed = test::load_parsed("tiny_clock_tree_data.json");
+  for (const char* name : {"first", "burst_len", "u_core.reset_done"}) {
+    CAPTURE(name);
+    ParsedModule& mod = parsed.modules.at(parsed.top);
+    ParsedNet net;
+    net.name = name;
+    net.bits = {4};
+    mod.netnames[name] = net;
+    const NormalizedGraph named = 
+        NormalizedGraph::from_parsed(parsed, CellMap::load(test::cell_map_path()));
+    REQUIRE_FALSE(named.nets.at(4).is_reset);
+    REQUIRE_FALSE(named.nets.at(4).is_clock);
+  }
+}
+
+TEST_CASE("A buffered reset is a reset net from its port to the flops",
+          "[normalized_graph]") {
+  const NormalizedGraph ng = test::load_normalized("tiny_reset_tree.json");
+  // por (2) -> inv -> n1 (3) -> buf -> n2 (4) -> dfrtp RESET_B: no name says reset.
+  for (int net : {2, 3, 4}) {
+    CAPTURE(net);
+    REQUIRE(ng.nets.at(net).is_reset);
+  }
+  // arm (6) -> inv -> n3 (7), read by a second flop's RESET_B and by the output's gate.
+  REQUIRE(ng.nets.at(7).is_reset);
+  // stop (9) -> buf -> n4 (10), read by RESET_B's inverter and as data: data.
+  REQUIRE_FALSE(ng.nets.at(10).is_reset);
+  REQUIRE_FALSE(ng.nets.at(9).is_reset);
 }
 
 TEST_CASE("A net a clock tree reads stays data if it is also read as data",

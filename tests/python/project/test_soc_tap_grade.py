@@ -148,9 +148,10 @@ def test_the_program_is_the_builds_own(
 def test_the_tap_is_graded_into_the_chip_number(
     request: pytest.FixtureRequest, which: str
 ) -> None:
-    """Every fault of a control's register is detected, as is what a flat chip's TAP
-    shows (some of the controller's own logic has no test), and the report's numbers
-    are the campaigns' own recounted."""
+    """Every fault of a control's register is detected but one, as is what a flat
+    chip's TAP shows (some of the controller's own logic has no test), and the report's
+    numbers are the campaigns' own recounted. The one: the chip's reset stuck inactive
+    where it joins the register's own, since no test resets a written register."""
     soc: Soc = request.getfixturevalue(which)
     faults = soc.faults()
     controls = soc.manifest["wrapper"]["access"]["controls"]
@@ -161,7 +162,11 @@ def test_the_tap_is_graded_into_the_chip_number(
     tap = [f for f in faults if f["exclusion"] == "jtag"]
     detected = [f for f in tap if f["jtag"]]
     registers = [f for f in tap if "_inst_" in f["site"]]
-    assert len(registers) > 10 * len(controls) and all(f["jtag"] for f in registers)
+    assert len(registers) > 10 * len(controls)
+    missed = [f for f in registers if not f["jtag"]]
+    assert [f["type"] for f in missed] == ["sa1"] * len(controls), [*map(dict, missed)]
+    resets = {f["site"].split(":")[1] for f in missed}
+    assert len(resets) == 1  # one net, the chip's reset, at each register
     assert len(detected) > 0.88 * len(tap), (len(detected), len(tap))
 
     report = soc.report
