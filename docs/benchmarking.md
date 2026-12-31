@@ -336,6 +336,32 @@ each phase's active compute time (~1.0 h + 3.887 h), excluding an intervening pa
 This is a different provenance than most other rows in this table -- see the note
 above the table.
 
+## dev Against main
+
+Whether `main`'s Hybrid ATPG results hold on `dev`: totals of 30 small circuits (27
+ISCAS-89, 3 ISCAS-85), one config, Sky130 HD (2027-01-01, `main` e7988f7, `dev` 856fd0b):
+
+| | Stuck-at: `main` | `dev` | Transition: `main` | `dev` |
+|---|---:|---:|---:|---:|
+| Test coverage | 100.000% | 100.000% | 99.704% | 99.704% |
+| Fault coverage | 99.437% | 99.437% | 69.293% | 69.293% |
+| Vectors | 2,714 | 2,648 | 2,827 | 2,843 |
+| Credited faults the exported patterns don't show¹ | 4 | 0 | 4,272 | 0 |
+| CPU time, default build | 699 s | 257 s | 2,695 s | 410 s |
+| CPU time, both built Release | 314 s | 257 s | 695 s | 410 s |
+
+- **No coverage is lost:** the detected and redundant fault counts are the same on every
+  circuit, for both models, and agree with the tables `main` publishes.
+- **`dev` is faster:** mostly because it builds optimised by default, which `main` doesn't,
+  and still 1.2 (stuck-at) and 1.7 (transition) times with both optimised.
+- **Not run:** the larger designs and the Random ATPG tables.
+
+¹ `main`'s transition patterns give the functional outputs no expected value, so a tester
+doesn't compare them. Compared, they show all 4,272.
+
+Setup, numbers by design and scripts:
+[docs/benchmarks/dev_vs_main](https://github.com/ranaumarnadeem/faultflow/tree/dev/docs/benchmarks/dev_vs_main).
+
 ## Pattern Merging
 
 `[atpg] compaction = dynamic` merges scan patterns whose needed inputs agree, then drops
