@@ -98,7 +98,7 @@ def test_synthesis_keeps_off_the_cells_the_map_does_not_model(
     )
     abc = next(line for line in script.splitlines() if line.startswith("abc"))
     for line in (dfflibmap, abc):
-        assert f"-liberty {cfg.liberty}" in line
+        assert f'-liberty "{cfg.liberty}"' in line
         assert "-dont_use sky130_fd_sc_hs__dlxtp_1" in line
         assert "-dont_use sky130_fd_sc_hs__nand2_1" not in line
 

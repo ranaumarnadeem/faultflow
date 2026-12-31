@@ -698,7 +698,7 @@ def test_quaigh_receives_bench_only(
         seen["cmd"] = cmd
         return SimpleNamespace(returncode=0, stdout="")
 
-    monkeypatch.setattr(runner_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(runner_mod, "run_tool", fake_run)
 
     vector_path = Runner(load_config(cfg, "demo"))._run_quaigh()
 
@@ -729,10 +729,7 @@ def test_run_quaigh_missing_binary_raises_runner_error(
         "INPUT(a)\nOUTPUT(y)\ny = BUFF(a)\n", encoding="utf-8"
     )
 
-    def fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
-        raise FileNotFoundError(2, "No such file or directory", "quaigh")
-
-    monkeypatch.setattr(runner_mod.subprocess, "run", fake_run)
+    monkeypatch.setenv("PATH", "")
 
     with pytest.raises(RunnerError, match="[Qq]uaigh"):
         Runner(load_config(cfg, "demo"))._run_quaigh()

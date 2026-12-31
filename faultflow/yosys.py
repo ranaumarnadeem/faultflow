@@ -14,6 +14,8 @@ import os
 import subprocess
 from typing import Sequence
 
+from faultflow.external_tools import run_tool
+
 # Wider than Linux's longest path (4096) and the command around it.
 _COLUMNS = "10000"
 
@@ -25,11 +27,4 @@ def yosys_env() -> dict[str, str]:
 
 def run_yosys(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
     """Run a Yosys command line to its end; ``stdout`` holds its errors too."""
-    return subprocess.run(
-        list(argv),
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-        env=yosys_env(),
-    )
+    return run_tool(argv, merge_stderr=True, env=yosys_env())

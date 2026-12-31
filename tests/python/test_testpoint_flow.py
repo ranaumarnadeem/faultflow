@@ -276,7 +276,7 @@ def test_insert_test_points_raises_on_nonzero_exit(tmp_path: Path) -> None:
     fake_proc.stdout = ""
 
     with patch("shutil.which", return_value="/usr/bin/opentest"), patch(
-        "subprocess.run", return_value=fake_proc
+        "faultflow.testpoint.opentest_driver.run_tool", return_value=fake_proc
     ):
         with pytest.raises(RuntimeError, match="opentest failed"):
             insert_test_points(
@@ -299,7 +299,7 @@ def test_insert_test_points_parses_stdout_json(tmp_path: Path) -> None:
     fake_proc.stderr = ""
 
     with patch("shutil.which", return_value="/usr/bin/opentest"), patch(
-        "subprocess.run", return_value=fake_proc
+        "faultflow.testpoint.opentest_driver.run_tool", return_value=fake_proc
     ):
         result = insert_test_points(
             "opentest",
@@ -326,7 +326,7 @@ def test_insert_test_points_falls_back_to_report_file(tmp_path: Path) -> None:
     fake_proc.stderr = ""
 
     with patch("shutil.which", return_value="/usr/bin/opentest"), patch(
-        "subprocess.run", return_value=fake_proc
+        "faultflow.testpoint.opentest_driver.run_tool", return_value=fake_proc
     ):
         result = insert_test_points(
             "opentest",
@@ -354,14 +354,14 @@ def test_insert_test_points_default_tech_is_sky130(tmp_path: Path) -> None:
         return fake_proc
 
     with patch("shutil.which", return_value="/usr/bin/opentest"), patch(
-        "subprocess.run", side_effect=_capture
+        "faultflow.testpoint.opentest_driver.run_tool", side_effect=_capture
     ):
         insert_test_points(
             "opentest",
             input_netlist=tmp_path / "in.json",
             output_netlist=tmp_path / "out.json",
         )
-    assert captured, "subprocess.run not called"
+    assert captured, "opentest not run"
     cmd = captured[0]
     assert "--tech" in cmd
     idx = cmd.index("--tech")
@@ -385,7 +385,7 @@ def test_insert_test_points_explicit_tech_passed(tmp_path: Path) -> None:
         return fake_proc
 
     with patch("shutil.which", return_value="/usr/bin/opentest"), patch(
-        "subprocess.run", side_effect=_capture
+        "faultflow.testpoint.opentest_driver.run_tool", side_effect=_capture
     ):
         insert_test_points(
             "opentest",

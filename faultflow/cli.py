@@ -36,7 +36,13 @@ from faultflow.config import (
 from faultflow.runner import Runner
 from faultflow.runner.runner import _load_core
 from faultflow.service import FlowService
-from faultflow.shell.repl import run_shell
+
+
+def run_shell(**options: Any) -> int:
+    """The Tcl shell, loaded only for its own command: it needs Tk."""
+    from faultflow.shell.repl import run_shell as run
+
+    return run(**options)
 
 
 def _parser() -> argparse.ArgumentParser:

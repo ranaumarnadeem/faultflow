@@ -1,8 +1,9 @@
 name: Nix
 
 # Runs the flake's checks hermetically inside the Nix sandbox: the full Catch2
-# suite, the full tests/python suite (its log lists every skipped test, and why),
-# flake8 and black, and the documentation build.
+# suite, the full tests/python suite (its log lists every skipped test, and why) and
+# the documentation build. flake8 and black run beside them with pip, at the versions
+# requirements-dev.txt names: black's style changes between versions.
 #
 # First runs are slow (~15-30 min): faultflow-core + the pinned CaDiCaL 1.7.4
 # compile from source, and the checks synth ISCAS benchmarks with Yosys. To
@@ -26,6 +27,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: flake8 and black
+        run: |
+          pip install $(grep -E '^(black|flake8)==' requirements-dev.txt)
+          flake8 .
+          black --check .
+
   flake-check:
     runs-on: ubuntu-latest
     timeout-minutes: 90

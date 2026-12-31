@@ -8,7 +8,6 @@ import os
 import re
 import shutil
 import sqlite3
-import subprocess
 import sys
 import tempfile
 import time
@@ -25,6 +24,7 @@ from typing import (
     TypeVar,
 )
 
+from faultflow.external_tools import ToolError, run_tool
 from faultflow.atpg import (
     PatternError,
     VectorSet,
@@ -35,6 +35,7 @@ from faultflow.atpg import (
 from faultflow.cell_map import load_cell_map, lookup_cell
 from faultflow.control_trace import port_bits
 from faultflow.config import (
+    DEFAULT_NETLIST,
     BOTH_MODELS,
     FaultflowConfig,
     LEGACY_SCAN_DB_NAME,
@@ -61,6 +62,7 @@ from faultflow.db.run_vectors import finished_run
 from faultflow.netlist.cell_names import CellNames
 from faultflow.netlist.design import design_graph, design_names
 from faultflow.netlist.graph import NetlistGraph
+from faultflow.pdk.synth import LIBERTY_CELL_ATTR, quote_path
 from faultflow.reporter import write_reports
 from faultflow.scan import (
     ScanError,
@@ -658,6 +660,25 @@ def _atpg_pi_names(path: Path, top: str) -> list[str]:
     return sorted(out)
 
 
+_unloadable_core_reported = False
+
+
+def _report_unloadable_core(folders: list[Path], error: ImportError) -> None:
+    """Say, once, why a core that was built doesn't load (another Python's, a missing
+    library): "build it" alone, which the callers say, would send the user in circles.
+    """
+    global _unloadable_core_reported
+    built = [so for folder in folders for so in folder.glob("_faultflow_core*.so")]
+    if built and not _unloadable_core_reported:
+        _unloadable_core_reported = True
+        log.warning(
+            "the C++ core %s doesn't load in Python %d.%d: %s",
+            built[0],
+            *sys.version_info[:2],
+            error,
+        )
+
+
 def _load_core() -> Any | None:
     repo_root = Path(__file__).resolve().parents[2]
     candidates = [
@@ -677,7 +698,8 @@ def _load_core() -> Any | None:
             import _faultflow_core  # type: ignore[import-not-found]
 
             return _faultflow_core
-        except ImportError:
+        except ImportError as exc:
+            _report_unloadable_core(candidates, exc)
             return None
     finally:
         sys.path[:] = old_path
@@ -906,20 +928,22 @@ class Runner:
         src = source or self._existing_verilog_source()
         return YOSYS_TEMPLATE.format(
             read_libraries="".join(
-                f"read_liberty -lib -setattr faultflow_liberty_cell {path}\n"
+                f"read_liberty -lib -setattr {LIBERTY_CELL_ATTR} {quote_path(path)}\n"
                 for path in self.cfg.synthesis_libraries
             ),
-            verilog=src if src is not None else self.cfg.netlist,
+            verilog=quote_path(src if src is not None else self.cfg.netlist),
             top=self.cfg.top,
-            liberty=self.cfg.liberty or "",
+            liberty=quote_path(self.cfg.liberty) if self.cfg.liberty else "",
             # Cells the library's map doesn't model (faultflow.pdk.resolve).
             dont_use="".join(f" -dont_use {cell}" for cell in self.cfg.dont_use),
             # The X engine's tristates and latches as library cells (both empty
             # two-valued: the script is the one it always was).
             x_tribuf="tribuf\n" if self.cfg.simulation.engine == "x" else "",
             x_map=self._x_map_lines(),
-            json=self.cfg.intermediate_dir / f"{self.cfg.top}.json",
-            gate_verilog=self.cfg.intermediate_dir / f"{self.cfg.top}_gate.v",
+            json=quote_path(self.cfg.intermediate_dir / f"{self.cfg.top}.json"),
+            gate_verilog=quote_path(
+                self.cfg.intermediate_dir / f"{self.cfg.top}_gate.v"
+            ),
         )
 
     def _x_map_path(self) -> Path:
@@ -947,15 +971,16 @@ class Runner:
         )
 
     def _existing_verilog_source(self) -> Path | None:
-        candidates = []
-        if self.cfg.netlist.suffix in {".v", ".sv"}:
-            candidates.append(self.cfg.netlist)
-        candidates.extend(
-            [
+        if self.cfg.netlist != DEFAULT_NETLIST:
+            # The config names its netlist: no other file stands in for it.
+            candidates = (
+                [self.cfg.netlist] if self.cfg.netlist.suffix in {".v", ".sv"} else []
+            )
+        else:
+            candidates = [
                 Path("tests/benchmarks/iscas85") / f"{self.cfg.top}.v",
                 Path("tests/benchmarks/iscas89") / f"{self.cfg.top}.v",
             ]
-        )
         for path in candidates:
             if path.exists():
                 return path
@@ -1032,6 +1057,7 @@ class Runner:
             raise FingerprintMismatchError(str(exc)) from exc
 
     def init(self) -> str:
+        self._require_netlist()
         self.cfg.ensure_workspace()
         with self._db() as conn:
             existing_netlist = self._existing_json_netlist()
@@ -1044,7 +1070,8 @@ class Runner:
         candidates: list[Path] = []
         if _is_json(self.cfg.netlist):
             candidates.append(self.cfg.netlist)
-        candidates.extend(benchmark_synth_json(self.cfg.top))
+        if self.cfg.netlist == DEFAULT_NETLIST:
+            candidates.extend(benchmark_synth_json(self.cfg.top))
         candidates.append(self.cfg.intermediate_dir / f"{self.cfg.top}.json")
         return candidates
 
@@ -1092,7 +1119,16 @@ class Runner:
                 manifest=manifest,
             )
 
+    def _require_netlist(self) -> None:
+        """Refuse a [design] netlist that isn't there, rather than read another file."""
+        if self.cfg.netlist != DEFAULT_NETLIST and not self.cfg.netlist.exists():
+            raise RunnerError(
+                f"[design] netlist not found: {self.cfg.netlist} "
+                f"(from {Path.cwd()}; set in {self.cfg.path})"
+            )
+
     def _find_netlist(self) -> Path:
+        self._require_netlist()
         if self.cfg.netlist.suffix in {".v", ".sv"}:
             return self._run_yosys()
         if (
@@ -1149,9 +1185,9 @@ class Runner:
 
     def _yosys_stat(self, path: Path, *, from_verilog: bool = False) -> str:
         """Run yosys stat and return a one-line summary, e.g. '47 cells  285.6 µm²'."""
-        read_cmd = f"read_verilog {path}" if from_verilog else f"read_json {path}"
+        read_cmd = f"read_{'verilog' if from_verilog else 'json'} {quote_path(path)}"
         stat_cmd = (
-            f"stat -liberty {self.cfg.liberty}"
+            f"stat -liberty {quote_path(self.cfg.liberty)}"
             if not from_verilog
             and self.cfg.liberty is not None
             and self.cfg.liberty.exists()
@@ -3262,13 +3298,7 @@ class Runner:
             )
         cmd = [tool]
         cmd.extend(["-o", str(bench), "-l", str(self.cfg.liberty), str(gate_v)])
-        proc = subprocess.run(
-            cmd,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            check=False,
-        )
+        proc = run_tool(cmd, merge_stderr=True)
         (self.cfg.logs_dir / "nl2bench.log").write_text(proc.stdout, encoding="utf-8")
         if proc.returncode != 0:
             raise RunnerError(
@@ -3315,14 +3345,10 @@ class Runner:
         output = self.cfg.patterns_path
         self.cfg.ensure_workspace()
         try:
-            proc = subprocess.run(
-                ["quaigh", "atpg", str(sidecar), "-o", str(output)],
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                check=False,
+            proc = run_tool(
+                ["quaigh", "atpg", str(sidecar), "-o", str(output)], merge_stderr=True
             )
-        except OSError as exc:
+        except ToolError as exc:
             # Quaigh is an optional external tool (see CLAUDE.md); a missing
             # binary must surface as a RunnerError so callers that catch
             # (PatternError, RunnerError) around a vector-source search --

@@ -761,7 +761,7 @@ A chip fails some patterns: which fault would make it fail exactly like that?
 Every stuck-at fault of the logic is played on the patterns that failed, by the full scan protocol,
 and the best of them on the patterns that passed; with launch-on-capture patterns the transition
 faults are too (`str`, slow to rise, and `stf`, slow to fall). The places are named as
-[`show-cell`](#looking-around-the-netlist) and [`write-vcd`](#write-vcd-and-view-wave) take them.
+[`show-cell`](#show-cell-get-fan-in-and-the-like) and [`write-vcd`](#write-vcd-and-view-wave) take them.
 
 The fail log is the output of [`write-testbench`](#write-testbench)'s testbench as it is, or a CSV
 with a line for each wrong bit:

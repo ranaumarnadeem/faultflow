@@ -152,26 +152,6 @@
           # warnings as errors, as .github/workflows/docs.yml builds them.
           inherit faultflow-core docs;
 
-          lint =
-            pkgs.runCommand "faultflow-lint"
-              {
-                nativeBuildInputs = [ pythonDevEnv ];
-                src = lib.fileset.toSource {
-                  root = ./.;
-                  fileset = lib.fileset.unions [
-                    ./.flake8
-                    (lib.fileset.fileFilter (file: file.hasExt "py") ./.)
-                  ];
-                };
-              }
-              ''
-                cd "$src"
-                export HOME="$TMPDIR"
-                flake8 .
-                black --check .
-                touch "$out"
-              '';
-
           python-tests = pkgs.stdenv.mkDerivation {
             pname = "faultflow-python-tests";
             inherit version;

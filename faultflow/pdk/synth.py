@@ -22,7 +22,8 @@ LIBERTY_CELL_ATTR = "faultflow_liberty_cell"
 DELETE_LIBERTY_CELLS = f"delete =A:{LIBERTY_CELL_ATTR}"
 
 
-def _quote(path: Path) -> str:
+def quote_path(path: Path) -> str:
+    """``path`` as one word of a Yosys script."""
     text = str(path)
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -59,7 +60,7 @@ class SynthLibrary:
     def read_lines(self) -> list[str]:
         """Every library's cells, as modules a design's instances resolve to."""
         return [
-            f"read_liberty -lib -setattr {LIBERTY_CELL_ATTR} {_quote(path)}"
+            f"read_liberty -lib -setattr {LIBERTY_CELL_ATTR} {quote_path(path)}"
             for path in self.cell_files
         ]
 
@@ -75,11 +76,11 @@ class SynthLibrary:
         dont = "".join(f" -dont_use {cell}" for cell in self.dont_use)
         tristate = []
         if self.tristate is not None and self.tristate_map is not None:
-            tristate = [f"techmap -map {_quote(self.tristate_map)}", "simplemap"]
+            tristate = [f"techmap -map {quote_path(self.tristate_map)}", "simplemap"]
         return [
-            f"dfflibmap -liberty {_quote(self.liberty)}{dont}",
+            f"dfflibmap -liberty {quote_path(self.liberty)}{dont}",
             *tristate,
-            f"abc -liberty {_quote(self.liberty)}{dont}",
+            f"abc -liberty {quote_path(self.liberty)}{dont}",
         ]
 
 

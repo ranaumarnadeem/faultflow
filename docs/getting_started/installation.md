@@ -222,8 +222,7 @@ the complete Catch2 suite (`ctest`) and the complete `tests/python`
 suite (`pytest`), inside Nix's sandboxed build, with no manual checkout step and
 no `nix develop` required. Both use the ISCAS netlists `nix/benchmarks.nix` makes with
 `tools/make_benchmarks.py` from the tracked RTL sources, using the tracked Liberty
-corners — see "What's tracked and why" below. The checks also run flake8 and black and
-build this documentation.
+corners — see "What's tracked and why" below. The checks also build this documentation.
 
 The wrapped `faultflow` command (`nix build .#faultflow`) bundles the small,
 faultflow-authored `cells/**/*.json` cell maps — `[design] cell_lib` works out

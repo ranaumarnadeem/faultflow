@@ -4,19 +4,18 @@ runs to turn a one-controller collar config into an autoMBIST spec (mbist.yml),
 which `autombist generate` then builds. (`ff.py autombist-generate` runs the spec
 flow on a spec of the user's: see test_autombist_spec_generate.py.)
 
-Pure unit tests via `monkeypatch.setattr(subprocess, "run", ...)` -- no real
+Pure unit tests via `monkeypatch.setattr(autombist, "run_tool", ...)` -- no real
 autoMBIST invocation, no external tools.
 """
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-import faultflow.integrations.autombist as autombist
+from faultflow.integrations import autombist
 from faultflow.integrations.autombist import (
     AutombistRunError,
     invoke_autombist_convert,
@@ -40,7 +39,7 @@ def test_convert_runs_autombist_convert_on_the_config(
 ) -> None:
     spec = tmp_path / "mbist.yml"
     run, argv = _fake_run(writes=spec)
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(autombist, "run_tool", run)
 
     written = invoke_autombist_convert(tmp_path / "sram.yml", spec)
 
@@ -57,7 +56,7 @@ def test_convert_passes_the_algorithm_and_the_command_prefix(
 ) -> None:
     spec = tmp_path / "mbist.yml"
     run, argv = _fake_run(writes=spec)
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(autombist, "run_tool", run)
 
     invoke_autombist_convert(
         tmp_path / "sram.yml",
@@ -74,7 +73,7 @@ def test_a_failed_convert_is_refused_with_its_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run, _ = _fake_run(returncode=1, stderr="Error: ports is missing csb")
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(autombist, "run_tool", run)
 
     with pytest.raises(AutombistRunError, match="convert failed.*ports is missing"):
         invoke_autombist_convert(tmp_path / "sram.yml", tmp_path / "mbist.yml")
@@ -84,7 +83,7 @@ def test_a_convert_that_writes_no_spec_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run, _ = _fake_run()
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(autombist, "run_tool", run)
 
     with pytest.raises(AutombistRunError, match="wrote no spec"):
         invoke_autombist_convert(tmp_path / "sram.yml", tmp_path / "mbist.yml")

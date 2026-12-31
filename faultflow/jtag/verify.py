@@ -12,11 +12,11 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from faultflow.external_tools import run_tool
 from faultflow.config import FaultflowConfig
 from faultflow.jtag.grade import driven_columns
 from faultflow.jtag.program import TckProgram
@@ -281,7 +281,7 @@ def play_on_gate_level(
         stubs = work / "stubs.v"
         stubs.write_text(port_stubs(module, blackbox), encoding="utf-8")
         sim = work / "sim.vvp"
-        compiled = subprocess.run(
+        compiled = run_tool(
             [
                 "iverilog",
                 "-g2012",
@@ -297,10 +297,7 @@ def play_on_gate_level(
                 str(stubs),
                 str(models),
                 *map(str, sources),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
+            ]
         )
         if compiled.returncode != 0:
             errors = [
@@ -312,13 +309,7 @@ def play_on_gate_level(
                 "iverilog failed:\n"
                 + "\n".join(errors[:20] or [compiled.stderr[-2000:]])
             )
-        run = subprocess.run(
-            ["vvp", "-n", str(sim)],
-            capture_output=True,
-            text=True,
-            check=False,
-            cwd=work,
-        )
+        run = run_tool(["vvp", "-n", str(sim)], cwd=work)
     if run.returncode != 0:
         raise JtagVerifyError(f"vvp failed:\n{run.stdout[-1000:]}{run.stderr[-1000:]}")
     return run.stdout

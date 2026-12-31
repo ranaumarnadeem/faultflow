@@ -3,10 +3,10 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from faultflow.external_tools import run_tool
 from faultflow.atpg import VectorSet
 
 
@@ -341,13 +341,7 @@ class IverilogVerifier:
             str(self.gate_verilog),
             *[str(model) for model in self.verilog_models],
         ]
-        compile_proc = subprocess.run(
-            compile_cmd,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            check=False,
-        )
+        compile_proc = run_tool(compile_cmd, merge_stderr=True)
         (self.work_dir / "iverilog.log").write_text(
             compile_proc.stdout, encoding="utf-8"
         )
@@ -356,13 +350,7 @@ class IverilogVerifier:
             self._write_reports(False, [], [error])
             raise VerificationError(error)
 
-        run_proc = subprocess.run(
-            [vvp_tool, str(exe)],
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            check=False,
-        )
+        run_proc = run_tool([vvp_tool, str(exe)], merge_stderr=True)
         (self.work_dir / "vvp.log").write_text(run_proc.stdout, encoding="utf-8")
         if run_proc.returncode != 0:
             error = f"vvp failed; see {self.work_dir / 'vvp.log'}"

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import shutil
-import subprocess
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -84,7 +83,7 @@ def test_generate_runs_autombist_generate_on_the_spec(
 ) -> None:
     out = tmp_path / "out"
     run, argv = _fake_run(writes=out / "build.json")
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(autombist, "run_tool", run)
 
     build = invoke_autombist_spec_generate(
         tmp_path / "mbist.yml", out, cmd=("python3", "-m", "autombist.cli")
@@ -108,7 +107,7 @@ def test_a_failed_generate_raises_with_its_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run, _ = _fake_run(returncode=1, stderr="mbist.yml: controllers: ram9 unknown")
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(autombist, "run_tool", run)
 
     with pytest.raises(AutombistRunError, match="ram9 unknown"):
         invoke_autombist_spec_generate(tmp_path / "mbist.yml", tmp_path / "out")
@@ -118,7 +117,7 @@ def test_a_generate_that_writes_no_build_record_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run, _ = _fake_run()
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(autombist, "run_tool", run)
 
     with pytest.raises(AutombistRunError, match="build.json"):
         invoke_autombist_spec_generate(tmp_path / "mbist.yml", tmp_path / "out")
@@ -129,7 +128,7 @@ def test_add_jtag_runs_on_the_jtag_spec_and_returns_its_chip(
 ) -> None:
     jtag_yml = tmp_path / "out" / "jtag.yml"
     run, argv = _fake_run(writes=tmp_path / "out" / "jtag" / "chip.json")
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(autombist, "run_tool", run)
 
     chip = invoke_autombist_add_jtag(jtag_yml)
 
@@ -142,12 +141,12 @@ def test_an_add_jtag_failure_or_missing_chip_is_refused(
 ) -> None:
     jtag_yml = tmp_path / "out" / "jtag.yml"
     run, _ = _fake_run(returncode=1, stderr="autombist: warptap is not installed")
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(autombist, "run_tool", run)
     with pytest.raises(AutombistRunError, match="warptap is not installed"):
         invoke_autombist_add_jtag(jtag_yml)
 
     run, _ = _fake_run()
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(autombist, "run_tool", run)
     with pytest.raises(AutombistRunError, match="chip.json"):
         invoke_autombist_add_jtag(jtag_yml)
 

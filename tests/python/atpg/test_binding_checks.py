@@ -1,5 +1,6 @@
-"""The bindings refuse a fault they can't grade: a net the netlist hasn't, or a type code
-that is neither stuck-at. They used to read past the net arrays, or grade another fault."""
+"""The bindings refuse a fault they can't grade: a net the netlist hasn't, or a type
+code that is neither stuck-at's. They used to read past the net arrays (a crash), or to
+grade another fault."""
 
 from __future__ import annotations
 

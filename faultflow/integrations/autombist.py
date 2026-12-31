@@ -53,12 +53,12 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from faultflow.external_tools import run_tool
 from faultflow.config import ConfigError, JtagConfig
 from faultflow.pdk.synth import DELETE_LIBERTY_CELLS, LibraryArg, SynthLibrary
 from faultflow.project.assemble import AssembleError, block_stub_verilog, compose_soc
@@ -720,9 +720,7 @@ def _run_autombist(argv: list[str], what: str) -> None:
     single binary name: the console script can be on PATH where `python -m
     autombist.cli` can't import the module, or the other way round. autoMBIST
     synthesizes a controller for its area, hence Yosys's environment."""
-    proc = subprocess.run(
-        argv, capture_output=True, text=True, check=False, env=yosys_env()
-    )
+    proc = run_tool(argv, env=yosys_env())
     if proc.returncode != 0:
         raise AutombistRunError(
             f"autombist {what} failed (exit {proc.returncode}): "

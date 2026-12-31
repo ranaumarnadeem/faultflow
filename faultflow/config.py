@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import difflib
+import logging
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
-from configparser import ConfigParser
+from configparser import ConfigParser, InterpolationError
+from configparser import Error as ParserError
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any, TypeVar
@@ -21,10 +23,17 @@ SKY130_CELL_LIB = Path("cells/sky130/sky130_fd_sc_hd.json")
 SKY130_LIBERTY = Path("cells/sky130/sky130_fd_sc_hd__tt_025C_1v80.lib")
 SKY130_VERILOG_MODELS = Path("cells/sky130/sky130_fd_sc_hd.v")
 
+log = logging.getLogger(__name__)
+
 BENCHMARK_SYNTH_ROOTS = (
     Path("tests/benchmarks/iscas85/synth"),
     Path("tests/benchmarks/iscas89/synth"),
 )
+
+
+# [design] netlist where the config sets none: the file of that name, else a benchmark
+# or an earlier synthesis of the top module (Runner._find_netlist).
+DEFAULT_NETLIST = Path("design.json")
 
 
 def benchmark_synth_json(top: str) -> list[Path]:
@@ -1439,6 +1448,30 @@ def option_key(name: str) -> tuple[str, str]:
     return section, key
 
 
+_warned_options: set[tuple[Path, str]] = set()
+
+
+def _warn_unknown_options(parser: ConfigParser, cfg_path: Path) -> None:
+    """Warn, once per file, of each section or key nothing reads: a misspelt one would
+    otherwise leave its default in force with no sign of it."""
+    known = [f"{s}.{k}" for s, keys in CONFIG_KEYS.items() for k in keys]
+    for section in parser.sections():
+        keys = CONFIG_KEYS.get(section)
+        if keys is None:
+            names, candidates = [f"[{section}]"], [f"[{s}]" for s in CONFIG_KEYS]
+        else:
+            written = [k for k in parser[section] if k not in parser.defaults()]
+            names = [f"{section}.{k}" for k in written if k not in keys]
+            candidates = known
+        for name in names:
+            if (cfg_path, name) in _warned_options:
+                continue
+            _warned_options.add((cfg_path, name))
+            near = difflib.get_close_matches(name, candidates, 1)
+            hint = f"; did you mean {near[0]}?" if near else ""
+            log.warning("%s: %s is no option, ignored%s", cfg_path, name, hint)
+
+
 def _apply_options(parser: ConfigParser, options: Mapping[str, str | None]) -> None:
     """Set `section.key` options on a parsed file; None removes one."""
     for name, value in options.items():
@@ -1542,9 +1575,14 @@ def load_config(
     """Read a config.ofs; `options` (`section.key`) override it for this load."""
     cfg_path = Path(path)
     parser = ConfigParser()
-    read = parser.read(cfg_path)
+    try:
+        read = parser.read(cfg_path)
+    except ParserError as exc:
+        # Its message names the file and line.
+        raise ConfigError(" ".join(str(exc).split())) from exc
     if not read:
         raise ConfigError(f"Cannot read config: {cfg_path}")
+    _warn_unknown_options(parser, cfg_path)
 
     if not top:
         raise ConfigError("--top is required")
@@ -1555,6 +1593,17 @@ def load_config(
 
 
 def _parse_config(parser: ConfigParser, cfg_path: Path, top: str) -> FaultflowConfig:
+    try:
+        return _build_config(parser, cfg_path, top)
+    except InterpolationError as exc:
+        raise ConfigError(
+            f"{cfg_path}: [{exc.section}] {exc.option}: write a % as %%"
+        ) from exc
+    except ValueError as exc:
+        raise ConfigError(f"{cfg_path}: {exc}") from exc
+
+
+def _build_config(parser: ConfigParser, cfg_path: Path, top: str) -> FaultflowConfig:
 
     unsupported = parser.get("simulation", "unsupported_cells", fallback="fail")
     if unsupported not in {"fail", "blackbox"}:
@@ -1659,7 +1708,7 @@ def _parse_config(parser: ConfigParser, cfg_path: Path, top: str) -> FaultflowCo
     return FaultflowConfig(
         path=cfg_path,
         top=top,
-        netlist=_path(parser, "design", "netlist", "design.json"),
+        netlist=_path(parser, "design", "netlist", str(DEFAULT_NETLIST)),
         cell_lib=libraries.cell_lib,
         liberty=libraries.liberty,
         verilog_models=libraries.verilog_models,
