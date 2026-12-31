@@ -55,8 +55,14 @@
 
         # pybind11's CMake-config output lives under python3Packages, not as a
         # top-level pkgs.pybind11 attribute in this nixpkgs snapshot.
+        faultflow-benchmarks = final.callPackage ./nix/benchmarks.nix {
+          inherit version;
+          python3 = final.python3.withPackages faultflowRuntimePkgs;
+        };
+
         faultflow-core = final.callPackage ./nix/faultflow-core.nix {
           inherit version;
+          benchmarks = final.faultflow-benchmarks;
           cadical = final.faultflow-cadical;
           pybind11 = final.python3Packages.pybind11;
         };
@@ -210,44 +216,11 @@
             dontConfigure = true;
             dontBuild = true;
 
-            # Same benchmark-regeneration approach as nix/faultflow-core.nix's
-            # preCheck (see its comments for the full why), extended with one
-            # OSU035 netlist: tests/python/wrap/test_wbr_atpg.py reads
-            # tests/benchmarks/iscas85/synth/c17.json (the OSU035-mapped
-            # corpus, distinct from synth_sky130/).
             doCheck = true;
             checkPhase = ''
               runHook preCheck
 
-              mkdir -p tests/benchmarks/iscas85/synth_sky130 tests/benchmarks/iscas89/synth_sky130 tests/benchmarks/iscas85/synth
-              regen_benchmark() {
-                rtl="$1"; top="$2"; outdir="$3"; liberty="$4"
-                script="synth_$top.tcl"
-                cat > "$script" <<SYNTHEOF
-              read_verilog -sv $rtl
-              hierarchy -check -top $top
-              proc
-              flatten
-              opt_expr
-              opt_clean
-              synth -top $top
-              dfflibmap -liberty $liberty
-              abc -liberty $liberty
-              delete t:\$scopeinfo
-              clean
-              write_json $outdir/$top.json
-              write_verilog $outdir/''${top}_synth.v
-              SYNTHEOF
-                yosys -q -s "$script"
-                rm -f "$script"
-              }
-              sky130_liberty="$PWD/cells/sky130/sky130_fd_sc_hd__tt_025C_1v80.lib"
-              osu035_liberty="$PWD/cells/osu/osu035_stdcells.lib"
-              regen_benchmark tests/benchmarks/iscas85/c17.v c17 tests/benchmarks/iscas85/synth_sky130 "$sky130_liberty"
-              regen_benchmark tests/benchmarks/iscas85/c432.v c432 tests/benchmarks/iscas85/synth_sky130 "$sky130_liberty"
-              regen_benchmark tests/benchmarks/iscas85/c499.v c499 tests/benchmarks/iscas85/synth_sky130 "$sky130_liberty"
-              regen_benchmark tests/benchmarks/iscas89/s1238.v s1238_bench tests/benchmarks/iscas89/synth_sky130 "$sky130_liberty"
-              regen_benchmark tests/benchmarks/iscas85/c17.v c17 tests/benchmarks/iscas85/synth "$osu035_liberty"
+              cp -r --no-preserve=mode ${pkgs.faultflow-benchmarks}/. tests/benchmarks/
 
               cp ${faultflow-core}/lib/_faultflow_core*.so .
               # With FAULTFLOW_REQUIRE_WARPTAP=1 a test that needs warptap fails

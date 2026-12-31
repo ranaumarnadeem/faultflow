@@ -11,7 +11,8 @@ __pycache__/
 /build*/
 /out/
 /output/
-/bin/
+/bin/*
+!/bin/faultflow
 
 # Python test artifacts
 .pytest_cache/

@@ -150,7 +150,8 @@ value. `mbist-insert` asks warptap's TAP to keep driving TDO outside the shift s
 
 The tests that need it skip without it. A run that is meant to have it can say so:
 with `FAULTFLOW_REQUIRE_WARPTAP=1`, those tests fail instead of skipping, so a
-missing or broken install can't pass as a green suite.
+missing or broken install can't pass as a green suite. `FAULTFLOW_REQUIRE_CORE=1` does
+the same for the C++ core: pytest stops at once if `_faultflow_core` doesn't load.
 
 A convenience wrapper, `bin/faultflow`, execs `venv/bin/python ff.py "$@"`. If you
 symlink it onto your `PATH` (or activate the venv), you can call `faultflow` instead
@@ -158,9 +159,12 @@ of `python3 ff.py`.
 
 ## Verify the installation
 
-Run the C++ unit tests and (optionally) the Python tests:
+Make the ISCAS netlists the tests read, once per clone (Yosys synthesizes them from the
+Verilog under `tests/benchmarks/`), then run the C++ unit tests and, optionally, the
+Python tests:
 
 ```bash
+python3 tools/make_benchmarks.py
 ctest --test-dir build --output-on-failure
 PYTHONPATH=. venv/bin/pytest tests/python -q -m smoke              # about a minute
 PYTHONPATH=. venv/bin/pytest tests/python -q -n 5 --dist loadfile  # the full suite
@@ -216,11 +220,10 @@ packages everything above. Requires Nix with flakes enabled
 `.python-tests` individually) runs **both full test suites fully hermetically** —
 the complete Catch2 suite (`ctest`) and the complete `tests/python`
 suite (`pytest`), inside Nix's sandboxed build, with no manual checkout step and
-no `nix develop` required. Both check derivations regenerate the ISCAS benchmark
-netlists they need (`tests/benchmarks/**/synth_sky130/*.json`,
-`tests/benchmarks/iscas85/synth/c17.json`) via a Yosys `preCheck`/`checkPhase`
-step from the tracked RTL sources, using the tracked Liberty corners — see
-"What's tracked and why" below.
+no `nix develop` required. Both use the ISCAS netlists `nix/benchmarks.nix` makes with
+`tools/make_benchmarks.py` from the tracked RTL sources, using the tracked Liberty
+corners — see "What's tracked and why" below. The checks also run flake8 and black and
+build this documentation.
 
 The wrapped `faultflow` command (`nix build .#faultflow`) bundles the small,
 faultflow-authored `cells/**/*.json` cell maps — `[design] cell_lib` works out

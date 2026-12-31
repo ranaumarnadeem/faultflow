@@ -19,6 +19,7 @@ def test_c17_native_progressive_sim_flow(tmp_path: Path) -> None:
     # Never the checkout's own output/c17: --clean would wipe the user's campaign.
     out = tmp_path / "output"
     args = ["sim", "--top", "c17", "-c", str(cfg), "--purge", "--clean"]
+    args += ["--set", "design.netlist=tests/benchmarks/iscas85/synth_sky130/c17.json"]
     assert main([*args, "--set", f"design.output_root={out}"]) == 0
     assert (out / "c17/coverage.rpt").exists()
     report_path = out / "c17/.faultflow/intermediate/coverage_report.json"

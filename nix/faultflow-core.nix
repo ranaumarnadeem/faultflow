@@ -20,7 +20,7 @@
   pybind11,
   cadical,
   python3,
-  yosys,
+  benchmarks,
 }:
 
 let
@@ -60,15 +60,13 @@ stdenv.mkDerivation {
       # maps via FAULTFLOW_SOURCE_DIR. cells/**/*.json (+ osu035.yml) are
       # git-tracked, and so is cells/sky130/sky130_fd_sc_hd__tt_025C_1v80.lib
       # specifically (see .gitignore's comment) — the one Liberty corner
-      # actually used anywhere in this repo, needed below to regenerate the
-      # benchmark netlists this test suite reads. The other two corners and
+      # actually used anywhere in this repo. The other two corners and
       # all cells/**/*.v behavioral models stay gitignored/excluded; the C++
       # core never parses Liberty or Verilog directly.
       ../cells
       # tests/benchmarks/**/*.v: the small, public-domain ISCAS85/89 RTL
       # sources are git-tracked; the generated synth_sky130/, synth/
-      # subdirectories are not (see .gitignore) — regenerated in preCheck
-      # below instead of committing PDK/synth-version-specific derived JSON.
+      # subdirectories are not (see .gitignore): nix/benchmarks.nix makes them.
       ../tests/benchmarks
     ];
   };
@@ -76,7 +74,6 @@ stdenv.mkDerivation {
   nativeBuildInputs = [
     cmake
     ninja
-    yosys
   ];
   buildInputs = [
     sqlitecpp
@@ -93,28 +90,9 @@ stdenv.mkDerivation {
     "-DFETCHCONTENT_SOURCE_DIR_JSON=${nlohmannJsonSrc}"
   ];
 
-  # doCheck=true — confirmed 100% tests passed, 0 failed out of 201, fully
-  # hermetically inside `nix build`'s sandbox (not just `nix develop`).
-  # Four gaps got closed on the way here, all packaging omissions rather
-  # than real bugs, worth knowing if this ever regresses:
-  #   1. cells/**/*.json wasn't in `src` at all at first. Combined with
-  #      nixpkgs' cadical 3.0.0 crashing every SAT test (see
-  #      nix/cadical.nix), doCheck=true initially failed ~190/201.
-  #   2. With both fixed, 160/201 (80%) passed — the rest needed
-  #      tests/benchmarks/**/synth_sky130/*.json, *generated* Yosys output
-  #      that (correctly) isn't committed. preCheck below regenerates
-  #      exactly the 4 files this suite actually reads, using the same
-  #      locked synthesis script as the tool itself (CLAUDE.md's "YOSYS
-  #      SYNTHESIS CONTRACT" / faultflow/templates/yosys_synth.tcl.j2),
-  #      from the now-tracked ISCAS RTL + the one Liberty corner this repo
-  #      actually uses (cells/sky130/sky130_fd_sc_hd__tt_025C_1v80.lib).
-  #   3. First preCheck attempt got the relative paths wrong (Nix's cmake
-  #      setup hook builds out-of-source, one directory below where the
-  #      fileset above actually landed) — fixed by resolving $srcroot
-  #      instead of assuming cwd, see preCheck's own comment.
-  #   4. That got to 192/201 (96%) — the last 9 ("stagger" multi-clock
-  #      tests) needed tests/fixtures/, which was already fully git-tracked
-  #      (40KB) and simply missing from this fileset.
+  # The whole Catch2 suite, hermetically. It reads the cell maps (cells/), the
+  # fixtures under tests/ and the synthesized benchmarks (nix/benchmarks.nix), and
+  # needs CaDiCaL 1.7.4 (nix/cadical.nix).
   #
   # Yosys/ABC's technology mapping is heuristic and can be version-sensitive
   # on tiny circuits — test_c17.cpp asserts an exact post-synthesis gate
@@ -134,35 +112,7 @@ stdenv.mkDerivation {
           srcroot="$(dirname "$srcroot")"
         done
 
-        mkdir -p "$srcroot/tests/benchmarks/iscas85/synth_sky130" "$srcroot/tests/benchmarks/iscas89/synth_sky130"
-        liberty="$srcroot/cells/sky130/sky130_fd_sc_hd__tt_025C_1v80.lib"
-
-        regen_benchmark() {
-          rtl="$srcroot/$1"; top="$2"; outdir="$srcroot/$3"
-          script="synth_$top.tcl"
-          cat > "$script" <<SYNTHEOF
-    read_verilog -sv $rtl
-    hierarchy -check -top $top
-    proc
-    flatten
-    opt_expr
-    opt_clean
-    synth -top $top
-    dfflibmap -liberty $liberty
-    abc -liberty $liberty
-    delete t:\$scopeinfo
-    clean
-    write_json $outdir/$top.json
-    write_verilog $outdir/''${top}_synth.v
-    SYNTHEOF
-          yosys -q -s "$script"
-          rm -f "$script"
-        }
-
-        regen_benchmark tests/benchmarks/iscas85/c17.v c17 tests/benchmarks/iscas85/synth_sky130
-        regen_benchmark tests/benchmarks/iscas85/c432.v c432 tests/benchmarks/iscas85/synth_sky130
-        regen_benchmark tests/benchmarks/iscas85/c499.v c499 tests/benchmarks/iscas85/synth_sky130
-        regen_benchmark tests/benchmarks/iscas89/s1238.v s1238_bench tests/benchmarks/iscas89/synth_sky130
+        cp -r --no-preserve=mode ${benchmarks}/. "$srcroot/tests/benchmarks/"
   '';
 
   checkPhase = ''

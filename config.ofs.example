@@ -5,11 +5,12 @@
 # deliverables (coverage.rpt, patterns.test, scan artifacts) stay in output/<top>/.
 # --purge deletes transient junk inside .faultflow/.
 
-# Sky130 HD is the default PDK. ISCAS benchmark JSON is under tests/benchmarks/*/synth_sky130
-# (Sky130) and tests/benchmarks/*/synth (OSU035, secondary). Match cell_lib to the netlist.
+# Sky130 HD is the default PDK. A Verilog netlist is synthesized onto [design] liberty; a
+# Yosys JSON one is read as it is, and must be mapped onto cell_lib's cells
+# (tools/make_benchmarks.py makes some under tests/benchmarks/*/synth_sky130).
 
 [design]
-netlist   = tests/benchmarks/iscas85/synth_sky130/c17.json
+netlist   = tests/benchmarks/iscas85/c17.v
 top       = c17
 cell_lib  = cells/sky130/sky130_fd_sc_hd.json
 liberty   = cells/sky130/sky130_fd_sc_hd__tt_025C_1v80.lib

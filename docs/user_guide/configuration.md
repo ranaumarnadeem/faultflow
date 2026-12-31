@@ -24,7 +24,7 @@ point insertion" under [External tools](../external_tools.md).
 
 ```ini
 [design]
-netlist   = tests/benchmarks/iscas85/synth_sky130/c17.json
+netlist   = tests/benchmarks/iscas85/c17.v
 top       = c17
 cell_lib  = cells/sky130/sky130_fd_sc_hd.json
 liberty   = cells/sky130/sky130_fd_sc_hd__tt_025C_1v80.lib

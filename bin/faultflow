@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# faultflow CLI wrapper — works whether called directly or via a venv/bin symlink.
+_script="$(realpath "${BASH_SOURCE[0]}")"
+_root="$(dirname "$(dirname "$_script")")"
+exec "${_root}/venv/bin/python" "${_root}/ff.py" "$@"
