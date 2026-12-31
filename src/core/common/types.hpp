@@ -78,7 +78,7 @@ enum class GateType {
   NAND2B,
   NAND3B,
   NAND4B,
-  NAND4BB,  // in0|in1|~in2|~in3 [A1_N,A2_N bubbled; B1,B2 normal]
+  NAND4BB,  // in0|in1|~in2|~in3 [A_N,B_N bubbled; C,D normal]
   NOR2B,
   NOR3B,
   NOR4B,

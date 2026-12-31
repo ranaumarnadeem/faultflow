@@ -92,8 +92,9 @@ hold up:
 - **No virtual calls or branches in the simulation hot loop.** Gate evaluation is a flat
   bitwise table.
 - **One output per `SimNode`.** Multi-output cells are lowered during compilation.
-- **The core stays binary.** No X/Z handling in the current engine — that is a
-  deliberate, roadmapped change (see below).
+- **The two-valued engine stays two-valued.** Unknown values, latches, loops and tristate
+  buses belong to the separate X engine (`src/core/sim/xsim/`), which must give the same
+  results where nothing is unknown.
 - **Never silently skip an unsupported cell.** Honor the `fail` / `blackbox` policy.
 - **Exclusions are tagged, not dropped.** Every fault is enumerated and counted; clock,
   reset, and blackbox faults are tagged and reported separately.

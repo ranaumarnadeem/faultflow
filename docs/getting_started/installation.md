@@ -120,14 +120,14 @@ faultflow itself yet). Create a virtual environment and install the dependencies
 ```bash
 python3 -m venv venv
 source venv/bin/activate
-pip install -r requirements.txt        # runtime (jsonschema)
+pip install -r requirements.txt        # runtime
 pip install -r requirements-dev.txt    # adds pytest, pytest-xdist, black, flake8, mypy, Semi-ATE-STIL
 ```
 
 ```{note}
-The control plane is otherwise Python standard library only. `requirements.txt` pins the
-one runtime dependency (`jsonschema`, used to validate the JSON reports); a built-in
-shape check runs if it is absent.
+The control plane is otherwise Python standard library only. `requirements.txt` names
+its three packages: `jsonschema` (validates the JSON reports; a built-in shape check runs
+without it), `rich` (the shell's tables) and `PyYAML` (YAML memory lists for MBIST).
 ```
 
 ### Optional: warptap
@@ -142,8 +142,7 @@ Install it into the same venv from a clone:
 pip install -e /path/to/warptap
 ```
 
-FaultFlow is tested with the warptap commit `flake.lock` names, on its `dev` branch after
-0.0.9. Boundary scan needs 0.0.8 or later. With 0.0.9 or earlier, `ff.py jtag` detects
+FaultFlow is tested with the warptap commit `flake.lock` names (0.0.12). Boundary scan needs 0.0.8 or later. With 0.0.9 or earlier, `ff.py jtag` detects
 fewer faults of a control register: the program doesn't test the gate that holds its
 value. `mbist-insert` asks warptap's TAP to keep driving TDO outside the shift states
 (`tdo_drive="low"`) instead of tri-stating it, because FaultFlow's simulator has no Z.

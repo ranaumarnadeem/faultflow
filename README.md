@@ -31,7 +31,7 @@ Manufacturing test of digital chips depends on ATPG, and the established tools (
 - **MBIST insertion** (`list-memories`, `mbist-insert`) — autoMBIST collars, in shells, swapped in for your RTL's memories, optionally behind a TAP and IJTAG network (warptap); DFT synthesized frozen.
 - **JTAG network-integrity grading** (`jtag`) — TCK program played through the TAP after an X-isolation proof; combined scan + JTAG coverage.
 - **Fault collapsing** — equivalence-based (incl. compound AOI/OAI cells).
-- **PDKs** — Sky130 HD (default) and OSU035; Yosys front end, optional iverilog verification.
+- **PDKs** — Sky130 HD (default) and the other Sky130 libraries, GF180MCU, IHP SG13G2 and OSU035; Yosys front end, optional iverilog verification.
 
 ## Results
 
@@ -144,8 +144,8 @@ output/<top>/
     └── generated_scripts/
 ```
 
-Synth JSON for ISCAS benchmarks is read from `tests/benchmarks/iscas85/synth/` and
-`tests/benchmarks/iscas89/synth/`. Default PDK is Sky130 HD.
+`python3 tools/make_benchmarks.py` makes the ISCAS netlists the tests read. Default PDK is
+Sky130 HD.
 
 Comb and scan campaigns share `output/<top>/.faultflow/faultflow.sqlite`. Scan ATPG:
 
@@ -170,7 +170,7 @@ python3 ff.py sim --scan --top <top> -c config.ofs
 Yes. faultflow generates stuck-at and transition test patterns for gate-level netlists using a SAT solver, and reports fault coverage.
 
 **Can I run ATPG on a Yosys netlist?**
-Yes. faultflow reads technology-mapped Yosys output for sky130 HD and OSU035 cell libraries.
+Yes. faultflow reads technology-mapped Yosys output for the Sky130, GF180MCU, IHP SG13G2 and OSU035 cell libraries.
 
 **Does faultflow support scan chains?**
 Yes. It inserts full scan, validates chains structurally and runs scan ATPG, including launch-on-capture and launch-on-shift for transition faults.

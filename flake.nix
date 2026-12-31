@@ -164,11 +164,15 @@
                 ./VERSION
                 ./tests/python
                 ./tests/fixtures
+                # test_tests_readme.py checks its list of test folders.
+                ./tests/README.md
+                # test_pipeline_version.py hashes the sources that decide a verdict.
+                ./src/core
                 # tests/cpp/fixtures/*.json — several tests/python cases
                 # (test_verify_gate.py, test_blackbox_flow.py, ...) load
                 # these directly, same tiny synthetic fixtures the Catch2
-                # suite uses.
-                ./tests/cpp/fixtures
+                # suite uses. The whole folder, for the README check above.
+                ./tests/cpp
                 ./schemas
                 ./cells
                 ./tests/benchmarks

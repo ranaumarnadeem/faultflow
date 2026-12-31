@@ -157,7 +157,7 @@ flowchart TD
     A[push / pull request] --> B["nix flake check<br/>hermetic Nix sandbox"]
     B --> C[build faultflow-core + pinned CaDiCaL 1.7.4]
     C --> D[regenerate ISCAS benchmark netlists via Yosys]
-    D --> E["Catch2: ctest (201/201)"]
+    D --> E["Catch2: ctest"]
     D --> F["pytest: tests/python/, 4 workers"]
     E --> G{both green?}
     F --> G
