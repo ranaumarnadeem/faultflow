@@ -794,6 +794,14 @@ void drop_unknown_reach(CompiledSimGraph& cg, const NormalizedGraph& ng) {
 
 }  // namespace
 
+void require_net(const CompiledSimGraph& cg, uint32_t net_index) {
+  if (net_index >= static_cast<uint32_t>(cg.net_count)) {
+    throw std::out_of_range("fault net index " + std::to_string(net_index) +
+                            " is not a net of this netlist (" +
+                            std::to_string(cg.net_count) + " nets)");
+  }
+}
+
 CompiledSimGraph GraphCompiler::compile(const NormalizedGraph& ng) {
   CompiledSimGraph cg;
   std::map<int, int> y2c;

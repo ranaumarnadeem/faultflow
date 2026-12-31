@@ -20,8 +20,15 @@ const char* exclusion_name(FaultExclusion exclusion) {
       return "reset";
     case FaultExclusion::BLACKBOX:
       return "blackbox";
+    case FaultExclusion::OTHER:
+      break;  // its name is the Python side's: the core can't write it back
   }
-  return "none";
+  throw std::logic_error("fault exclusion has no name to store");
+}
+
+[[noreturn]] void unknown_name(const char* column, const std::string& name) {
+  throw std::runtime_error("database: unknown fault " + std::string(column) + " '" +
+                           name + "'");
 }
 
 const char* status_name(FaultStatus status, FaultExclusion exclusion) {
@@ -53,7 +60,11 @@ FaultStatus status_from_name(const std::string& name) {
   if (name == "possible") {
     return FaultStatus::POSSIBLE;
   }
-  return FaultStatus::UNDETECTED;
+  // "excluded" repeats the exclusion column, which is what decides.
+  if (name == "undetected" || name == "excluded") {
+    return FaultStatus::UNDETECTED;
+  }
+  unknown_name("status", name);
 }
 
 FaultExclusion exclusion_from_name(const std::string& name) {
@@ -66,7 +77,17 @@ FaultExclusion exclusion_from_name(const std::string& name) {
   if (name == "blackbox") {
     return FaultExclusion::BLACKBOX;
   }
-  return FaultExclusion::NONE;
+  if (name == "none") {
+    return FaultExclusion::NONE;
+  }
+  // The Python side's tags (faultflow/scan/site_resolution.py).
+  for (const char* other : {"scan", "scan_internal", "scan_chain", "cross_domain",
+                            "wbr_decoupled", "jtag", "wsp"}) {
+    if (name == other) {
+      return FaultExclusion::OTHER;
+    }
+  }
+  unknown_name("exclusion", name);
 }
 
 const char* type_name(FaultType type) {
@@ -74,7 +95,13 @@ const char* type_name(FaultType type) {
 }
 
 FaultType type_from_name(const std::string& name) {
-  return name == "sa1" ? FaultType::SA1 : FaultType::SA0;
+  if (name == "sa0") {
+    return FaultType::SA0;
+  }
+  if (name == "sa1") {
+    return FaultType::SA1;
+  }
+  unknown_name("type", name);
 }
 
 std::string net_name(const NormalizedGraph& ng, int yid) {
@@ -112,6 +139,12 @@ void require_v3_schema(SQLite::Database& db) {
   if (!table_exists(db, "campaigns") || version < kSchemaUserVersion) {
     throw std::runtime_error(
         "Legacy database schema detected. Re-run with --clean.");
+  }
+  if (version > kSchemaUserVersion) {
+    throw std::runtime_error("database schema " + std::to_string(version) +
+                             " is newer than this build's " +
+                             std::to_string(kSchemaUserVersion) +
+                             ": rebuild the core (cmake --build build)");
   }
 }
 

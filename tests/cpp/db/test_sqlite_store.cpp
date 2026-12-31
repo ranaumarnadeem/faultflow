@@ -1,4 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
@@ -493,5 +495,60 @@ TEST_CASE("mark_faults_detected keeps an already detected fault's first detectio
   REQUIRE(rows.size() == 2);
   REQUIRE(rows[0] == std::make_tuple(ids[0], run1, int64_t{1}));
   REQUIRE(rows[1] == std::make_tuple(ids[1], run2, int64_t{7}));
+  std::filesystem::remove(path);
+}
+
+TEST_CASE("A fault the Python side excluded loads as excluded, never as a target",
+          "[db]") {
+  const auto path = db_path("faultflow_sqlite_store_other_exclusions.sqlite");
+  db::init_database(path.string());
+  const int64_t campaign_id = insert_test_campaign(path.string());
+  const std::vector<int64_t> ids = insert_fault_rows(path.string(), campaign_id, 1);
+  for (const char* tag : {"scan", "scan_internal", "scan_chain", "cross_domain",
+                          "wbr_decoupled", "jtag", "wsp"}) {
+    CAPTURE(tag);
+    {
+      SQLite::Database sqlite(path.string(), SQLite::OPEN_READWRITE);
+      SQLite::Statement q(sqlite, "UPDATE faults SET exclusion = ?, status = 'excluded'");
+      q.bind(1, tag);
+      q.exec();
+    }
+    REQUIRE(db::load_fault(path.string(), ids[0]).exclusion == FaultExclusion::OTHER);
+    REQUIRE(db::load_faults(path.string(), ids).at(ids[0]).exclusion ==
+            FaultExclusion::OTHER);
+  }
+  std::filesystem::remove(path);
+}
+
+TEST_CASE("A name the core doesn't know is an error, not a default", "[db]") {
+  const auto path = db_path("faultflow_sqlite_store_unknown_names.sqlite");
+  db::init_database(path.string());
+  const int64_t campaign_id = insert_test_campaign(path.string());
+  const std::vector<int64_t> ids = insert_fault_rows(path.string(), campaign_id, 1);
+  for (const char* column : {"fault_type", "status", "exclusion"}) {
+    CAPTURE(column);
+    SQLite::Database sqlite(path.string(), SQLite::OPEN_READWRITE);
+    sqlite.exec("PRAGMA ignore_check_constraints = ON");
+    const std::string was =
+        sqlite.execAndGet(std::string("SELECT ") + column + " FROM faults").getString();
+    sqlite.exec(std::string("UPDATE faults SET ") + column + " = 'bridge'");
+    REQUIRE_THROWS_WITH(db::load_fault(path.string(), ids[0]),
+                        Catch::Matchers::ContainsSubstring("'bridge'"));
+    REQUIRE_THROWS(db::load_faults(path.string(), ids));
+    sqlite.exec(std::string("UPDATE faults SET ") + column + " = '" + was + "'");
+    REQUIRE_NOTHROW(db::load_fault(path.string(), ids[0]));
+  }
+  std::filesystem::remove(path);
+}
+
+TEST_CASE("A database of a newer schema is refused", "[db]") {
+  const auto path = db_path("faultflow_sqlite_store_newer.sqlite");
+  db::init_database(path.string());
+  {
+    SQLite::Database sqlite(path.string(), SQLite::OPEN_READWRITE);
+    sqlite.exec("PRAGMA user_version = " + std::to_string(db::kSchemaUserVersion + 1));
+  }
+  REQUIRE_THROWS_WITH(db::load_faults(path.string(), {1}),
+                      Catch::Matchers::ContainsSubstring("newer"));
   std::filesystem::remove(path);
 }

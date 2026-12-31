@@ -341,6 +341,9 @@ XFirstDetections first_detections_x(const CompiledSimGraph& cg,
     throw std::invalid_argument(
         "first_detections_x: one launch vector per capture vector");
   }
+  for (const CompactFault& fault : faults) {
+    require_net(cg, fault.net_index);
+  }
   const bool cone = !cg.gate_depth.empty() &&
                     std::none_of(capture.begin(), capture.end(),
                                  [](const TestVector& v) { return v.is_sequential(); });

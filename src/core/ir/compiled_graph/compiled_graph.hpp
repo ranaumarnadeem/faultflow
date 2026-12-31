@@ -95,6 +95,10 @@ std::vector<uint32_t> fanin_nodes(const CompiledSimGraph& cg,
                                   const std::vector<uint32_t>& nets,
                                   std::vector<uint8_t>& seen);
 
+// Refuses a fault's net index (from the database or a caller) that isn't one of ``cg``'s
+// nets, before it indexes the per-net arrays.
+void require_net(const CompiledSimGraph& cg, uint32_t net_index);
+
 class GraphCompiler {
  public:
   static CompiledSimGraph compile(const class NormalizedGraph& ng);

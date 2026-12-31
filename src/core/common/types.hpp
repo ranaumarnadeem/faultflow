@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <string>
 
 namespace faultflow {
@@ -204,6 +205,15 @@ struct CompiledFFConfig {
 
 enum class FaultType : uint8_t { SA0 = 0, SA1 = 1 };
 
+// A caller's 0 (SA0) or 1 (SA1); any other code is a bug, never graded as either.
+inline FaultType fault_type_from_code(int64_t code) {
+  if (code != 0 && code != 1) {
+    throw std::invalid_argument("fault type code must be 0 (SA0) or 1 (SA1), not " +
+                                std::to_string(code));
+  }
+  return code == 0 ? FaultType::SA0 : FaultType::SA1;
+}
+
 enum class FaultStatus : uint8_t {
   PENDING = 0,
   DETECTED = 1,
@@ -219,6 +229,9 @@ enum class FaultExclusion : uint8_t {
   CLOCK = 1,
   RESET = 2,
   BLACKBOX = 3,
+  // Tagged by the Python side after enumeration (scan_chain, cross_domain, jtag,
+  // wsp, ...): read back from the database only, never written by the core.
+  OTHER = 4,
 };
 
 // STUCK_AT: single-frame SA0/SA1 (default, existing behaviour unchanged).

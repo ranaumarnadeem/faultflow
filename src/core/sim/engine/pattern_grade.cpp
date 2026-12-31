@@ -216,6 +216,9 @@ std::vector<uint32_t> first_detections(const CompiledSimGraph& cg,
   if (!launch.empty() && launch.size() != capture.size()) {
     throw std::invalid_argument("first_detections: one launch vector per capture vector");
   }
+  for (const CompactFault& fault : faults) {
+    require_net(cg, fault.net_index);
+  }
   const bool cone = !cg.gate_depth.empty() && !cg.x_mode &&
                     std::none_of(capture.begin(), capture.end(),
                                  [](const TestVector& v) { return v.is_sequential(); });

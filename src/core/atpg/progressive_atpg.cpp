@@ -239,7 +239,7 @@ ActiveFaults active_from_preloaded(
   for (const auto& [fault_id, net_index, type] : preloaded) {
     CompactFault fault;
     fault.net_index = net_index;
-    fault.type = static_cast<FaultType>(type);
+    fault.type = fault_type_from_code(type);
     active.ids.push_back(fault_id);
     active.faults.push_back(fault);
   }

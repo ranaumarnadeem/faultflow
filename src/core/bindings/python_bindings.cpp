@@ -536,8 +536,8 @@ py::list simulate_tentative_preloaded_py(
     auto t = py::cast<py::tuple>(item);
     records.emplace_back(
         py::cast<int64_t>(t[0]),
-        static_cast<uint32_t>(py::cast<int>(t[1])),
-        static_cast<uint8_t>(py::cast<int>(t[2])));
+        py::cast<uint32_t>(t[1]),
+        py::cast<uint8_t>(t[2]));
   }
   std::vector<int64_t> detected;
   {
@@ -565,8 +565,8 @@ py::list simulate_transition_tentative_preloaded_py(
     auto t = py::cast<py::tuple>(item);
     records.emplace_back(
         py::cast<int64_t>(t[0]),
-        static_cast<uint32_t>(py::cast<int>(t[1])),
-        static_cast<uint8_t>(py::cast<int>(t[2])));
+        py::cast<uint32_t>(t[1]),
+        py::cast<uint8_t>(t[2]));
   }
   std::vector<int64_t> detected;
   {
@@ -640,7 +640,7 @@ std::vector<atpg::FaultTarget> targets_from_triples(
   std::vector<atpg::FaultTarget> out;
   out.reserve(targets.size());
   for (const auto& [fault_id, net_index, type_code] : targets) {
-    out.push_back({fault_id, net_index, static_cast<FaultType>(type_code)});
+    out.push_back({fault_id, net_index, fault_type_from_code(type_code)});
   }
   return out;
 }

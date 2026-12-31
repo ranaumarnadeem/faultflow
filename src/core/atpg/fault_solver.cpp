@@ -116,6 +116,7 @@ struct ConeMasks {
 ConeMasks build_cone_masks(const CompiledSimGraph& cg, uint32_t fault_net,
                            const std::vector<uint32_t>& observable_set,
                            bool cone_restrict) {
+  require_net(cg, fault_net);
   ConeMasks m;
   const size_t n = static_cast<size_t>(cg.net_count);
   if (cone_restrict) {
@@ -957,6 +958,7 @@ SatSolveResult solve_stuck_at_fault_incremental(
         "CNF export needs the single-shot solver: the incremental one builds "
         "its CNF in stages");
   }
+  require_net(cg, fault.net_index);
   const size_t n = static_cast<size_t>(cg.net_count);
   const uint32_t fault_net = fault.net_index;
 
