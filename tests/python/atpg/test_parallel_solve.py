@@ -196,13 +196,12 @@ class TestWorkerRouting:
             solve_fault_worker(_args_tuple("scan_stuck_at"))
         assert "seeded_inputs" not in core.solve_fault_atpg.call_args.kwargs
 
-    def test_worker_exception_returns_unknown(self):
+    def test_worker_exception_reaches_the_coordinator(self):
         core = MagicMock()
         core.solve_fault_atpg.side_effect = RuntimeError("C++ exploded")
         with patch.dict("sys.modules", {"_faultflow_core": core}):
-            fault_id, result, solved = solve_fault_worker(_args_tuple("scan_stuck_at"))
-        assert result == "UNKNOWN"
-        assert "_exc" in solved
+            with pytest.raises(RuntimeError, match="C\\+\\+ exploded"):
+                solve_fault_worker(_args_tuple("scan_stuck_at"))
 
     def test_timeout_result_passed_through(self):
         core = _fake_core(result="TIMEOUT")

@@ -31,6 +31,7 @@ from faultflow.config import load_config
 from faultflow.db import connect, init_schema
 from faultflow.db.campaign import ensure_campaign
 from faultflow.runner.progressive_atpg import SAT_WAVE_FACTOR, redundancy_model_id
+from faultflow.runner.runner import RunnerError, _load_core
 from faultflow.scan import stitch_scan_json
 from faultflow.scan.atpg_view import build_scan_atpg_view
 from faultflow.scan.detection_pipeline import (
@@ -390,3 +391,26 @@ def test_scan_parallel_waves_are_deterministic_and_match_serial(
     assert results_a == results_b
     assert results_a == results_serial
     assert any(row[1] == "detected" for row in results_a[0])
+
+
+@pytest.mark.parametrize(
+    ("model", "solver"),
+    [
+        ("stuck_at", "solve_fault_atpg"),
+        ("loc", "solve_scan_transition_fault_atpg"),
+        ("los", "solve_scan_los_transition_fault_atpg"),
+    ],
+)
+def test_a_solve_that_raises_in_a_worker_stops_the_scan_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, solver: str
+) -> None:
+    core = _load_core()
+    if core is None:
+        pytest.skip("C++ extension _faultflow_core is required")
+
+    def broken(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("the binding changed")
+
+    monkeypatch.setattr(core, solver, broken)  # the forked workers inherit it
+    with pytest.raises(RunnerError, match="the binding changed"):
+        _run_bank(tmp_path, model=model, workers=2)

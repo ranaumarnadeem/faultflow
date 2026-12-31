@@ -129,7 +129,14 @@ def test_runner_resume_increases_or_preserves_coverage(
     if not C432_JSON.exists():
         pytest.skip("c432 netlist missing")
 
-    runner = _runner(tmp_path, monkeypatch, top="c432", netlist=C432_JSON)
+    # The first run stops after its random vectors, leaving faults for the second.
+    runner = _runner(
+        tmp_path,
+        monkeypatch,
+        top="c432",
+        netlist=C432_JSON,
+        atpg_overrides={"random_vectors": 4, "random_only": "true"},
+    )
     runner.init()
     runner.sim(clean=True, max_rounds=1, target_coverage=50.0)
 
@@ -142,6 +149,7 @@ def test_runner_resume_increases_or_preserves_coverage(
     assert run_count == 1
     assert after_first["detected"] > 0
 
+    runner = _runner(tmp_path, monkeypatch, top="c432", netlist=C432_JSON)
     runner.sim(max_rounds=5, target_coverage=100.0)
 
     with connect(runner.cfg.db_path) as conn:

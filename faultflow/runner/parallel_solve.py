@@ -21,6 +21,9 @@ from __future__ import annotations
 
 import sys
 import time
+from collections.abc import Iterator
+from concurrent.futures import Executor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +41,32 @@ def install_constraints(constraints: dict[str, Any]) -> None:
     _constraints = dict(constraints)
 
 
+def wave_results(
+    executor: Executor, wave_args: list[Any]
+) -> Iterator[tuple[int, str, dict[str, Any]]]:
+    """solve_fault_worker over ``wave_args`` on the pool, in their order. A worker
+    that died or raised ends the run: its faults have no verdict, and reporting them
+    UNKNOWN would pass a failure off as a low coverage."""
+    from faultflow.runner.runner import RunnerError
+
+    try:
+        yield from executor.map(solve_fault_worker, wave_args)
+    except BrokenProcessPool as exc:
+        # A worker process DIED (typically OOM-killed); the pool is permanently
+        # broken. DB state written so far (detections, vectors) is kept.
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise RunnerError(
+            "parallel SAT worker process died mid-wave (likely out-of-memory). "
+            "Progress so far is saved; re-run with fewer workers (atpg.workers) "
+            "and/or atpg.incremental_sat=false to cut per-worker memory."
+        ) from exc
+    except Exception as exc:
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise RunnerError(
+            f"a SAT solve failed in a worker process: {exc}. Progress so far is saved."
+        ) from exc
+
+
 def solve_fault_worker(args: tuple) -> tuple[int, str, dict[str, Any]]:
     """Solve one fault; return (fault_id, result_str, solved_dict).
 
@@ -50,8 +79,8 @@ def solve_fault_worker(args: tuple) -> tuple[int, str, dict[str, Any]]:
     'solve_seconds', the call's wall time (the coordinator tells a wall-clock
     ceiling stop from a conflict-cap stop by it, progressive_atpg.CeilingWatch).
     For SAT results it contains 'vector' (stuck-at), 'launch'+'capture' (LOS),
-    or 'launch' (broadside).  On an unexpected exception the result is UNKNOWN
-    with a '_exc' entry.
+    or 'launch' (broadside).  An exception reaches the coordinator (wave_results):
+    UNKNOWN is the solver's own answer only.
     """
     (
         solve_kind,
@@ -93,90 +122,87 @@ def solve_fault_worker(args: tuple) -> tuple[int, str, dict[str, Any]]:
     import _faultflow_core as _core  # type: ignore[import-not-found]
 
     started = time.perf_counter()
-    try:
-        if solve_kind == "los_transition":
-            solved: dict[str, Any] = dict(
-                _core.solve_scan_los_transition_fault_atpg(
-                    json_path,
-                    cell_map_path,
-                    db_path,
-                    fault_id,
-                    los_couple_ports,
-                    los_head_ports,
-                    blocked,
-                    conflict_limit,
-                    timeout,
-                    unsupported,
-                    blackbox_instances=bb_instances,
-                    cone_restrict=cone_restrict,
-                    select_nets=los_selects,
-                    **constraints,
-                )
+    if solve_kind == "los_transition":
+        solved: dict[str, Any] = dict(
+            _core.solve_scan_los_transition_fault_atpg(
+                json_path,
+                cell_map_path,
+                db_path,
+                fault_id,
+                los_couple_ports,
+                los_head_ports,
+                blocked,
+                conflict_limit,
+                timeout,
+                unsupported,
+                blackbox_instances=bb_instances,
+                cone_restrict=cone_restrict,
+                select_nets=los_selects,
+                **constraints,
             )
-        elif solve_kind == "broadside_transition":
-            solved = dict(
-                _core.solve_scan_transition_fault_atpg(
-                    json_path,
-                    cell_map_path,
-                    db_path,
-                    fault_id,
-                    blocked,
-                    conflict_limit,
-                    timeout,
-                    unsupported,
-                    blackbox_instances=bb_instances,
-                    cone_restrict=cone_restrict,
-                    **constraints,
-                )
+        )
+    elif solve_kind == "broadside_transition":
+        solved = dict(
+            _core.solve_scan_transition_fault_atpg(
+                json_path,
+                cell_map_path,
+                db_path,
+                fault_id,
+                blocked,
+                conflict_limit,
+                timeout,
+                unsupported,
+                blackbox_instances=bb_instances,
+                cone_restrict=cone_restrict,
+                **constraints,
             )
-        elif solve_kind == "native_stuck_at":
-            solved = dict(
-                _core.solve_fault_atpg(
-                    json_path,
-                    cell_map_path,
-                    db_path,
-                    fault_id,
-                    blocked,
-                    conflict_limit,
-                    timeout,
-                    unsupported,
-                    bb_instances,
-                    cone_restrict,
-                    incremental,
-                )
+        )
+    elif solve_kind == "native_stuck_at":
+        solved = dict(
+            _core.solve_fault_atpg(
+                json_path,
+                cell_map_path,
+                db_path,
+                fault_id,
+                blocked,
+                conflict_limit,
+                timeout,
+                unsupported,
+                bb_instances,
+                cone_restrict,
+                incremental,
             )
-        elif solve_kind == "native_transition":
-            solved = dict(
-                _core.solve_transition_fault_atpg(
-                    json_path,
-                    cell_map_path,
-                    db_path,
-                    fault_id,
-                    blocked,
-                    conflict_limit,
-                    timeout,
-                    unsupported,
-                    bb_instances,
-                    cone_restrict,
-                )
+        )
+    elif solve_kind == "native_transition":
+        solved = dict(
+            _core.solve_transition_fault_atpg(
+                json_path,
+                cell_map_path,
+                db_path,
+                fault_id,
+                blocked,
+                conflict_limit,
+                timeout,
+                unsupported,
+                bb_instances,
+                cone_restrict,
             )
-        else:  # "scan_stuck_at" (fused view; stays on the baseline solver for now)
-            solved = dict(
-                _core.solve_fault_atpg(
-                    json_path,
-                    cell_map_path,
-                    db_path,
-                    fault_id,
-                    blocked,
-                    conflict_limit,
-                    timeout,
-                    unsupported,
-                    blackbox_instances=bb_instances,
-                    **constraints,
-                )
+        )
+    else:  # "scan_stuck_at" (fused view; stays on the baseline solver for now)
+        solved = dict(
+            _core.solve_fault_atpg(
+                json_path,
+                cell_map_path,
+                db_path,
+                fault_id,
+                blocked,
+                conflict_limit,
+                timeout,
+                unsupported,
+                blackbox_instances=bb_instances,
+                **constraints,
             )
-    except Exception as exc:
-        return (fault_id, "UNKNOWN", {"result": "UNKNOWN", "_exc": str(exc)})
+        )
 
     solved["solve_seconds"] = time.perf_counter() - started
     return (fault_id, str(solved.get("result", "UNKNOWN")), solved)

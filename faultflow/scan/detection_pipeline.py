@@ -6,7 +6,6 @@ import shutil
 import sqlite3
 import time
 from concurrent.futures import ProcessPoolExecutor
-from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field, replace
 from multiprocessing import get_context
 from pathlib import Path
@@ -30,7 +29,7 @@ from faultflow.db.candidates import (
     load_blocked_patterns,
     load_rejection_reasons,
 )
-from faultflow.runner.parallel_solve import install_constraints, solve_fault_worker
+from faultflow.runner.parallel_solve import install_constraints, wave_results
 from faultflow.runner.pools import shuts_down_pools, tracked
 from faultflow.runner.progressive_atpg import (
     ATPGRANDOM_SEED,
@@ -3730,29 +3729,9 @@ def run_progressive_scan_atpg(
             for row in dispatch_rows
         ]
         results: dict[int, tuple[str, dict]] = {}
-        try:
-            for fid, res, slv in executor.map(solve_fault_worker, wave_args):
-                results[int(fid)] = (res, dict(slv))
-                heartbeat.tick(solved_before + len(results))
-        except BrokenProcessPool as exc:
-            # A worker process DIED (typically OOM-killed). The pool is
-            # permanently broken: swallowing this used to turn every remaining
-            # fault of every remaining round into a silent UNKNOWN and
-            # "complete" with garbage coverage. Fail loudly with the remedy;
-            # DB state written so far is preserved.
-            executor.shutdown(wait=False, cancel_futures=True)
-            raise RunnerError(
-                "parallel SAT worker process died mid-wave (likely "
-                "out-of-memory). Progress so far is saved; re-run with "
-                "fewer workers (atpg.workers) and/or "
-                "atpg.incremental_sat=false to cut per-worker memory."
-            ) from exc
-        except Exception as exc:
-            log.warning(
-                "atpg   parallel wave error (%s); "
-                "faults absent from results will be treated as UNKNOWN",
-                exc,
-            )
+        for fid, res, slv in wave_results(executor, wave_args):
+            results[int(fid)] = (res, dict(slv))
+            heartbeat.tick(solved_before + len(results))
         return results
 
     terminal = "MAX_ROUNDS"

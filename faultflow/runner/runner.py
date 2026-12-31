@@ -57,6 +57,7 @@ from faultflow.db import (
     latest_campaign_id,
     summary,
 )
+from faultflow.db.run_vectors import finished_run
 from faultflow.netlist.cell_names import CellNames
 from faultflow.netlist.design import design_graph, design_names
 from faultflow.netlist.graph import NetlistGraph
@@ -230,7 +231,7 @@ class ScanRun(NamedTuple):
 # schema itself changes: bumped for the multi-bit-PI witness-truncation fix,
 # since ordered_pis()'s PI-naming/cardinality change makes any blocked_patterns
 # row persisted by pre-fix code the wrong length for a post-fix re-solve.
-FAULTFLOW_PIPELINE_VERSION = "pipeline-v2"
+FAULTFLOW_PIPELINE_VERSION = "pipeline-v3"
 
 
 TRANSIENT_NAMES = {
@@ -406,6 +407,24 @@ def _replace_json(path: Path, data: Any) -> None:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _run_vector_set(
+    conn: sqlite3.Connection, run: sqlite3.Row, input_order: list[str]
+) -> VectorSet:
+    """The vectors stored for ``run``, as the ATPG that wrote them returned them."""
+    rows = conn.execute(
+        "SELECT pattern FROM vectors WHERE run_id = ? ORDER BY vector_index",
+        (run["id"],),
+    ).fetchall()
+    return VectorSet(
+        str(run["vector_source"]),
+        input_order,
+        [
+            {name: str(row[0])[i] == "1" for i, name in enumerate(input_order)}
+            for row in rows
+        ],
+    )
 
 
 def _pattern_runs(conn: sqlite3.Connection, campaign_id: int) -> set[int]:
@@ -3809,6 +3828,7 @@ class Runner:
             verify_enabled = False
         verified_outputs: list[dict[str, bool]] | None = None
         raw_vector_count: int | None = None
+        finished: sqlite3.Row | None = None
 
         with self._db() as conn:
             fp = self._fingerprint(netlist)
@@ -3869,32 +3889,48 @@ class Runner:
                 log.info("sim    running progressive ATPG (top=%s) ...", self.cfg.top)
                 run_atpg = run_progressive_native_atpg
                 vector_source = "native_sat_atpg"
-            try:
-                vectors, atpg_stats, run_id, atpg_seconds, fault_sim_seconds = run_atpg(
-                    self.cfg,
-                    netlist,
-                    model_id,
-                    campaign_id=campaign_id,
-                    max_rounds=max_rounds,
-                    target_coverage=target_coverage,
-                )
-            except RuntimeError as exc:
-                # The C++ engine rejects sequential designs on the plain
-                # combinational path (stuck-at and broadside transition alike).
-                # Turn its bare "combinational-only" runtime error into an
-                # actionable one pointing at --scan, instead of leaking a raw
-                # engine message for a very common mistake.
-                if "combinational-only" in str(exc):
-                    raise RunnerError(
-                        "design has sequential elements (flip-flops); "
-                        "combinational sim/ATPG cannot test it. Insert scan "
-                        "(add_scan / ff.py scan) and run with --scan "
-                        "(ff.py sim --scan, or run_atpg -scan in the shell)."
-                    ) from exc
-                raise
             sidecar = self.cfg.intermediate_dir / vector_source
-            atpg_terminal = atpg_stats.terminal_reason
-            if self.cfg.atpg.compaction != "none":
+            with self._db() as conn:
+                finished = finished_run(
+                    conn, campaign_id, compacted=self.cfg.atpg.compaction != "none"
+                )
+                if finished is not None:
+                    # Nothing left to target: the stored run is the answer.
+                    log.info("sim    the campaign is finished; --clean starts over")
+                    vectors = _run_vector_set(
+                        conn, finished, _atpg_pi_names(netlist, self.cfg.top)
+                    )
+                    run_id = int(finished["id"])
+                    atpg_seconds = float(finished["atpg_generation_seconds"])
+                    fault_sim_seconds = float(finished["fault_simulation_seconds"])
+                    atpg_terminal = str(finished["atpg_terminal_reason"])
+                    vector_source = vectors.source
+            if finished is None:
+                try:
+                    vectors, atpg_stats, run_id, atpg_seconds, fault_sim_seconds = run_atpg(
+                        self.cfg,
+                        netlist,
+                        model_id,
+                        campaign_id=campaign_id,
+                        max_rounds=max_rounds,
+                        target_coverage=target_coverage,
+                    )
+                except RuntimeError as exc:
+                    # The C++ engine rejects sequential designs on the plain
+                    # combinational path (stuck-at and broadside transition alike).
+                    # Turn its bare "combinational-only" runtime error into an
+                    # actionable one pointing at --scan, instead of leaking a raw
+                    # engine message for a very common mistake.
+                    if "combinational-only" in str(exc):
+                        raise RunnerError(
+                            "design has sequential elements (flip-flops); "
+                            "combinational sim/ATPG cannot test it. Insert scan "
+                            "(add_scan / ff.py scan) and run with --scan "
+                            "(ff.py sim --scan, or run_atpg -scan in the shell)."
+                        ) from exc
+                    raise
+                atpg_terminal = atpg_stats.terminal_reason
+            if finished is None and self.cfg.atpg.compaction != "none":
                 if transition:
                     # Two-frame reverse-sweep over (launch, capture) pairs.
                     from faultflow.runner.compaction import compact_run_transition
@@ -3977,7 +4013,10 @@ class Runner:
                     self._write_verified_vectors(run_id, vectors, verified_outputs)
 
         total_seconds = time.perf_counter() - total_start
-        self._write_run_timings(run_id, atpg_seconds, fault_sim_seconds, total_seconds)
+        if finished is None:
+            self._write_run_timings(
+                run_id, atpg_seconds, fault_sim_seconds, total_seconds
+            )
         mode = "c++"
 
         with self._db() as conn:

@@ -6,7 +6,6 @@ import sqlite3
 import time
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
-from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from multiprocessing import get_context
 from pathlib import Path
@@ -31,7 +30,9 @@ from faultflow.db import (
     record_sat_outcomes,
     summary,
 )
-from faultflow.runner.parallel_solve import solve_fault_worker
+from faultflow.db.run_vectors import carry_vectors, earlier_vectors
+from faultflow.runner.compaction import _decode
+from faultflow.runner.parallel_solve import wave_results
 from faultflow.runner.pools import shuts_down_pools, tracked
 from faultflow.runner.runner import RunnerError
 from faultflow.testpoint.preflight import PreflightData, run_preflight
@@ -836,6 +837,18 @@ def run_progressive_native_atpg(
         )
         conn.commit()
         run_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        earlier = earlier_vectors(conn, campaign_id)
+    # A resumed campaign keeps its earlier credit, so this run keeps the vectors
+    # that earned it, ahead of its own.
+    carry_vectors(core, effective_db_path, campaign_id, run_id, vector_source, earlier)
+    if earlier:
+        log.info("atpg   resumed: %d earlier vectors carried over", len(earlier))
+    _append_unique_vectors(
+        vectors,
+        seen_patterns,
+        input_order,
+        [_decode(pattern, input_order) for _, pattern in earlier],
+    )
 
     # Escalating SAT tiers (see sat_tiers): each fault starts at the smallest tier
     # and only escalates after it aborts. prior_timeout_count persists across
@@ -1163,34 +1176,10 @@ def run_progressive_native_atpg(
                         for fid in _dispatch_ids
                     ]
                     _wave_started = time.perf_counter()
-                    try:
-                        for _fid, _res, _slv in _executor.map(
-                            solve_fault_worker, _wave_args
-                        ):
-                            _parallel_results[int(_fid)] = (_res, dict(_slv))
-                            _solved_count += 1
-                            _solve_hb.tick(_solved_count)
-                    except BrokenProcessPool as _exc:
-                        # A worker process DIED (typically OOM-killed). The pool
-                        # is permanently broken: swallowing this used to turn
-                        # every remaining fault of every remaining round into a
-                        # silent UNKNOWN and "complete" with garbage coverage.
-                        # Fail loudly with the remedy instead; DB state written
-                        # so far (detections, vectors) is preserved.
-                        _executor.shutdown(wait=False, cancel_futures=True)
-                        raise RunnerError(
-                            "parallel SAT worker process died mid-wave (likely "
-                            "out-of-memory). Progress so far is saved; re-run "
-                            "with fewer workers (atpg.workers) and/or "
-                            "atpg.incremental_sat=false to cut per-worker "
-                            "memory."
-                        ) from _exc
-                    except Exception as _exc:
-                        log.warning(
-                            "atpg   parallel wave error (%s); faults absent from "
-                            "results will be treated as UNKNOWN",
-                            _exc,
-                        )
+                    for _fid, _res, _slv in wave_results(_executor, _wave_args):
+                        _parallel_results[int(_fid)] = (_res, dict(_slv))
+                        _solved_count += 1
+                        _solve_hb.tick(_solved_count)
                     atpg_seconds += time.perf_counter() - _wave_started
             blocked = sorted(rejected_patterns.get(fault_id, set()))
             tier = tier_for(tiers, prior_timeout_count, fault_id)
@@ -1604,6 +1593,21 @@ def run_progressive_transition_atpg(
         )
         conn.commit()
         run_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        earlier = earlier_vectors(conn, campaign_id)
+    # A resumed campaign keeps its earlier credit, so this run keeps the vectors
+    # that earned it, ahead of its own.
+    carry_vectors(core, effective_db_path, campaign_id, run_id, vector_source, earlier)
+    if earlier:
+        log.info("atpg   resumed: %d earlier vectors carried over", len(earlier))
+    _append_unique_pairs(
+        pairs,
+        seen_patterns,
+        input_order,
+        [
+            (_decode(launch, input_order), _decode(capture, input_order))
+            for launch, capture in earlier
+        ],
+    )
 
     # Escalating SAT tiers (see sat_tiers): each fault starts at the smallest tier
     # and only escalates after it aborts. prior_timeout_count persists across
@@ -1808,32 +1812,10 @@ def run_progressive_transition_atpg(
                         for fid in _wave_ids
                     ]
                     _wave_started = time.perf_counter()
-                    try:
-                        for _fid, _res, _slv in _executor.map(
-                            solve_fault_worker, _wave_args
-                        ):
-                            _parallel_results[int(_fid)] = (_res, dict(_slv))
-                            _solved_count += 1
-                            _solve_hb.tick(_solved_count)
-                    except BrokenProcessPool as _exc:
-                        # A worker process DIED (typically OOM-killed). Fail
-                        # loudly with the remedy rather than silently turning
-                        # every remaining fault into UNKNOWN (see the
-                        # matching guard in run_progressive_native_atpg). DB
-                        # state written so far (detections, vectors) is kept.
-                        _executor.shutdown(wait=False, cancel_futures=True)
-                        raise RunnerError(
-                            "parallel SAT worker process died mid-wave (likely "
-                            "out-of-memory). Progress so far is saved; re-run "
-                            "with fewer workers (atpg.workers) to cut "
-                            "per-worker memory."
-                        ) from _exc
-                    except Exception as _exc:
-                        log.warning(
-                            "atpg   parallel wave error (%s); faults absent "
-                            "from results will be treated as UNKNOWN",
-                            _exc,
-                        )
+                    for _fid, _res, _slv in wave_results(_executor, _wave_args):
+                        _parallel_results[int(_fid)] = (_res, dict(_slv))
+                        _solved_count += 1
+                        _solve_hb.tick(_solved_count)
                     atpg_seconds += time.perf_counter() - _wave_started
             blocked = sorted(rejected_patterns.get(fault_id, set()))
             tier = tier_for(tiers, prior_timeout_count, fault_id)
