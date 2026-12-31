@@ -1,9 +1,8 @@
 name: Nix
 
-# Runs the flake's checks — the full Catch2 suite (201/201) and the full
-# tests/python suite — hermetically inside the Nix sandbox. This is the
-# structure that turns `nix flake check` into a real gate once the repo is
-# pushed; nothing here needs the repo to be public.
+# Runs the flake's checks hermetically inside the Nix sandbox: the full Catch2
+# suite, the full tests/python suite (its log lists every skipped test, and why),
+# flake8 and black, and the documentation build.
 #
 # First runs are slow (~15-30 min): faultflow-core + the pinned CaDiCaL 1.7.4
 # compile from source, and the checks synth ISCAS benchmarks with Yosys. To
@@ -21,9 +20,15 @@ on:
 permissions:
   contents: read
 
+# A newer push to a branch or pull request replaces the run of the one before.
+concurrency:
+  group: nix-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   flake-check:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v30

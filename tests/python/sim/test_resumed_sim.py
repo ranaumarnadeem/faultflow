@@ -56,6 +56,7 @@ def _last_run(cfg: Any) -> dict[str, Any]:
 def _missed(cfg: Any, netlist: Path, run: dict[str, Any]) -> set[int]:
     """The credited faults the run's own vectors don't detect, graded from nothing."""
     core = runner_mod._load_core()
+    assert core is not None
     order = runner_mod._atpg_pi_names(netlist, cfg.top)
     with connect(str(cfg.db_path)) as conn:
         left = {
@@ -96,7 +97,9 @@ def test_a_second_sim_reports_the_vectors_of_the_first(
     assert again["vector_count"] == len(again["vectors"]) == first["vector_count"]
     assert again["id"] == first["id"]  # a finished campaign starts no run
     assert f"vectors={first['vector_count']} " in message
-    assert json.loads(cfg.coverage_json_path.read_text())["summary"] == report["summary"]
+    assert (
+        json.loads(cfg.coverage_json_path.read_text())["summary"] == report["summary"]
+    )
     assert not _missed(cfg, C17, again)
 
 
@@ -135,9 +138,7 @@ def test_the_vectors_of_an_interrupted_run_are_carried_too(tmp_path: Path) -> No
             (campaign,),
         )
         run = int(conn.execute("SELECT MAX(id) FROM runs").fetchone()[0])
-        extra = next(
-            p for p in (format(i, "05b") for i in range(32)) if p not in done
-        )
+        extra = next(p for p in (format(i, "05b") for i in range(32)) if p not in done)
         for index, pattern in enumerate([done[0], extra], 1):
             conn.execute(
                 "INSERT INTO vectors(campaign_id, run_id, source, vector_index, "

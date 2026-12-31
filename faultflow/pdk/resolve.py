@@ -246,9 +246,7 @@ def resolve_library(
 
         tmp_map, tmp_report = _tmp_name(cell_map), _tmp_name(report)
         try:
-            cell_map_command(
-                liberty, tmp_map, report=tmp_report, companions=companions
-            )
+            cell_map_command(liberty, tmp_map, report=tmp_report, companions=companions)
             tmp_report.replace(report)
             tmp_map.replace(cell_map)
         finally:

@@ -139,7 +139,9 @@ def test_one_wrong_bit_is_named(
     _write(wrong, where, out)
     code, said = _run(out)
     assert code == 1
-    found = re.findall(r"MISMATCH pattern (\d+) (\w+), cycle \d+, (?:shift 0, )?(\S+): (.*)", said)
+    found = re.findall(
+        r"MISMATCH pattern (\d+) (\w+), cycle \d+, (?:shift 0, )?(\S+): (.*)", said
+    )
     assert [(int(p), phase, name) for p, phase, name, _ in found] == [
         (0, "capture", "any"),
         (last, "unload", "scan_out_1"),

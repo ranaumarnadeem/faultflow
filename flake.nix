@@ -141,10 +141,30 @@
         };
 
         checks = {
-          # doCheck=true in nix/faultflow-core.nix — 201/201 Catch2 tests
-          # pass fully hermetically (confirmed via this exact derivation,
-          # not nix develop). Building it here is the C++ test gate.
-          inherit faultflow-core;
+          # doCheck=true in nix/faultflow-core.nix: building it runs the whole
+          # Catch2 suite, so it is the C++ test gate. The docs build with
+          # warnings as errors, as .github/workflows/docs.yml builds them.
+          inherit faultflow-core docs;
+
+          lint =
+            pkgs.runCommand "faultflow-lint"
+              {
+                nativeBuildInputs = [ pythonDevEnv ];
+                src = lib.fileset.toSource {
+                  root = ./.;
+                  fileset = lib.fileset.unions [
+                    ./.flake8
+                    (lib.fileset.fileFilter (file: file.hasExt "py") ./.)
+                  ];
+                };
+              }
+              ''
+                cd "$src"
+                export HOME="$TMPDIR"
+                flake8 .
+                black --check .
+                touch "$out"
+              '';
 
           python-tests = pkgs.stdenv.mkDerivation {
             pname = "faultflow-python-tests";
@@ -232,12 +252,15 @@
               cp ${faultflow-core}/lib/_faultflow_core*.so .
               # With FAULTFLOW_REQUIRE_WARPTAP=1 a test that needs warptap fails
               # instead of skipping when it can't import it, and with
-              # FAULTFLOW_REQUIRE_BOUNDARY=1 so does a boundary-scan test.
+              # FAULTFLOW_REQUIRE_BOUNDARY=1 so does a boundary-scan test. With
+              # FAULTFLOW_REQUIRE_CORE=1 a core that doesn't load ends the run.
+              # -rs lists each test that skips, and why.
               # Four workers, the CPUs of a GitHub runner. Not -n auto: on a machine
               # with more cores, one worker each could run out of memory (the
               # heaviest tests peak at about 3.5 GB).
               PYTHONPATH=.:${warptap}/src FAULTFLOW_REQUIRE_WARPTAP=1 \
-                FAULTFLOW_REQUIRE_BOUNDARY=1 pytest tests/python -q -n 4 --dist loadfile
+                FAULTFLOW_REQUIRE_BOUNDARY=1 FAULTFLOW_REQUIRE_CORE=1 \
+                pytest tests/python -q -rs -n 4 --dist loadfile
 
               runHook postCheck
             '';

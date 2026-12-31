@@ -42,7 +42,21 @@ def require_cpp_core() -> None:
         pytest.skip("C++ extension _faultflow_core is required")
 
 
+def check_required_core(core: object) -> None:
+    """With FAULTFLOW_REQUIRE_CORE=1 a run without the C++ core ends here: the tests
+    that need it would skip one by one, and the run would pass without them."""
+    if core is None and os.environ.get("FAULTFLOW_REQUIRE_CORE") == "1":
+        raise pytest.UsageError(
+            "FAULTFLOW_REQUIRE_CORE=1, but the C++ extension _faultflow_core "
+            "doesn't load: build it with this Python (cmake --build build)"
+        )
+
+
 def pytest_configure(config):
+    if os.environ.get("FAULTFLOW_REQUIRE_CORE") == "1":
+        from faultflow.runner.runner import _load_core
+
+        check_required_core(_load_core())
     # Under pytest-xdist each worker gets its share of the CPUs for auto grading
     # threads (sim_threads = 0), so N workers don't each start cpu_count - 2.
     # Set here, before any test reads it; ff.py subprocesses inherit it.

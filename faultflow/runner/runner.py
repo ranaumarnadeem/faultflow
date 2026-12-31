@@ -3907,13 +3907,15 @@ class Runner:
                     vector_source = vectors.source
             if finished is None:
                 try:
-                    vectors, atpg_stats, run_id, atpg_seconds, fault_sim_seconds = run_atpg(
-                        self.cfg,
-                        netlist,
-                        model_id,
-                        campaign_id=campaign_id,
-                        max_rounds=max_rounds,
-                        target_coverage=target_coverage,
+                    vectors, atpg_stats, run_id, atpg_seconds, fault_sim_seconds = (
+                        run_atpg(
+                            self.cfg,
+                            netlist,
+                            model_id,
+                            campaign_id=campaign_id,
+                            max_rounds=max_rounds,
+                            target_coverage=target_coverage,
+                        )
                     )
                 except RuntimeError as exc:
                     # The C++ engine rejects sequential designs on the plain
