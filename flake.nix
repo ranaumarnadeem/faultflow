@@ -121,6 +121,46 @@
             sphinx-sitemap
           ])
         );
+
+        # The two simulators cell defect tables are built and checked with
+        # (faultflow/celldefects).
+        spiceTools = [
+          pkgs.ngspice
+          pkgs.xyce
+        ];
+
+        devPackages = [
+          # C++ build toolchain
+          pkgs.cmake
+          pkgs.ninja
+          pkgs.gcc
+          pkgs.sqlitecpp
+          pkgs.sqlite
+          pkgs.python3Packages.pybind11
+          cadical
+
+          # External EDA tools (subprocess, resolved on PATH)
+          pkgs.yosys
+          pkgs.iverilog
+          pkgs.verilator # not wired as a verify_tool today; kept for exploration
+          # Quaigh (optional reference/comparison ATPG) is NOT included here —
+          # it cannot build inside Nix's sandbox (see nix/quaigh.nix). Get it
+          # with `cargo install quaigh` outside Nix if you need [atpg] tool =
+          # quaigh; nl2bench isn't packaged either (see the same file).
+
+          # Python control plane + dev + docs tooling
+          pythonDevEnv
+
+          pkgs.git
+        ];
+
+        devHook = ''
+          echo "faultflow dev shell"
+          echo "  build:  cmake -S . -B build -G Ninja && cmake --build build"
+          echo "  test:   ctest --test-dir build --output-on-failure"
+          echo "  run:    PYTHONPATH=. python3 ff.py init --top c17 -c config.ofs"
+          echo "  docs:   cd docs && sphinx-build -b html . _build/html"
+        '';
       in
       {
         packages = {
@@ -151,6 +191,45 @@
           # Catch2 suite, so it is the C++ test gate. The docs build with
           # warnings as errors, as .github/workflows/docs.yml builds them.
           inherit faultflow-core docs;
+
+          # The toy cells' tables, built for real on both simulators. Its own check, so
+          # that the main one doesn't download Xyce.
+          cell-defects = pkgs.stdenv.mkDerivation {
+            pname = "faultflow-cell-defects-tests";
+            inherit version;
+
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./ff.py
+                ./faultflow
+                ./VERSION
+                ./cells
+                ./schemas
+                ./tests/python/conftest.py
+                ./tests/python/celldefects
+              ];
+            };
+
+            nativeBuildInputs = [ pythonDevEnv ] ++ spiceTools;
+            dontConfigure = true;
+            dontBuild = true;
+
+            doCheck = true;
+            checkPhase = ''
+              runHook preCheck
+              cp ${faultflow-core}/lib/_faultflow_core*.so .
+              export HOME=$TMPDIR
+              PYTHONPATH=. FAULTFLOW_REQUIRE_CORE=1 FAULTFLOW_REQUIRE_SPICE=1 \
+                pytest tests/python/celldefects -q -rs -n 4
+              runHook postCheck
+            '';
+
+            installPhase = ''
+              mkdir -p "$out"
+              touch "$out/ok"
+            '';
+          };
 
           python-tests = pkgs.stdenv.mkDerivation {
             pname = "faultflow-python-tests";
@@ -230,38 +309,16 @@
         };
 
         devShells.default = pkgs.mkShell {
-          packages = [
-            # C++ build toolchain
-            pkgs.cmake
-            pkgs.ninja
-            pkgs.gcc
-            pkgs.sqlitecpp
-            pkgs.sqlite
-            pkgs.python3Packages.pybind11
-            cadical
+          packages = devPackages;
+          shellHook = devHook;
+        };
 
-            # External EDA tools (subprocess, resolved on PATH)
-            pkgs.yosys
-            pkgs.iverilog
-            pkgs.verilator # not wired as a verify_tool today; kept for exploration
-            # Quaigh (optional reference/comparison ATPG) is NOT included here —
-            # it cannot build inside Nix's sandbox (see nix/quaigh.nix). Get it
-            # with `cargo install quaigh` outside Nix if you need [atpg] tool =
-            # quaigh; nl2bench isn't packaged either (see the same file).
-
-            # Python control plane + dev + docs tooling
-            pythonDevEnv
-
-            pkgs.git
-          ];
-
-          shellHook = ''
-            echo "faultflow dev shell"
-            echo "  build:  cmake -S . -B build -G Ninja && cmake --build build"
-            echo "  test:   ctest --test-dir build --output-on-failure"
-            echo "  run:    PYTHONPATH=. python3 ff.py init --top c17 -c config.ofs"
-            echo "  docs:   cd docs && sphinx-build -b html . _build/html"
-          '';
+        # The default shell and the simulators that build cell defect tables. Apart,
+        # because Xyce brings over 1 GB. IHP's cells also need OpenVAF, which
+        # nixpkgs doesn't have: FAULTFLOW_OPENVAF names one.
+        devShells.celldefects = pkgs.mkShell {
+          packages = devPackages ++ spiceTools;
+          shellHook = devHook;
         };
       }
     );
