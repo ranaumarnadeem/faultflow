@@ -736,6 +736,22 @@ class WrapConfig:
 
 
 @dataclass(frozen=True)
+class ToolsConfig:
+    """The programs to run, by path; empty: the one on PATH (external_tools)."""
+
+    yosys: str = ""
+    iverilog: str = ""
+    vvp: str = ""
+    opentest: str = ""
+    autombist: str = ""
+    nl2bench: str = ""
+    quaigh: str = ""
+    ngspice: str = ""
+    xyce: str = ""
+    openvaf: str = ""
+
+
+@dataclass(frozen=True)
 class TestpointConfig:
     opentest: Path = Path("opentest")
     metric: str = "scoap"
@@ -780,6 +796,7 @@ class FaultflowConfig:
     # them out of the model and their nets excluded (Policy 1/3).
     unknown_cells: tuple[str, ...] = ()
     testpoint: TestpointConfig = TestpointConfig()
+    tools: ToolsConfig = ToolsConfig()
     # IEEE 1500 wrapper test mode: "functional" | "intest" | "extest". INTEST and
     # EXTEST hold the wrapper's mode pins in a scan test of the wrapped block
     # (faultflow.wrap), so they are distinct runs (part of the fingerprint).
@@ -1142,6 +1159,13 @@ def _parse_wrap(parser: ConfigParser) -> WrapConfig:
     )
 
 
+def _parse_tools(parser: ConfigParser) -> ToolsConfig:
+    names = [f.name for f in fields(ToolsConfig)]
+    return ToolsConfig(
+        **{n: parser.get("tools", n, fallback="").strip() for n in names}
+    )
+
+
 def _parse_testpoint(parser: ConfigParser) -> TestpointConfig:
     return TestpointConfig(
         opentest=Path(parser.get("testpoint", "opentest", fallback="opentest")),
@@ -1423,6 +1447,8 @@ CONFIG_KEYS: dict[str, frozenset[str]] = {
         "clocks": "ports off groups test_mhz functional_mhz",
         "blackbox": "instances output_value",
         "testpoint": "opentest metric threshold max_points",
+        "tools": "yosys iverilog vvp opentest autombist nl2bench quaigh ngspice "
+        "xyce openvaf",
         "testmode": "mode",
         "wrap": "enabled clock intest_pin extest_pin exclude control "
         "extest_instruction wir_reset",
@@ -1537,6 +1563,7 @@ OPTION_SECTIONS: dict[str, Callable[[ConfigParser], Any]] = {
     "jtag": _parse_jtag,
     "wsp": _parse_wsp,
     "testpoint": _parse_testpoint,
+    "tools": _parse_tools,
     "clocks": _parse_clock_speeds,
 }
 # The options of [clocks] that OPTION_SECTIONS reads; the others are add_clock's.
@@ -1773,6 +1800,7 @@ def _build_config(parser: ConfigParser, cfg_path: Path, top: str) -> FaultflowCo
         blackbox_instances=blackbox_instances,
         blackbox_output_values=blackbox_output_values,
         testpoint=_parse_testpoint(parser),
+        tools=_parse_tools(parser),
         test_mode=test_mode,
         wrap=_parse_wrap(parser),
         autombist_manifest=_autombist_manifest(parser),

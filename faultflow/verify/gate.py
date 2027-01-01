@@ -2,11 +2,10 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-from faultflow.external_tools import run_tool
+from faultflow.external_tools import need_tool, run_tool
 from faultflow.atpg import VectorSet
 
 
@@ -301,12 +300,8 @@ class IverilogVerifier:
         vectors: VectorSet,
         sequential_steps: list[list[SequentialStep]] | None = None,
     ) -> VerificationResult:
-        iverilog = shutil.which("iverilog")
-        if iverilog is None:
-            raise VerificationError("verification requires iverilog on PATH")
-        vvp_tool = shutil.which("vvp")
-        if vvp_tool is None:
-            raise VerificationError("verification requires vvp on PATH")
+        iverilog = need_tool("iverilog", "verification")
+        vvp_tool = need_tool("vvp", "verification")
         if not self.gate_verilog.exists():
             raise VerificationError(f"missing gate Verilog: {self.gate_verilog}")
         if not self.verilog_models:

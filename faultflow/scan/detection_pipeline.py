@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-import shutil
 import sqlite3
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -108,7 +107,11 @@ from faultflow.scan.x_mask import (
     unmarked_unknown_ties,
     x_source_nets,
 )
-from faultflow.testpoint.preflight import PreflightData, run_preflight
+from faultflow.testpoint.preflight import (
+    PreflightData,
+    preflight_tool,
+    run_preflight,
+)
 from faultflow.wrap.sides import decoupled, tap_boundary_sites
 from faultflow.wrap.wsp import wsp_sites
 
@@ -3515,12 +3518,12 @@ def run_progressive_scan_atpg(
     # so the smallest tier is skipped -- these faults are likely hard and waste
     # the smallest budget. Ordering only: a reconvergent stem is no
     # redundancy proof (its faults, and each branch's, can be testable), so every
-    # verdict still comes from SAT. Falls back silently if opentest is not on
-    # PATH or the preflight subprocess fails.
+    # verdict still comes from SAT. Skipped, with a warning, without opentest;
+    # silently if its subprocess fails.
     _preflight: PreflightData | None = None
     _reconv_ids: frozenset[int] = frozenset()
     if cfg.atpg.preflight and not transition:
-        _opentest_bin = shutil.which("opentest") or shutil.which("opentest-cli")
+        _opentest_bin = preflight_tool()
         if _opentest_bin:
             _lib = str(cfg.cell_lib).lower()
             _tech = cfg.atpg.preflight_tech or (

@@ -255,9 +255,10 @@ def test_compute_rescued_zero_when_none() -> None:
 
 
 def test_insert_test_points_raises_if_binary_missing(tmp_path: Path) -> None:
+    from faultflow.external_tools import ToolMissing
     from faultflow.testpoint.opentest_driver import insert_test_points
 
-    with pytest.raises(FileNotFoundError, match="opentest"):
+    with pytest.raises(ToolMissing, match="opentest"):
         insert_test_points(
             "/nonexistent/opentest",
             input_netlist=tmp_path / "in.json",

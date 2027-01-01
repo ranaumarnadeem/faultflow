@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import shutil
 import sqlite3
 import time
 from collections.abc import Callable
@@ -35,7 +34,11 @@ from faultflow.runner.compaction import _decode
 from faultflow.runner.parallel_solve import wave_results
 from faultflow.runner.pools import shuts_down_pools, tracked
 from faultflow.runner.runner import RunnerError
-from faultflow.testpoint.preflight import PreflightData, run_preflight
+from faultflow.testpoint.preflight import (
+    PreflightData,
+    preflight_tool,
+    run_preflight,
+)
 
 log = logging.getLogger(__name__)
 
@@ -899,11 +902,11 @@ def run_progressive_native_atpg(
     # site faults sorted last + tier bumped to skip the smallest SAT tier.
     # Ordering only: a reconvergent stem is no redundancy proof (its faults, and
     # each branch's, can be testable), so every verdict still comes from SAT.
-    # Falls back silently if opentest is not on PATH.
+    # Without opentest it is skipped, with a warning.
     _preflight: PreflightData | None = None
     _reconv_fault_ids: frozenset[int] = frozenset()
     if cfg.atpg.preflight:
-        _opentest_bin = shutil.which("opentest") or shutil.which("opentest-cli")
+        _opentest_bin = preflight_tool()
         if _opentest_bin:
             _lib = str(cfg.cell_lib).lower()
             _tech = cfg.atpg.preflight_tech or (

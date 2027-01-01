@@ -11,12 +11,11 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import tempfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from faultflow.external_tools import run_tool
+from faultflow.external_tools import need_tool, run_tool
 from faultflow.config import FaultflowConfig
 from faultflow.jtag.grade import driven_columns
 from faultflow.jtag.program import TckProgram
@@ -270,8 +269,7 @@ def play_on_gate_level(
     """The testbench's output for ``program`` on ``netlist``; ``sources`` are further
     Verilog files (a memory's model, in place of its stub)."""
     for tool in ("iverilog", "vvp"):
-        if shutil.which(tool) is None:
-            raise JtagVerifyError(f"--verify needs {tool} on PATH")
+        need_tool(tool, "--verify")
     rows = _rows(program, setup)
     with tempfile.TemporaryDirectory(prefix="faultflow-jtag-verify-") as tmp:
         work = Path(tmp)

@@ -24,7 +24,7 @@ from typing import (
     TypeVar,
 )
 
-from faultflow.external_tools import ToolError, run_tool
+from faultflow.external_tools import ToolError, find_tool, need_tool, run_tool
 from faultflow.atpg import (
     PatternError,
     VectorSet,
@@ -3290,12 +3290,13 @@ class Runner:
 
         bench = self.cfg.intermediate_dir / f"{self.cfg.top}.bench"
         nl2bench = Path("venv/bin/nl2bench")
-        tool = str(nl2bench) if nl2bench.exists() else shutil.which("nl2bench")
-        if tool is None:
-            raise RunnerError(
-                "BENCH generation requires nl2bench. "
-                "Install it in venv/bin/nl2bench or on PATH."
-            )
+        tool = find_tool("nl2bench")
+        if tool is None and nl2bench.exists():
+            tool = str(nl2bench)
+        try:
+            tool = tool or need_tool("nl2bench", "BENCH generation")
+        except ToolError as exc:  # optional, as Quaigh is: see _run_quaigh
+            raise RunnerError(str(exc)) from exc
         cmd = [tool]
         cmd.extend(["-o", str(bench), "-l", str(self.cfg.liberty), str(gate_v)])
         proc = run_tool(cmd, merge_stderr=True)

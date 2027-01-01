@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 from faultflow.scan.errors import ScanError
+from faultflow.external_tools import need_tool
 from faultflow.yosys import run_yosys
 
 
@@ -20,9 +20,7 @@ def run_scan_techmap(
     log_path: Path,
     script_path: Path,
 ) -> Path:
-    yosys = shutil.which("yosys")
-    if yosys is None:
-        raise ScanError("scan techmap requires yosys on PATH")
+    yosys = need_tool("yosys", "scan techmap")
     if not generic_json.exists():
         raise ScanError(f"missing generic scanned JSON: {generic_json}")
     if not techmap_verilog.exists():
@@ -58,9 +56,7 @@ def run_scan_techmap_json(
     script_path: Path,
 ) -> Path:
     """Techmap generic scan JSON to Sky130 cells and emit JSON for equivalence sim."""
-    yosys = shutil.which("yosys")
-    if yosys is None:
-        raise ScanError("scan techmap requires yosys on PATH")
+    yosys = need_tool("yosys", "scan techmap")
     if not generic_json.exists():
         raise ScanError(f"missing generic scanned JSON: {generic_json}")
     if not techmap_verilog.exists():
@@ -95,9 +91,7 @@ def json_to_verilog(
     script_path: Path,
 ) -> Path:
     """Write a JSON netlist of library cells as gate-level Verilog."""
-    yosys = shutil.which("yosys")
-    if yosys is None:
-        raise ScanError("writing Verilog requires yosys on PATH")
+    yosys = need_tool("yosys", "writing Verilog")
     if not netlist_json.exists():
         raise ScanError(f"missing JSON netlist: {netlist_json}")
     output_verilog.parent.mkdir(parents=True, exist_ok=True)
@@ -136,9 +130,7 @@ def verilog_to_json(
     up selected for the cell body regardless of macro state, referencing a UDP
     type that was never defined.
     """
-    yosys = shutil.which("yosys")
-    if yosys is None:
-        raise ScanError("verilog import requires yosys on PATH")
+    yosys = need_tool("yosys", "verilog import")
     if not verilog.exists():
         raise ScanError(f"missing verilog netlist: {verilog}")
 

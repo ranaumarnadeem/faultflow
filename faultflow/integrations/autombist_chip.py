@@ -50,7 +50,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -68,6 +67,7 @@ from faultflow.integrations.autombist import (
     load_instance_manifest,
     read_json_object,
 )
+from faultflow.external_tools import need_tool
 from faultflow.yosys import run_yosys
 
 CHIP_FORMAT = "autombist-chip"
@@ -206,9 +206,7 @@ def _check_sha256(
 
 def _yosys(script_lines: list[str], tmp: Path, what: str) -> None:
     """Run Yosys on a script; AutombistChipError naming `what` if it fails."""
-    yosys = shutil.which("yosys")
-    if yosys is None:
-        raise AutombistChipError(f"{what} needs yosys")
+    yosys = need_tool("yosys", what)
     script = tmp / "script.ys"
     script.write_text("\n".join(script_lines) + "\n", encoding="utf-8")
     proc = run_yosys([yosys, "-q", "-s", str(script)])

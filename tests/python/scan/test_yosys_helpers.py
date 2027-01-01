@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from faultflow.external_tools import ToolMissing
 from faultflow.scan import ScanError, stitch_scan_json, write_scan_techmap
 from faultflow.scan.yosys import run_scan_techmap_json
 
@@ -58,11 +59,9 @@ def _write_json(path: Path, data: dict[str, object]) -> Path:
 def test_run_scan_techmap_json_requires_yosys_on_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import faultflow.scan.yosys as yosys_mod
+    monkeypatch.setattr("shutil.which", lambda _name: None)
 
-    monkeypatch.setattr(yosys_mod.shutil, "which", lambda _name: None)
-
-    with pytest.raises(ScanError, match="requires yosys on PATH"):
+    with pytest.raises(ToolMissing, match="requires yosys on PATH"):
         run_scan_techmap_json(
             generic_json=tmp_path / "missing.json",
             techmap_verilog=tmp_path / "missing.v",

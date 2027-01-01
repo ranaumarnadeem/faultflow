@@ -7,6 +7,7 @@ import pytest
 
 import faultflow.cli as cli_mod
 import faultflow.runner.runner as runner_mod
+from faultflow.external_tools import ToolMissing
 from faultflow.atpg import (
     PatternError,
     VectorSet,
@@ -261,7 +262,7 @@ def test_iverilog_missing_tool_fails_cleanly(
         verilog_models=[tmp_path / "models.v"],
     )
 
-    with pytest.raises(VerificationError, match="iverilog"):
+    with pytest.raises(ToolMissing, match="iverilog"):
         verifier.run(["a"], ["y"], VectorSet("demo.test", ["a"], [{"a": True}]))
 
 

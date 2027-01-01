@@ -14,15 +14,20 @@ import os
 import subprocess
 from typing import Sequence
 
-from faultflow.external_tools import run_tool
+from faultflow.external_tools import locate, run_tool
 
 # Wider than Linux's longest path (4096) and the command around it.
 _COLUMNS = "10000"
 
 
 def yosys_env() -> dict[str, str]:
-    """This process's environment, for a command that is Yosys or runs it."""
-    return {**os.environ, "COLUMNS": _COLUMNS}
+    """This process's environment, for a command that is Yosys or runs it: a Yosys a
+    setting names comes first on its PATH."""
+    env = {**os.environ, "COLUMNS": _COLUMNS}
+    path, source = locate("yosys")
+    if path is not None and source != "PATH":
+        env["PATH"] = f"{os.path.dirname(path)}{os.pathsep}{env.get('PATH', '')}"
+    return env
 
 
 def run_yosys(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:

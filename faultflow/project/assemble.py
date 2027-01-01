@@ -33,12 +33,12 @@ strings): the block it came from and its name there.
 from __future__ import annotations
 
 import itertools
-import shutil
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from faultflow.pdk.synth import DELETE_LIBERTY_CELLS, LibraryArg, SynthLibrary
+from faultflow.external_tools import need_tool
 from faultflow.yosys import run_yosys
 
 _TOP_ATTRS = ("1", "00000000000000000000000000000001", 1, True)
@@ -669,9 +669,7 @@ def assemble_soc(
     (faultflow.pdk.synth), or a Liberty path: the glue may instantiate their cells.
     """
     library = SynthLibrary.of(liberty)
-    yosys = shutil.which("yosys")
-    if yosys is None:
-        raise AssembleError("SoC assembly requires yosys on PATH")
+    yosys = need_tool("yosys", "SoC assembly")
     if not soc_rtl.exists():
         raise AssembleError(f"missing SoC glue RTL: {soc_rtl}")
     for path in (library.liberty, *library.cell_files):

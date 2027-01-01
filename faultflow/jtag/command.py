@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from faultflow.external_tools import need_tool
 from faultflow.config import FaultflowConfig, JtagConfig
 from faultflow.jtag.grade import (
     FaultRow,
@@ -553,6 +554,9 @@ def run_jtag(
     from faultflow.runner.runner import _load_core
     from faultflow.scan.cell_map import resolve_scan_cell_map
 
+    if verify:
+        for tool in ("iverilog", "vvp"):
+            need_tool(tool, "--verify")
     if cfg.fault_model.model != "stuck_at":
         raise JtagError(
             "ff.py jtag grades stuck-at faults only; fault_model is "

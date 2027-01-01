@@ -52,13 +52,12 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from faultflow.external_tools import run_tool
+from faultflow.external_tools import need_tool, run_tool
 from faultflow.config import ConfigError, JtagConfig
 from faultflow.pdk.synth import DELETE_LIBERTY_CELLS, LibraryArg, SynthLibrary
 from faultflow.project.assemble import AssembleError, block_stub_verilog, compose_soc
@@ -808,9 +807,7 @@ def _run_yosys(
     script_path: Path,
     error_message: str = "autoMBIST synthesis failed",
 ) -> None:
-    yosys = shutil.which("yosys")
-    if yosys is None:
-        raise AssembleError("autoMBIST synthesis requires yosys on PATH")
+    yosys = need_tool("yosys", "autoMBIST synthesis")
     script_path.parent.mkdir(parents=True, exist_ok=True)
     script_path.write_text("\n".join(script_lines) + "\n", encoding="utf-8")
     proc = run_yosys([yosys, "-Q", "-s", str(script_path)])

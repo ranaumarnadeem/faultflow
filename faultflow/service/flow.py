@@ -6,7 +6,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import shutil
 from typing import Any, Callable
 
 from faultflow.config import FaultflowConfig
@@ -16,6 +15,7 @@ from faultflow.db import (
     latest_campaign_id,
     summary,
 )
+from faultflow.external_tools import configured, need_tool, set_tool_paths
 from faultflow.netlist.show import look
 from faultflow.diagnosis.command import run as run_diagnosis
 from faultflow.patterns.command import run as run_patterns
@@ -44,6 +44,12 @@ from faultflow.service.models import (
 from faultflow.yosys import run_yosys
 
 log = logging.getLogger(__name__)
+
+
+def _needs_for_netlist(cfg: FaultflowConfig, what: str) -> None:
+    """Yosys, if the design is still Verilog: asked for before any work is done."""
+    if cfg.netlist.suffix in {".v", ".sv"} and cfg.netlist.exists():
+        need_tool("yosys", what)
 
 
 class ArtifactPolicy(str, Enum):
@@ -134,6 +140,7 @@ class FlowService:
                 synthesized=False,
                 reason="already_synthesized",
             )
+        _needs_for_netlist(cfg, "synthesis")
         path = self._runner(cfg).synth()
         return SynthesisResult(
             "synth",
@@ -151,6 +158,12 @@ class FlowService:
             kwargs["run_techmap"] = False
             kwargs["generic_json_path"] = self.scan_generic_json_path(cfg)
             kwargs["scan_report_path"] = cfg.intermediate_dir / "scan.rpt"
+        techmap = kwargs.get("run_techmap")
+        if techmap is None:
+            techmap = cfg.scan.run_techmap
+        if techmap and not kwargs.get("dry_run"):
+            need_tool("yosys", "scan techmap")
+        _needs_for_netlist(cfg, "scan insertion")
         message = str(self._runner(cfg).scan(**kwargs))
         return ScanInsertionResult("scan", cfg.top, message)
 
@@ -185,16 +198,19 @@ class FlowService:
         )
 
     def regenerate_scan_techmap(self, cfg: FaultflowConfig) -> OperationResult:
+        need_tool("yosys", "scan techmap")
         log.info("techmap  start  top=%s", cfg.top)
         message = str(self._runner(cfg).scan_techmap())
         return OperationResult("scan-techmap", cfg.top, message)
 
     def scan_compress(self, cfg: FaultflowConfig) -> OperationResult:
+        need_tool("yosys", "scan compression")
         log.info("compress start  top=%s", cfg.top)
         message = str(self._runner(cfg).scan_compress())
         return OperationResult("scan-compress", cfg.top, message)
 
     def scan_compact(self, cfg: FaultflowConfig) -> OperationResult:
+        need_tool("yosys", "scan compaction")
         log.info("compact  start  top=%s", cfg.top)
         message = str(self._runner(cfg).scan_compact())
         return OperationResult("scan-compact", cfg.top, message)
@@ -279,11 +295,26 @@ class FlowService:
         return OperationResult("write-cnf", cfg.top, message)
 
     def wrap(self, cfg: FaultflowConfig, *, dry_run: bool = False) -> OperationResult:
+        if not dry_run:
+            need_tool("yosys", "wrapper insertion")
         log.info("wrap   start  top=%s", cfg.top)
         message = str(self._runner(cfg).wrap(dry_run=dry_run))
         return OperationResult("wrap", cfg.top, message)
 
     def run_atpg(self, cfg: FaultflowConfig, **options: object) -> AtpgResult:
+        _needs_for_netlist(cfg, "synthesis")
+        verify = options.get("verify")
+        if verify is None:
+            verify = cfg.simulation.verify
+        # The gate is combinational and two-valued, and skips blackboxes (Runner.sim).
+        if (
+            verify
+            and not options.get("scan")
+            and cfg.simulation.engine != "x"
+            and not cfg.blackbox_instances
+        ):
+            for tool in ("iverilog", "vvp"):
+                need_tool(tool, "verification")
         log.info("sim    start  top=%s", cfg.top)
         message = str(self._runner(cfg).sim(**options))
         scan = bool(options.get("scan", False))
@@ -334,6 +365,8 @@ class FlowService:
                 "NO_BASELINE_CAMPAIGN",
             )
 
+        opentest = need_tool("opentest", "add_tp")
+
         from faultflow.testpoint.versions import TestpointVersionStack, stack_path
 
         stack = TestpointVersionStack.load_or_create(stack_path(cfg.output_dir))
@@ -359,7 +392,7 @@ class FlowService:
 
         try:
             result = insert_test_points(
-                tp_cfg.opentest,
+                opentest,
                 insert_into,
                 tp_netlist,
                 metric=metric or tp_cfg.metric,
@@ -590,11 +623,14 @@ class FlowService:
         from faultflow.reporter.soc import write_soc_report
 
         project = load_soc_project(project_path)
+        base = load_config(project.base_config, project.soc.top)
+        set_tool_paths(configured(base))
+        need_tool("yosys", "SoC assembly")
         log.info("project start  name=%s blocks=%d", project.name, len(project.blocks))
         out_dir = project_output(project)
         scopes = run_soc_project(
             project,
-            load_config(project.base_config, project.soc.top),
+            base,
             run_atpg=self.run_atpg,
             check_scan=self.check_scan,
             compress=self.scan_compress,
@@ -713,9 +749,7 @@ class FlowService:
     def _write_json_verilog(
         self, cfg: FaultflowConfig, source: Path, output: Path
     ) -> Path:
-        yosys = shutil.which("yosys")
-        if yosys is None:
-            raise RuntimeError("write_netlist requires yosys on PATH")
+        yosys = need_tool("yosys", "write_netlist")
         cfg.ensure_workspace()
         output.parent.mkdir(parents=True, exist_ok=True)
         temporary = output.with_suffix(output.suffix + ".tmp")
@@ -749,6 +783,7 @@ class FlowService:
     ) -> NetlistWriteResult:
         if verify and not (scan and techmap):
             raise RuntimeError("write_netlist -verify requires -scan -techmap")
+        need_tool("yosys", "write_netlist")
         if scan:
             if not cfg.scan_manifest_path.exists():
                 raise RuntimeError("scan manifest not found")

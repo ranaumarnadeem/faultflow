@@ -8,7 +8,25 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from faultflow.external_tools import TOOLS, find_tool
+
 log = logging.getLogger(__name__)
+_warned = False
+
+
+def preflight_tool() -> str | None:
+    """OpenTestability's program; without one, None and a warning, once."""
+    global _warned
+    found = find_tool("opentest")
+    if found is None and not _warned:
+        _warned = True
+        log.warning(
+            "atpg   preflight skipped: opentest not found. Only the order faults are "
+            "tried in changes. Install %s, name it (tools.opentest), or turn the "
+            "step off (atpg.preflight false)",
+            TOOLS["opentest"].title,
+        )
+    return found
 
 
 @dataclass(frozen=True)
