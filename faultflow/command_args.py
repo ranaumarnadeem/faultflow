@@ -499,6 +499,85 @@ _LOOK_EXAMPLES = {
 }
 
 
+def farads(text: str) -> float:
+    """``20f``, ``0.02p`` or a plain number of farads."""
+    unit = {"f": 1e-15, "p": 1e-12, "n": 1e-9}.get(text[-1:].lower(), 1.0)
+    value = float(text[:-1] if unit != 1.0 else text) * unit
+    if value < 0:
+        raise ValueError(text)
+    return float(f"{value:.6g}")
+
+
+def _globs(text: str) -> list[str]:
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+CELL_DEFECTS: dict[str, tuple[Flag, ...]] = {
+    "build-cell-defects": (
+        Flag("pdk", "The PDK, as in [design] pdk (default: the design's)"),
+        Flag("library", "Its library, as in [design] std_cell_library"),
+        Flag("pdk-root", "Where the PDK is installed", Path),
+        Flag("corner", "Transistor corner, e.g. tt or ss (default: the typical one)"),
+        Flag("volts", "Supply voltage (default: the library's nominal one)", float),
+        Flag("temp", "Celsius (default: the library's nominal one)", float),
+        Flag("load", "Load on each output (default: 5f)", farads, default=5e-15),
+        Flag("low-below", "Volts read as 0 (default: under 30% of the supply)", float),
+        Flag("high-above", "Volts read as 1 (default: over 70% of the supply)", float),
+        Flag("short-ohms", "A short's resistance (default: 1)", float, default=1.0),
+        Flag("name", "The spec's name and folder (default: e.g. tt_1v80_25C)"),
+        Flag("cells", "Only these cells: globs, comma-separated", _globs),
+        Flag("smallest", "Only each function's smallest size", switch=True),
+        Flag(
+            "simulator",
+            "What builds the tables (default: ngspice)",
+            choices=("ngspice", "xyce"),
+            default="ngspice",
+        ),
+        Flag(
+            "check-with",
+            "What builds them again to compare (default: the other one)",
+            choices=("ngspice", "xyce", "none"),
+        ),
+        Flag("workers", "Simulator processes at once (default: 4)", int, default=4),
+        Flag("out", "Folder of the library's specs (default: cell_defects/<library>)"),
+        Flag("rebuild", "Build finished cells again too", switch=True),
+        Flag("netlist", "By hand: the cells' transistor netlist (SPICE)", Path),
+        Flag("models", "By hand: a transistor model file (repeatable)", many=True),
+        Flag("model-corner", "By hand: the .lib section of the models to read"),
+        Flag("cell-map", "By hand: the library's cell map", Path),
+    ),
+    "check-cell-defects": (
+        Flag("folder", "A spec's folder of tables", Path, positional=True),
+    ),
+    "list-cell-defects": (
+        Flag(
+            "folder",
+            "Where to look (default: cell_defects)",
+            Path,
+            positional=True,
+            optional=True,
+        ),
+    ),
+    "compare-cell-defects": (
+        Flag("a", "A spec's folder of tables", Path, positional=True),
+        Flag("b", "Another", Path, positional=True),
+    ),
+}
+FLAGS.update(CELL_DEFECTS)
+CELL_DEFECTS_HELP = {
+    "build-cell-defects": "Build, or continue, a library's cell defect tables",
+    "check-cell-defects": "Check a folder of cell defect tables is whole",
+    "list-cell-defects": "List the cell defect tables there are",
+    "compare-cell-defects": "Compare the rows of two folders of tables",
+}
+# Commands the Tcl shell calls something else.
+_TCL_NAMES = {"list-cell-defects": "report_cell_defects"}
+
+
+def tcl_name(command: str) -> str:
+    return _TCL_NAMES.get(command, command.replace("-", "_"))
+
+
 def look_example(command: str) -> str:
     """A Tcl command of :data:`LOOK`, as its help shows it."""
     return f"{command.replace('-', '_')} {_LOOK_EXAMPLES[command]}"
@@ -562,9 +641,7 @@ class _TclParser(argparse.ArgumentParser):
 
 
 def _tcl_parser(command: str) -> argparse.ArgumentParser:
-    parser = _TclParser(
-        prog=command.replace("-", "_"), add_help=False, allow_abbrev=False
-    )
+    parser = _TclParser(prog=tcl_name(command), add_help=False, allow_abbrev=False)
     add_flags(parser, command, tcl=True)
     return parser
 
@@ -578,6 +655,12 @@ def tcl_usage(command: str) -> str:
     """A Tcl command's usage line, for its help."""
     usage = _tcl_parser(command).format_usage()
     return " ".join(usage.removeprefix("usage:").split())
+
+
+def flag_help(command: str) -> str:
+    """What each flag of a Tcl command does, for its help."""
+    flags = (*OPTION_FLAGS.get(command, ()), *FLAGS.get(command, ()))
+    return " ".join(f"-{flag.dest}: {flag.help}." for flag in flags)
 
 
 def tap_spec(args: argparse.Namespace) -> dict[str, Any]:

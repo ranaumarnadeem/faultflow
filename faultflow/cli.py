@@ -8,11 +8,19 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from faultflow.external_tools import (
+    check_tools,
+    configured,
+    need_tool,
+    set_tool_paths,
+)
 from faultflow.command_args import (
     LOOK,
     LOOK_HELP,
     PATTERNS,
     PATTERNS_HELP,
+    CELL_DEFECTS,
+    CELL_DEFECTS_HELP,
     DIAGNOSIS,
     WAVES,
     DIAGNOSIS_HELP,
@@ -783,6 +791,15 @@ def _parser() -> argparse.ArgumentParser:
             "-c", "--config", default="config.ofs", help="Config file to edit"
         )
 
+    tools = sub.add_parser(
+        "check-tools",
+        help="List the outside programs FaultFlow runs: where each is, its version, "
+        "and what needs it",
+    )
+    tools.add_argument(
+        "-c", "--config", type=Path, help="Config whose [tools] to use, if any"
+    )
+
     synth = sub.add_parser(
         "synth",
         help="Synthesize the design onto its library (other commands do it "
@@ -842,6 +859,18 @@ def _parser() -> argparse.ArgumentParser:
         looking = sub.add_parser(name, help=what)
         add_common(looking)
         add_flags(looking, name)
+
+    for name, what in CELL_DEFECTS_HELP.items():
+        defects = sub.add_parser(name, help=what)
+        add_flags(defects, name)
+        if name == "build-cell-defects":
+            defects.add_argument(
+                "-c",
+                "--config",
+                type=Path,
+                help="Config whose [design] names the library, and [tools] the "
+                "simulators",
+            )
 
     reject_tp = sub.add_parser("reject-tp", help="Drop the last add-tp")
     add_common(reject_tp)
@@ -1064,8 +1093,26 @@ def main(argv: list[str] | None = None) -> int:
 
             print(edit_project(args.command, args))
             return 0
+        if args.command == "check-tools":
+            if args.config is not None:
+                # No design is loaded: any top will do to read the file's [tools].
+                set_tool_paths(configured(load_config(args.config, "-")))
+            text, good = check_tools()
+            print(text)
+            return 0 if good else 1
+        if args.command in CELL_DEFECTS:
+            from faultflow.celldefects.command import Defaults, run
+
+            defaults = Defaults()
+            if getattr(args, "config", None) is not None:
+                about = load_config(args.config, "-")
+                set_tool_paths(configured(about))
+                defaults = Defaults(about.pdk, about.std_cell_library, about.pdk_root)
+            print(run(args.command, args, defaults))
+            return 0
         overrides = _overrides(args.options)
         cfg = load_config(Path(args.config), args.top, overrides)
+        set_tool_paths(configured(cfg))
         service = FlowService(runner_factory=Runner)
         if args.command == "init":
             print(service.initialize(cfg).message)
@@ -1240,6 +1287,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "check-cells":
             return _handle_check_cells(args, cfg)
         elif args.command == "add-tp":
+            # Before the netlist is synthesized; without a campaign, that is the error.
+            if cfg.db_path.exists():
+                need_tool("opentest", "add-tp")
             comparison, netlist = service.add_test_points(
                 cfg,
                 Runner(cfg).find_netlist(),

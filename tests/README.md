@@ -49,6 +49,7 @@ These turn a missing part into a failure, for a run that is meant to have it:
 | `cpp/fixtures`, `cpp/helpers`, `fixtures` | Small hand-made netlists, and helpers |
 | `python/atpg` | The ATPG loops, worker processes, compaction, limits |
 | `python/cli` | Commands, the Tcl shell, configs |
+| `python/celldefects` | Cell defect tables: a toy library built on ngspice and Xyce |
 | `python/diagnosis` | Finding the fault behind a fail log |
 | `python/integrations` | autoMBIST manifests |
 | `python/jtag` | The TAP's integrity program, boundary scan, grading at TDO |

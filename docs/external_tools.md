@@ -2,7 +2,8 @@
 
 faultflow is a standalone tool, but it integrates with a small set of external EDA
 programs. Some are in the critical path; others are optional or reserved for the
-future. Tools are resolved on your `PATH` (a couple have configurable paths).
+future. Tools are resolved on your `PATH`, or where
+[`[tools]`](user_guide/configuration.md#tools) says; `ff.py check-tools` lists them.
 
 ## In the flow today
 
@@ -37,6 +38,14 @@ When `[simulation] verify = true`, [Icarus Verilog](https://steveicarus.github.i
 cell models and a generated testbench, then checks the faultflow-generated vectors
 against golden outputs. This is an independent correctness gate on the simulation, off by
 default. Configured with `verify_tool = iverilog` and `verilog_models`.
+
+### ngspice and Xyce — cell defect tables
+
+[ngspice](https://ngspice.sourceforge.io/) builds the
+[cell defect tables](user_guide/cell_defects.md) and [Xyce](https://xyce.sandia.gov/) builds
+them again to compare. Only building needs them. IHP's cells also need
+[OpenVAF](https://github.com/arpadbuermen/OpenVAF), which compiles their transistor model
+for ngspice. `nix develop .#celldefects` has both simulators.
 
 ### OpenTestability — test-point insertion
 

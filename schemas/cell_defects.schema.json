@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FaultFlow cell defect tables, format 1",
+  "description": "index.json is $defs/index, each cell's file $defs/cell.",
+  "$defs": {
+    "index": {
+      "type": "object",
+      "required": ["format", "provenance", "library", "cells", "skipped", "failed"],
+      "properties": {
+        "format": {"type": "string", "pattern": "^[0-9]+-[0-9]+-[0-9]+$"},
+        "provenance": {
+          "type": "object",
+          "required": [
+            "method", "defect_source", "pdk", "library", "simulator", "corner", "volts",
+            "celsius", "load_farads", "low_below", "high_above", "short_ohms",
+            "input_driver", "slot_seconds", "models"
+          ],
+          "properties": {
+            "defect_source": {"const": "schematic"},
+            "volts": {"type": "number", "exclusiveMinimum": 0},
+            "celsius": {"type": "number"},
+            "low_below": {"type": "number"},
+            "high_above": {"type": "number"}
+          }
+        },
+        "library": {
+          "description": "Every cell asked for: each is in cells, skipped or failed.",
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "cells": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["file", "sha256", "defects", "rows"],
+            "properties": {
+              "file": {"type": "string"},
+              "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+              "defects": {"type": "integer", "minimum": 0},
+              "rows": {"type": "integer", "minimum": 0},
+              "check": {
+                "description": "Against the second simulator: rows in either table, and in one only.",
+                "type": "object",
+                "required": ["rows", "differ"],
+                "properties": {
+                  "rows": {"type": "integer", "minimum": 0},
+                  "differ": {"type": "integer", "minimum": 0},
+                  "clear": {"type": "integer", "minimum": 0},
+                  "defects": {"type": "array", "items": {"type": "string"}}
+                }
+              }
+            }
+          }
+        },
+        "skipped": {"type": "object", "additionalProperties": {"type": "string"}},
+        "failed": {"type": "object", "additionalProperties": {"type": "string"}},
+        "checked_with": {"type": "string"}
+      }
+    },
+    "cell": {
+      "type": "object",
+      "required": ["cell", "inputs", "outputs", "key", "behaviours"],
+      "properties": {
+        "cell": {"type": "string"},
+        "inputs": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "outputs": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "key": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "behaviours": {
+          "description": "Defects that do the same share one entry.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["defects", "one", "two", "shows", "supply_amps"],
+            "properties": {
+              "defects": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string", "pattern": "^(short|on|off|open):.+$"}
+              },
+              "one": {
+                "type": "array",
+                "items": {"type": "string", "pattern": "^[01]+>[01X-]+[?]?$"}
+              },
+              "two": {
+                "type": "array",
+                "items": {"type": "string", "pattern": "^[01]+,[01]+>[01X-]+[?]?$"}
+              },
+              "shows": {
+                "enum": [
+                  "output", "x_only", "current_only", "depends_on_earlier_state",
+                  "none", "failed"
+                ]
+              },
+              "supply_amps": {"type": "number"},
+              "failed_patterns": {"type": "integer", "minimum": 1}
+            }
+          }
+        }
+      }
+    }
+  }
+}

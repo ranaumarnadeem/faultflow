@@ -110,6 +110,7 @@ user_guide/running_without_shell
 user_guide/hierarchy
 user_guide/testpoints
 user_guide/mbist
+user_guide/cell_defects
 user_guide/outputs
 ```
 

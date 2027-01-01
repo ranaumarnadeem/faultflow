@@ -13,11 +13,15 @@ from rich.text import Text
 from faultflow.command_args import (
     LOOK_HELP,
     PATTERNS_HELP,
+    CELL_DEFECTS_HELP,
     DIAGNOSIS_HELP,
     WAVES_HELP,
+    flag_help,
     look_example,
     tcl_usage,
 )
+
+from faultflow.external_tools import TOOLS
 
 
 @dataclass(frozen=True)
@@ -70,7 +74,7 @@ COMMAND_HELP = {
         "Synthesize loaded Verilog",
         "Runs Yosys for Verilog. For Yosys JSON this validates and returns "
         "already_synthesized.",
-        "A loaded design and selected PDK profile.",
+        "A loaded design and selected PDK profile; Yosys for Verilog.",
         "synth",
     ),
     "add_clock": CommandHelp(
@@ -133,11 +137,10 @@ COMMAND_HELP = {
         "Calls OpenTestability's analyze_and_add_tp on the current netlist, "
         "runs ATPG on the resulting TPI netlist, and prints a Baseline|+TP|Δ "
         "comparison table. The TPI netlist becomes the new current version. "
-        "Use reject_tp to revert. Requires [testpoint] opentest = /path/to/opentest "
-        "in config and a completed sim campaign. "
+        "Use reject_tp to revert. "
         "-m: testability metric (default: scoap). "
         "-t: target threshold (default: 50). -n: max TPs to insert (default: 10).",
-        "sim command must have been run first.",
+        "A completed run_atpg; OpenTestability (set_option tools.opentest).",
         "add_tp\nadd_tp -m scoap -t 60 -n 5",
     ),
     "reject_tp": CommandHelp(
@@ -168,7 +171,7 @@ COMMAND_HELP = {
         "flops run on wrck. The wrapped netlist is saved alongside the source and "
         "becomes the new active design; scan insertion state is cleared. add_scan "
         "then gives the wrapper's flops chains of their own (wbr_si/wbr_so).",
-        "A synthesized Yosys JSON netlist.",
+        "A synthesized Yosys JSON netlist; Yosys.",
         "wrap\n"
         "wrap -clock clk -exclude test_* -o /tmp/core_wrapped.json\n"
         "wrap -control wsp",
@@ -226,7 +229,7 @@ COMMAND_HELP = {
         "a Liberty and a cell map, or a PDK's standard-cell library (and extra "
         "libraries whose cells the design instantiates), as [design] names them.",
         "autoMBIST with its spec flow (generate mbist.yml, add_jtag) reachable via "
-        "-autombist_cmd (or on PATH); for -test_access, warptap importable by "
+        "-autombist_cmd (or on PATH); Yosys; for -test_access, warptap importable by "
         "autoMBIST.",
         "autombist_generate -config mbist.yml -out build -liberty "
         "cells/sky130/sky130_fd_sc_hd__tt_025C_1v80.lib -cell_lib "
@@ -305,7 +308,7 @@ COMMAND_HELP = {
         "every shift and a phase shifter, around the scanned design. What the flags "
         "don't say stays as set_option compression.<key> or the config left it. "
         "run_atpg -scan then generates only loads the decompressor makes.",
-        "A checked scan insertion (check_scan).",
+        "A checked scan insertion (check_scan); Yosys.",
         "scan_compress -channels 4",
     ),
     "scan_compact": CommandHelp(
@@ -316,7 +319,7 @@ COMMAND_HELP = {
         "-channels outputs, around the design (and the decompressor scan_compress "
         "put on). What the flags don't say stays as set_option compaction.<key> or "
         "the config left it.",
-        "A checked scan insertion (check_scan).",
+        "A checked scan insertion (check_scan); Yosys.",
         "scan_compact -channels 4",
     ),
     "shell_coverage": CommandHelp(
@@ -500,7 +503,7 @@ COMMAND_HELP = {
         "the scan coverage (jtag and combined). -verify also replays each program on "
         "the techmapped netlist in Icarus Verilog; -force grades again when an "
         "identical grade is recorded; -export writes the program played.",
-        "A completed scan ATPG run (run_atpg -scan).",
+        "A completed scan ATPG run (run_atpg -scan); Icarus Verilog for -verify.",
         "run_jtag -verify",
     ),
     "run_wsp": CommandHelp(
@@ -549,7 +552,8 @@ COMMAND_HELP = {
         "production coverage. "
         "-export-patterns PATH writes scan pattern JSON, consumed by "
         "write_patterns.",
-        "A synthesized design; scan ATPG additionally requires a fresh scan check.",
+        "A synthesized design; scan ATPG additionally requires a fresh scan check. "
+        "Yosys if the design is still Verilog; Icarus Verilog with simulation.verify.",
         "run_atpg -sa -scan -max 20 -target 95",
     ),
     "status": CommandHelp(
@@ -578,8 +582,8 @@ COMMAND_HELP = {
         "written techmapped netlist against the generic scan design over the scan "
         "vectors and fails if their outputs differ -- catching a broken or drifted "
         "physical-cell binding at write time.",
-        "A synthesized design; scanned writes require add_scan; -verify also "
-        "requires the C++ core and yosys.",
+        "A synthesized design; scanned writes require add_scan; Yosys; -verify also "
+        "requires the C++ core.",
         "write_netlist -scan -techmap -verify",
     ),
     "write_patterns": CommandHelp(
@@ -637,6 +641,62 @@ COMMAND_HELP = {
         "",
         "WORKERS 10",
     ),
+    "build_cell_defects": CommandHelp(
+        "Defect tables",
+        tcl_usage("build-cell-defects"),
+        CELL_DEFECTS_HELP["build-cell-defects"],
+        "Breaks each combinational cell on purpose in SPICE -- shorts, transistors "
+        "always on or off, cut inputs -- and writes which input patterns show each "
+        "defect: JSON, a file per cell. Done once per library and spec (corner, "
+        "voltage, temperature, load), then only read. Without -pdk and -library it is "
+        "the library in use. A build that was stopped goes on where it was; finished "
+        "cells are kept unless the PDK, the spec or the method changed, or -rebuild. "
+        "Each spec has a folder of its own, -name or e.g. tt_1v80_25C. The whole "
+        "library takes hours: -cells picks some, -smallest one size of each. "
+        + flag_help("build-cell-defects"),
+        "A PDK; ngspice, and Xyce to check it (-check_with none leaves that out); "
+        "OpenVAF for IHP's cells.",
+        "build_cell_defects -pdk sky130A -library sky130_fd_sc_hd -cells nand2_1\n"
+        "build_cell_defects -corner ss -volts 1.60 -temp 100 -smallest",
+    ),
+    "check_cell_defects": CommandHelp(
+        "Defect tables",
+        tcl_usage("check-cell-defects"),
+        CELL_DEFECTS_HELP["check-cell-defects"],
+        "Every file against the schema and its checksum, and that each cell of the "
+        "library is built or listed as skipped with a reason. An error if not.",
+        "",
+        "check_cell_defects cell_defects/sky130_fd_sc_hd/tt_1v80_25C",
+    ),
+    "report_cell_defects": CommandHelp(
+        "Defect tables",
+        tcl_usage("list-cell-defects"),
+        CELL_DEFECTS_HELP["list-cell-defects"],
+        "Each spec's conditions, cells, simulator and date, and how many defects show "
+        "at an output, only in the supply current, or not at all.",
+        "",
+        "report_cell_defects",
+    ),
+    "compare_cell_defects": CommandHelp(
+        "Defect tables",
+        tcl_usage("compare-cell-defects"),
+        CELL_DEFECTS_HELP["compare-cell-defects"],
+        "How many rows are in one only, cell by cell with the defects they are of: two "
+        "specs, or a spec and its check-<simulator> folder.",
+        "",
+        "compare_cell_defects cell_defects/sky130_fd_sc_hd/tt_1v80_25C "
+        "cell_defects/sky130_fd_sc_hd/ss_1v60_100C",
+    ),
+    "check_tools": CommandHelp(
+        "Options",
+        "check_tools",
+        "List the outside programs, where each is, and what needs it",
+        "Yosys, Icarus Verilog, OpenTestability and the others: the path FaultFlow "
+        "runs and what named it (a variable, tools.<name> or PATH), its version, and "
+        "for a missing one what needs it and how to install it.",
+        "",
+        "set_option tools.ngspice /opt/ngspice/bin/ngspice\ncheck_tools",
+    ),
     "set_option": CommandHelp(
         "Options",
         "set_option KEY VALUE",
@@ -687,8 +747,13 @@ COMMAND_HELP = {
         " iverilog verification gate; simulation.verify_use_power_pins drives"
         " VPWR/VGND and -DUSE_POWER_PINS for behavioral models that need it."
         " Every key of [scan], [compression], [compaction], [wrap], [jtag], [wsp]"
-        " and [testpoint] is settable too, e.g. scan.hold or jtag.idcode, checked"
-        " as in a config file (docs: Configuration)."
+        " [testpoint] and [tools] is settable too, e.g. scan.hold or jtag.idcode,"
+        " checked as in a config file (docs: Configuration)."
+        " Where a tool is: "
+        + ", ".join(f"tools.{name}" for name in TOOLS)
+        + ". FaultFlow runs the one its environment variable names (FAULTFLOW_YOSYS),"
+        " else the one set here or under [tools] in the config, else the one on PATH;"
+        " a named one that isn't there is an error (check_tools lists them)."
         " NOT settable here, on purpose: fault_model.model/launch are chosen"
         " via `run_atpg -tf broadside|los` instead of set_option, so there is"
         " one mechanism for switching to transition-fault ATPG, not two."
@@ -769,6 +834,7 @@ CATEGORY_ORDER = (
     "Run",
     "Look around",
     "Output",
+    "Defect tables",
     "Options",
     "Session",
     "Shell",

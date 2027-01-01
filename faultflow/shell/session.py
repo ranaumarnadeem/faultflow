@@ -30,6 +30,7 @@ from faultflow.config import (
     with_clock_speed,
     with_options,
 )
+from faultflow.external_tools import check_tools, configured, set_tool_paths
 from faultflow.project.profiles import TechnologyProfile, get_profile
 from faultflow.netlist.graph import NetlistLookupError
 from faultflow.patterns.campaign import PatternError
@@ -100,6 +101,31 @@ class ProjectSession:
         self.scan_nonscan_cells: tuple[str, ...] = ()
         self.scan_holds: tuple[tuple[str, int], ...] = ()
         self.scan_test_access: bool = False
+        self._use_tools()
+
+    def _use_tools(self) -> None:
+        """Run the programs the config and the session's tools.* options name."""
+        set_tool_paths(
+            configured(with_options(self._options_base(), self._flow_options()))
+        )
+
+    def cell_defects(self, command: str, args: argparse.Namespace) -> OperationResult:
+        """A faultflow.celldefects command, on the library in use if none is named."""
+        from faultflow.celldefects.command import Defaults, run
+
+        cfg = self._options_base()
+        pdk, library = cfg.pdk, cfg.std_cell_library
+        if self.profile is not None:
+            name = self.profile.name
+            if name == "sky130":
+                name = "sky130A/sky130_fd_sc_hd"
+            if "/" in name:
+                pdk, library = name.split("+")[0].split("/", 1)
+        message = run(command, args, Defaults(pdk, library, cfg.pdk_root))
+        return OperationResult(command, self.top or "", message)
+
+    def check_tools(self) -> OperationResult:
+        return OperationResult("check_tools", self.top or "", check_tools()[0])
 
     @property
     def checkpoint_path(self) -> Path:
@@ -1126,6 +1152,7 @@ class ProjectSession:
         except ConfigError as exc:
             raise ShellError(str(exc), "CONFIG", "INVALID_VALUE") from exc
         self.options.update(options)
+        self._use_tools()
         if self.top is not None:
             self.checkpoint()
         return OperationResult("set_option", self.top or "", describe_options(options))
@@ -1145,6 +1172,7 @@ class ProjectSession:
 
     def unset_option(self, key: str) -> OperationResult:
         self.options.pop(key, None)
+        self._use_tools()
         if self.top is not None:
             self.checkpoint()
         return OperationResult("unset_option", self.top or "", key)
@@ -1187,6 +1215,7 @@ class ProjectSession:
             bool(data.get("scan_campaign_stale", False)) if resume else False
         )
         self.options = dict(data.get("options", ()))
+        self._use_tools()
         self.declared_clocks = [
             ClockSpec(port=str(row[0]), off_state=int(row[1]))
             for row in data.get("declared_clocks", [])
@@ -1248,6 +1277,7 @@ class ProjectSession:
         self.scan_checked = False
         self.scan_campaign_stale = False
         self.options.clear()
+        self._use_tools()
         self.declared_clocks.clear()
         self.declared_blackbox.clear()
         self.test_mode = "functional"

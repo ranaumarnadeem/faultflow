@@ -320,7 +320,7 @@ JTAG and WSP combined numbers count definite detections only.
 | `pack_orders` | int | `1` | Number of packing orders tried during dynamic compaction |
 | `order_by_cone_size` | bool | `true` | Order faults by ascending structural cone size so the fastest SAT calls run first, incidentally detecting more faults early. Coverage-identical; stuck-at only |
 | `workers` | int | `1` | Parallel SAT worker processes (`1` = serial). Requires a fork-capable OS (Linux/WSL); silently falls back to serial on Windows/spawn platforms. Also settable interactively in the shell with `WORKERS N` |
-| `preflight` | bool | `true` | Run OpenTestability structural reconvergence analysis before ATPG (reconvergent-site faults sorted last and skip the smallest SAT tier). Ordering only: a fault is classified redundant only when SAT proves it UNSAT. Requires the `opentest` binary on `PATH`; falls back silently when unavailable |
+| `preflight` | bool | `true` | Run OpenTestability structural reconvergence analysis before ATPG (reconvergent-site faults sorted last and skip the smallest SAT tier). Ordering only: a fault is classified redundant only when SAT proves it UNSAT. Requires OpenTestability ([`[tools]`](#tools)); without it the step is skipped with a warning |
 | `preflight_tech` | str | `""` (auto-detect) | PDK tech tag passed to `opentest`'s preflight pass. Empty auto-detects from the `cell_lib` path (`sky130` unless the path contains `osu035`/`osu`) |
 | `easy_fault_reserve` | int | `2` | Easy/hard worker split, applied only when `workers >= 4`: each wave reserves this many slots for easy (small-cone, non-reconvergent) faults while the rest run hard faults, so fast and slow faults progress concurrently. `0` disables the split |
 
@@ -433,10 +433,37 @@ OpenTestability.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `opentest` | `opentest` | Path to the `opentest` binary |
+| `opentest` | `opentest` | Path to the `opentest` binary; `[tools] opentest` sets the same and wins |
 | `metric` | `scoap` | Testability metric |
 | `threshold` | `50` | Target threshold passed to OpenTestability |
 | `max_points` | `10` | Maximum test points to insert |
+
+## `[tools]`
+
+Where the outside programs are, when the one to run isn't the one on `PATH`. Every key is a
+path (or another name on `PATH`) and may be left out: `yosys`, `iverilog`, `vvp`,
+`opentest`, `autombist`, `nl2bench`, `quaigh`, `ngspice`, `xyce`, `openvaf`.
+
+```ini
+[tools]
+yosys = /opt/oss-cad-suite/bin/yosys
+```
+
+FaultFlow runs, in this order:
+
+1. the program the tool's environment variable names: `FAULTFLOW_YOSYS`,
+   `FAULTFLOW_IVERILOG`, `FAULTFLOW_NGSPICE` and so on;
+2. the one named here, by `set_option tools.yosys PATH` in the shell, or by
+   `--set tools.yosys=PATH` for one run;
+3. the one on `PATH`.
+
+A named program that isn't there is an error: FaultFlow never runs another copy instead.
+Commands that read no config (`mbist-insert`, `insert-tap`, `autombist-generate`,
+`list-memories`) take the variable or `PATH`. An SoC project's tools are its base
+config's. The paths aren't part of a campaign's fingerprint.
+
+`check_tools` in the shell, or `ff.py check-tools -c config.ofs`, lists each tool, where it
+was found, its version, and what needs it.
 
 ## `[clocks]`
 

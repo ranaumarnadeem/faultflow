@@ -4,13 +4,16 @@ import tkinter
 from pathlib import Path
 from typing import Any, Callable
 
+from faultflow.external_tools import ToolMissing
 from faultflow.command_args import (
     LOOK,
     PATTERNS,
+    CELL_DEFECTS,
     DIAGNOSIS,
     WAVES,
     option_values,
     parse_tcl,
+    tcl_name,
     true_or_false,
 )
 from faultflow.shell.errors import ShellError
@@ -66,6 +69,7 @@ class TclBridge:
             "set_testmode": self._set_testmode,
             "report_testmode": self._report_testmode,
             "check_cells": self._check_cells,
+            "check_tools": self._check_tools,
             "scan_compress": self._scan_compress,
             "scan_compact": self._scan_compact,
             "shell_coverage": self._shell_coverage,
@@ -74,6 +78,7 @@ class TclBridge:
             **{name.replace("-", "_"): self._wave(name) for name in WAVES},
             **{name.replace("-", "_"): self._patterns(name) for name in PATTERNS},
             **{name.replace("-", "_"): self._diagnosis(name) for name in DIAGNOSIS},
+            **{tcl_name(name): self._cell_defects(name) for name in CELL_DEFECTS},
             "cell_map": self._cell_map,
             "insert_tap": self._insert_tap,
             "project": self._project,
@@ -151,6 +156,15 @@ proc {name} {{args}} {{
                         "status": "error",
                         "message": str(exc),
                         "errorcode": exc.code,
+                    }
+                )
+            except ToolMissing as exc:
+                log_exception(self.session.output_root, self.session.top)
+                return self._dict(
+                    {
+                        "status": "error",
+                        "message": str(exc),
+                        "errorcode": ("FAULTFLOW", "TOOL", "MISSING", exc.tool),
                     }
                 )
             except (ValueError, TypeError) as exc:
@@ -918,6 +932,11 @@ proc {name} {{args}} {{
             raise ShellError("usage: report_testmode", "CONFIG", "INVALID_OPTION")
         return {"test_mode": self.session.report_testmode()}
 
+    def _check_tools(self, args: list[str]) -> Any:
+        if args:
+            raise ShellError("usage: check_tools", "CONFIG", "INVALID_OPTION")
+        return self.session.check_tools()
+
     def _check_cells(self, args: list[str]) -> Any:
         allow: list[str] = []
         idx = 0
@@ -1011,6 +1030,12 @@ proc {name} {{args}} {{
     def _diagnosis(self, command: str) -> Callable[[list[str]], Any]:
         def run(args: list[str]) -> Any:
             return self.session.diagnosis(command, parse_tcl(command, args))
+
+        return run
+
+    def _cell_defects(self, command: str) -> Callable[[list[str]], Any]:
+        def run(args: list[str]) -> Any:
+            return self.session.cell_defects(command, parse_tcl(command, args))
 
         return run
 

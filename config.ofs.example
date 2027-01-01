@@ -94,7 +94,7 @@ fault_drop_sat       = true
 # Also settable interactively in the shell: WORKERS 10
 workers              = 1
 # Run OT structural reconvergence analysis before ATPG (default true).
-# Requires the opentest binary on PATH. Falls back silently when unavailable.
+# Requires OpenTestability (see [tools]). Skipped with a warning without it.
 # Reconvergent-site faults are sorted last and skip the short timeout tier
 # (they are likely hard). Ordering only: redundancy is still decided by SAT.
 # Set to false to disable and reproduce the baseline ordering/timing behaviour.
@@ -125,3 +125,9 @@ run_techmap      = true
 # Engine for the golden gate's fault-free replay of each scan ATPG candidate:
 # bit_parallel (default) or scalar (the reference simulator, ~3x slower; same result).
 golden_engine    = bit_parallel
+
+# Programs to run in place of the ones on PATH (all optional). The environment
+# variables FAULTFLOW_YOSYS, FAULTFLOW_IVERILOG, ... win over these.
+# [tools]
+# yosys = /opt/oss-cad-suite/bin/yosys
+# opentest = /path/to/venv/bin/opentest

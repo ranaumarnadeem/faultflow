@@ -1168,6 +1168,29 @@ synthesize now instead of when another command needs it; write the coverage repo
 again; write the design or its scanned netlist as Verilog, on the library's scan cells
 with `--techmap`.
 
+## `check-tools`
+
+```bash
+python3 ff.py check-tools [-c config.ofs]
+```
+
+List the outside programs FaultFlow runs: where each was found, its version, and for a
+missing one what needs it and how to install it. With `-c`, the file's
+[`[tools]`](configuration.md#tools) count. Exit code 1 if a setting names a program that
+isn't there; a tool that just isn't installed is no error.
+
+## `build-cell-defects` and the other table commands
+
+```bash
+python3 ff.py build-cell-defects --pdk <pdk> --library <library> [--corner C] [--volts V] ...
+python3 ff.py check-cell-defects <folder>
+python3 ff.py list-cell-defects [<folder>]
+python3 ff.py compare-cell-defects <folder> <folder>
+```
+
+Build a library's [cell defect tables](cell_defects.md) in SPICE, check that a folder of
+them is whole, list what there is, and compare two.
+
 ## `add-tp` and `reject-tp`
 
 ```bash
@@ -1278,6 +1301,11 @@ single dash and underscores: `--ring-width 16` is `-ring_width 16`.
 | Declare a clock | `add_clock` | `add-clock` |
 | Declare a blackbox | `add_blackbox` | `add-blackbox` |
 | Check the cells against the cell map | `check_cells` | `check-cells` |
+| List the outside programs and where they are | `check_tools` | `check-tools` |
+| Build a library's cell defect tables | `build_cell_defects` | `build-cell-defects` |
+| Check a folder of tables | `check_cell_defects` | `check-cell-defects` |
+| List the tables | `report_cell_defects` | `list-cell-defects` |
+| Compare two tables | `compare_cell_defects` | `compare-cell-defects` |
 | Write a library's cell map | `cell_map` | `cell-map` |
 | DFT rule check | `rule_check` | `rule_check` |
 | IEEE 1500 wrapper | `wrap` | `wrap` |

@@ -74,7 +74,12 @@ shown by `help`. Run `help <command>` for the live version of this reference, or
 | `list_memories -top NAME -spec PATH [-pattern GLOB ...]` | List the memory macro instances an MBIST insertion file names, with their pins and an entry to paste ([MBIST insertion](mbist.md)) |
 | `mbist_insert -top NAME -spec PATH [-out DIR] [-config OFS] [-scan_tap]` | Insert MBIST into the design's RTL in place of the configured memories; with `-config`, synthesize it and write its `.ofs` ([MBIST insertion](mbist.md)) |
 | `check_cells [-allow PATTERN]...` | Audit every netlist cell type against the selected PDK cell map; report total/uncovered/memory-like types. Report-only — never aborts the session. `-allow` (repeatable) treats a cell-type glob as an intentional blackbox. |
+| `check_tools` | List the outside programs FaultFlow runs: where each is, its version, and what needs it. `set_option tools.<name> PATH` names one ([`[tools]`](configuration.md#tools)); a script can catch a missing one by its error code, `FAULTFLOW TOOL MISSING <name>` |
 
+| `build_cell_defects ?-pdk NAME -library NAME? ...` | Build, or continue, a library's [cell defect tables](cell_defects.md) at one spec |
+| `check_cell_defects FOLDER` | Check a folder of tables is whole |
+| `report_cell_defects ?FOLDER?` | List the tables there are |
+| `compare_cell_defects A B` | Compare two folders of tables, row by row |
 | `cell_map -liberty PATH -out PATH [-report PATH]` | Write a library's cell map from its Liberty |
 | `insert_tap -top NAME -source PATH ... -reset PORT -tck_max_mhz N [-control PORT=VALUE ...] [-boundary_scan] ...` | Put a JTAG TAP into a chip's RTL, with static controls behind it, a boundary-scan register, or both ([`insert-tap`](running_without_shell.md#insert-tap)) |
 
@@ -102,7 +107,7 @@ See [Placing test logic in the hierarchy](hierarchy.md).
 
 | Command | Summary |
 |---|---|
-| `add_tp [-m METRIC] [-t THRESHOLD] [-n MAX_POINTS]` | Insert test points via OpenTestability, re-run ATPG on the resulting netlist, and print a Baseline / +TP / Δ comparison table. The TPI netlist becomes the active version. Defaults: metric `scoap`, threshold `50`, max points `10`. Requires a completed `sim`/ATPG campaign and `[testpoint] opentest` configured. |
+| `add_tp [-m METRIC] [-t THRESHOLD] [-n MAX_POINTS]` | Insert test points via OpenTestability, re-run ATPG on the resulting netlist, and print a Baseline / +TP / Δ comparison table. The TPI netlist becomes the active version. Defaults: metric `scoap`, threshold `50`, max points `10`. Requires a completed `sim`/ATPG campaign and OpenTestability (`set_option tools.opentest PATH` if it isn't on `PATH`). |
 | `reject_tp` | Revert the last test-point iteration (restore the previous netlist). Cannot go past the original baseline. |
 
 See [Test-point insertion](testpoints.md) for the full workflow.

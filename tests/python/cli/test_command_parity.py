@@ -21,6 +21,7 @@ OTHER_NAMES = {
     "scan-techmap": {"write_netlist"},
     "jtag": {"run_jtag"},
     "wsp": {"run_wsp"},
+    "list-cell-defects": {"report_cell_defects"},
 }
 CLI_ONLY = {
     "shell": "starts the shell",
