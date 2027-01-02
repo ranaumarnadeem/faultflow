@@ -1,16 +1,22 @@
-# dev against main on the small circuits
+# dev against main
 
-Whether `main`'s Hybrid ATPG results hold on `dev`: coverage, redundant faults, vectors
-and CPU time on 27 ISCAS-89 and 3 ISCAS-85 circuits, stuck-at and transition, from one
-config. 2027-01-01, `main` e7988f7 and `dev` 856fd0b.
+Whether `main`'s results hold on `dev`: coverage, redundant faults, vectors and CPU time
+from one config. 2027-01-01, `main` e7988f7 and `dev` 856fd0b. Setup and Results are Hybrid
+ATPG on 27 ISCAS-89 and 3 ISCAS-85 circuits, stuck-at and transition. The large designs and
+the Random ATPG tables have their own sections.
 
-`logs/results.log` has one line per run, `logs/repeats.log` the repeated timings, and
-`scripts/` what produced them. With each checkout's core built:
+`logs/results.log` has one line per run, `logs/repeats.log` the repeated timings,
+`logs/large.log` and `logs/random.log` the later sections' runs (`large_table.py` prints
+their tables), and `scripts/` what produced them. With each checkout's core built:
 
 ```bash
 TREES="main=<main, Release> main-O0=<main, default build> dev=<dev>" UNCHECKED=main-O0 \
   JOBS=3 docs/benchmarks/dev_vs_main/scripts/run.sh   # results in ~/ff_dev_vs_main
 python3 docs/benchmarks/dev_vs_main/scripts/dev_vs_main_table.py ~/ff_dev_vs_main/results.log
+# The large designs, then Random ATPG (DESIGNS: those of logs/random.log)
+TREES=... DESIGNS="iiravg:2 genericfir_small:48 boxcar:113 picorv32a:162" OUT=~/ff_large .../run.sh
+ATPG='random_vectors = 10000\nrandom_stop_coverage = 100\nrandom_only = true' \
+  TREES=... DESIGNS=... MODELS=stuck_at OUT=~/ff_random .../run.sh
 ```
 
 ## Setup
@@ -25,8 +31,6 @@ python3 docs/benchmarks/dev_vs_main/scripts/dev_vs_main_table.py ~/ff_dev_vs_mai
 - **Time:** CPU time (user and system) of the whole flow, one run each on a busy laptop
   (Intel Core Ultra 5 125U, WSL2, `logs/machine.txt`). Wall times are in the log but
   mean little: the load was 5 to 23 on 10 CPUs.
-- **Left out:** picorv32a, boxcar, genericfir_small and iiravg, and the Random ATPG
-  tables.
 
 ## Results
 
@@ -116,6 +120,95 @@ writes the patterns before compaction. "Not shown again" is explained under Cred
 | s15850 | 98.402% | 70.110% | 682 | 207 | 208 | 248 | 208 | 2 | 0 | 213.3 | 53.0 | 32.3 |
 | **Total** | 99.704% | 69.293% | 10,678 | 2,827 | 2,843 | 3,340 | 2,581 | 4,272 | 0 | 2,695 | 695 | 410 |
 
+## The large designs
+
+picorv32a, boxcar, genericfir_small and iiravg, from the RTL in `examples/`, which each
+checkout synthesizes itself (2027-01-01 and 02, `main` Release, the config above). `main`
+against `dev` in each pair of columns; "not shown again" as under Credit.
+
+| Design | Fault model | Test cov.: main | dev | Fault cov.: main | dev | Redundant: main | dev | Vectors: main | dev | Not shown again: main | dev | CPU s: main | dev |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| iiravg | stuck-at | 100.000% | 100.000% | 97.115% | 97.115% | 30 | 30 | 37 | 37 | 0 | 0 | 7 | 7 |
+| genericfir_small | stuck-at | 100.000% | 100.000% | 99.934% | 99.934% | 17 | 17 | 406 | 406 | 0 | 0 | 235 | 78 |
+| boxcar | stuck-at | 100.000% | 100.000% | 100.000% | 100.000% | 0 | 0 | 2,151 | 2,151 | 0 | 0 | 1,340 | 305 |
+| picorv32a | stuck-at | 99.987% | 99.997% | 98.914% | 98.913% | 935 | 944 | 2,420 | 2,417 | 213 | 0 | 6,486 | 3,020 |
+| iiravg | transition | 100.000% | 100.000% | 75.385% | 75.385% | 256 | 256 | 52 | 49 | 0 | 0 | 14 | 11 |
+| genericfir_small | transition | 99.801% | 100.000% | 85.410% | 85.580% | 3,722 | 3,722 | 459 | 516 | 2 | 0 | 3,053 | 230 |
+| boxcar | transition | — | 99.996% | — | 80.824% | — | 5,366 | — | 4,035 | — | 0 | — | 3,407 |
+| picorv32a | transition | — | 99.918% | — | 96.934% | — | 2,602 | — | 2,278 | — | 0 | — | 7,462 |
+
+- **No coverage lost:** `dev` detects every fault `main` detects, on every design and for
+  both models, the unfinished runs below included.
+- **More settled:** on genericfir_small transition `dev` detects the 44 faults `main` leaves
+  open, and on picorv32a stuck-at it leaves 3 open against 11.
+- **Open on `dev`:** the 3 picorv32a stuck-at faults are open on `main` too. In transition,
+  one on boxcar (`full`, structurally unresolved) and 69 on picorv32a.
+- **CPU time:** 3,652 s against 11,136 s, 3.0 times less, on the six runs both
+  finished. The load was 10 to 36 on 10 CPUs, so take it as rough.
+- **Time limit:** 3 hours of wall time per run (`LIMIT=10800`). picorv32a stuck-at on `main`
+  and transition on `dev` reached it close to done and were rerun without one.
+- **`main`'s transition runs on boxcar and picorv32a** were not rerun. They stopped
+  with 10,999 and 16,894 faults open (`logs/unfinished.log`). `main`'s page gives
+  them about 11.7 and 10.5 hours, the picorv32a run stopped after two rounds.
+
+`main`'s page has boxcar at 1,100 stuck-at vectors and 100.00% transition coverage. Both are
+from before its over-credit fix, and `main` now gives 2,151 vectors, like `dev`.
+
+## Random ATPG
+
+The 30 designs of `main`'s Random table: stuck-at, 10,000 random vectors, no SAT, stopping
+early at 100%. Nothing is proven redundant, so test and fault coverage are the same.
+
+| Design | Coverage: main | dev | Vectors: main | dev | Not shown again: main | dev | CPU s: main | dev |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| c17 | 100.000% | 100.000% | 7 | 7 | — | — | 3 | 4 |
+| c432 | 99.303% | 99.303% | 69 | 69 | — | — | 97 | 81 |
+| c499 | 100.000% | 100.000% | 81 | 81 | — | — | 16 | 13 |
+| s27 | 100.000% | 100.000% | 10 | 9 | 0 | 0 | 6 | 6 |
+| s208_1 | 100.000% | 100.000% | 44 | 44 | 0 | 0 | 106 | 49 |
+| s298 | 100.000% | 100.000% | 33 | 33 | 0 | 0 | 9 | 7 |
+| s344 | 99.761% | 99.761% | 35 | 33 | 0 | 0 | 336 | 107 |
+| s349 | 99.761% | 99.761% | 35 | 33 | 0 | 0 | 218 | 108 |
+| s382 | 100.000% | 100.000% | 51 | 47 | 0 | 0 | 32 | 10 |
+| s386 | 100.000% | 100.000% | 72 | 68 | 0 | 0 | 107 | 34 |
+| s400 | 99.588% | 99.588% | 49 | 54 | 0 | 0 | 250 | 137 |
+| s420_1 | 80.455% | 84.091% | 57 | 64 | 0 | 0 | 209 | 103 |
+| s444 | 99.585% | 99.585% | 55 | 53 | 0 | 0 | 340 | 130 |
+| s510 | 100.000% | 100.000% | 92 | 87 | 0 | 0 | 51 | 20 |
+| s526 | 100.000% | 100.000% | 54 | 56 | 0 | 0 | 81 | 41 |
+| s641 | 98.472% | 98.472% | 89 | 82 | 0 | 0 | 410 | 173 |
+| s713 | 98.143% | 98.143% | 83 | 74 | 0 | 0 | 373 | 144 |
+| s820 | 97.273% | 98.990% | 133 | 138 | 0 | 0 | 310 | 166 |
+| s832 | 97.404% | 99.135% | 137 | 140 | 0 | 0 | 288 | 127 |
+| s838_1 | 59.628% | 56.018% | 53 | 56 | 0 | 0 | 328 | 149 |
+| s1196 | 96.142% | 96.459% | 233 | 224 | 0 | 0 | 568 | 209 |
+| s1238 | 94.893% | 95.282% | 265 | 246 | 0 | 0 | 590 | 211 |
+| s1423 | 98.932% | 99.417% | 140 | 135 | 0 | 0 | 669 | 260 |
+| s1488 | 99.246% | 99.859% | 167 | 174 | 0 | 0 | 445 | 132 |
+| s1494 | 99.247% | 99.765% | 176 | 171 | 0 | 0 | 470 | 149 |
+| s9234_1 | 91.884% | 93.860% | 210 | 236 | 1 | 0 | 1,144 | 453 |
+| iiravg | 97.115% | 97.115% | 42 | 42 | 0 | 0 | 319 | 152 |
+| genericfir_small | — | 99.934% | — | 180 | — | 0 | — | 1,267 |
+| boxcar | 100.000% | 100.000% | 626 | 626 | 0 | 0 | 4,435 | 628 |
+| picorv32a | — | 95.803% | — | 747 | — | 0 | — | 4,458 |
+
+- **28 designs finished on both:** `dev` detects as many faults on 18, more on 9 and fewer
+  on one, s838_1. It takes 3,803 s of CPU against 12,212 s, 3.2 times less.
+- **`main` didn't finish two:** genericfir_small reached 3 hours after 6,093 patterns, and
+  picorv32a was stopped at 16 GB of memory after 443. `dev` detects every fault they had
+  detected.
+- **Why ten differ: the reset.** Both versions draw the same random vectors, but `dev` holds
+  an asynchronous reset off for the whole test, and `main` lets about half the patterns set
+  it in the capture. `scripts/reset_check.py` replays `main`'s patterns with the reset held
+  off: they then detect everything `dev` detects, and of `main`'s own faults lose exactly the
+  ones `dev` doesn't have. Left over on s9234_1 is the constant-net fault under Credit.
+- **s838_1:** 48 faults are detected only with the reset set and 15 only without, so `dev`
+  ends 3.6 points lower. Hybrid ATPG reaches 100% on both.
+- **Two rows of `main`'s Random table aren't random runs.** picorv32a's 99.785% in 4,387.8 s
+  is a run with SAT from the first vector, in the page's history at 375979b: 202.3 s of ATPG
+  and 4,185.5 s of fault simulation. boxcar's 98.926% in 336.1 s is listed there as native SAT
+  ATPG too. 10,000 random vectors give 95.803% on picorv32a and 100% on boxcar.
+
 ## Credit
 
 `check_credit.py` replays each scan run's exported patterns through the full scan
@@ -123,12 +216,16 @@ protocol, comparing only what the patterns give an expected value, and counts th
 credited faults none of them shows. Both versions' patterns go through `dev`'s checker,
 which is stricter than `main`'s.
 
-- **`dev`:** none, on all 54 scan runs.
+- **`dev`:** none, on all 54 scan runs, nor on the large designs or with Random ATPG.
 - **`main`, transition:** 4,272 faults. Its patterns give the functional outputs no
   expected value, so a tester compares only the unload. With those outputs compared,
   every one is shown, on all 27 scan circuits. Fixed on `dev` in e19fee5.
 - **`main`, stuck-at:** 4 faults, one each on s5378, s9234_1, s13207 and s15850,
-  all on a net tied to a constant. Fixed on `dev` in 1d2b856.
+  all on a net tied to a constant. Fixed on `dev` in 1d2b856. s9234_1 has it with Random
+  ATPG too.
+- **`main`, picorv32a stuck-at:** 213 faults. Its patterns give an output bus one value, so
+  its bits aren't compared. With every output bit compared, all 213 are shown, and so are
+  the 2 missed on genericfir_small transition.
 
 So `main`'s coverage is right for a tester that compares the outputs too, but the files
 it exports don't make one do so.

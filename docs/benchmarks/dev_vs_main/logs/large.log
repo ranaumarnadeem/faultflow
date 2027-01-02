@@ -1,0 +1,14 @@
+iiravg stuck_at main denominator=1010 detected=1010 redundant=30 protocol_unresolved=0 test=100.000 fault=97.115 vectors=37 exported=61 missed=0 wall=25.53 cpu=7.45 load=17.30
+iiravg stuck_at dev denominator=1010 detected=1010 redundant=30 protocol_unresolved=0 test=100.000 fault=97.115 vectors=37 exported=37 missed=0 wall=16.14 cpu=7.09 load=14.92
+iiravg transition main denominator=784 detected=784 redundant=256 protocol_unresolved=0 test=100.000 fault=75.385 vectors=52 exported=82 missed=0 wall=43.15 cpu=13.59 load=17.57
+iiravg transition dev denominator=784 detected=784 redundant=256 protocol_unresolved=0 test=100.000 fault=75.385 vectors=49 exported=49 missed=0 wall=30.49 cpu=10.84 load=16.25
+genericfir_small stuck_at main denominator=25795 detected=25795 redundant=17 protocol_unresolved=0 test=100.000 fault=99.934 vectors=406 exported=495 missed=0 wall=392.35 cpu=235.00 load=15.94
+genericfir_small stuck_at dev denominator=25795 detected=25795 redundant=17 protocol_unresolved=0 test=100.000 fault=99.934 vectors=406 exported=406 missed=0 wall=146.69 cpu=77.87 load=19.79
+genericfir_small transition main denominator=22090 detected=22046 redundant=3722 protocol_unresolved=44 test=99.801 fault=85.410 vectors=459 exported=572 missed=2 wall=3655.00 cpu=3053.35 load=10.28
+genericfir_small transition dev denominator=22090 detected=22090 redundant=3722 protocol_unresolved=0 test=100.000 fault=85.580 vectors=516 exported=516 missed=0 wall=452.76 cpu=230.09 load=16.00
+boxcar stuck_at main denominator=27988 detected=27988 redundant=0 protocol_unresolved=0 test=100.000 fault=100.000 vectors=2151 exported=2395 missed=0 wall=1598.85 cpu=1340.25 load=21.61
+boxcar stuck_at dev denominator=27988 detected=27988 redundant=0 protocol_unresolved=0 test=100.000 fault=100.000 vectors=2151 exported=2151 missed=0 wall=531.63 cpu=305.42 load=21.54
+boxcar transition dev denominator=22622 detected=22621 redundant=5366 protocol_unresolved=1 test=99.996 fault=80.824 vectors=4035 exported=4035 missed=0 wall=6465.33 cpu=3406.89 load=24.21
+picorv32a stuck_at main denominator=86189 detected=86178 redundant=935 protocol_unresolved=0 test=99.987 fault=98.914 vectors=2420 exported=3278 missed=213 wall=8952.55 cpu=6486.50 load=11.23
+picorv32a stuck_at dev denominator=86182 detected=86179 redundant=944 protocol_unresolved=0 test=99.997 fault=98.913 vectors=2417 exported=2417 missed=0 wall=6755.46 cpu=3020.32 load=35.58
+picorv32a transition dev denominator=84524 detected=84455 redundant=2602 protocol_unresolved=66 test=99.918 fault=96.934 vectors=2278 exported=2278 missed=0 wall=7791.22 cpu=7462.50 load=20.81

@@ -1,0 +1,6 @@
+# main's runs that didn't finish: fault counts when they stopped. only_main: faults main had
+# detected and dev's run doesn't.
+hybrid boxcar transition main detected=16836 redundant=153 undetected=10999 patterns_tried=1398 only_main=0 stopped=3_h_limit
+hybrid picorv32a transition main detected=70010 redundant=220 undetected=16894 patterns_tried=659 only_main=0 stopped=3_h_limit
+random genericfir_small stuck_at main detected=25794 redundant=0 undetected=18 patterns_tried=6093 only_main=0 stopped=3_h_limit
+random picorv32a stuck_at main detected=80972 redundant=0 undetected=6152 patterns_tried=443 only_main=0 stopped=stopped_at_16_GB

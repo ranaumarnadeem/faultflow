@@ -354,7 +354,12 @@ ISCAS-89, 3 ISCAS-85), one config, Sky130 HD (2027-01-01, `main` e7988f7, `dev` 
   circuit, for both models, and agree with the tables `main` publishes.
 - **`dev` is faster:** mostly because it builds optimised by default, which `main` doesn't,
   and still 1.2 (stuck-at) and 1.7 (transition) times with both optimised.
-- **Not run:** the larger designs and the Random ATPG tables.
+- **The large designs** (picorv32a, boxcar, genericfir_small, iiravg): `dev` detects every
+  fault `main` detects, with 3.0 times less CPU time on the six runs both finished. `main`
+  didn't finish boxcar and picorv32a transition in 3 hours.
+- **Random ATPG** (30 designs, 10,000 vectors): of the 28 that finished on both, `dev` detects as
+  many faults on 18, more on 9 and fewer on s838_1 (56.0% against 59.6%), as it holds the
+  reset off during the test. Hybrid ATPG reaches 100% there on both.
 
 ¹ `main`'s transition patterns give the functional outputs no expected value, so a tester
 doesn't compare them. Compared, they show all 4,272.
